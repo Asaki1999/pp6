@@ -917,22 +917,25 @@ def _connect_ro(db: dict, timeout: int = 4):
 
 
 def _attr_fields(cur, def_id: str) -> dict:
-    """对象属性：字段编码 -> {name, type_new, datatype, length}。
+    """对象属性：字段编码 -> {name, type_new, datatype, length, object_type}。
 
     ``name_`` 是显示名（「项目类型」这种）。值来源的过滤条件要按**显示名**
     把两侧对起来（本对象的「项目类型」→ 项目表的「项目类型」列），没有它
     就只能连编码，自动推导必然推不出来。老版本元数据没有这一列时退回不带
     名字的查询：少一列名字不影响出包，只是不能自动推导过滤。
+
+    ``object_type_`` 是关联对象/字典的 typeKey（「从其它对象移植」要照搬它）。
     """
     try:
         cur.execute(
-            "SELECT code_, name_, type_, data_type_new_, attr_length_ "
+            "SELECT code_, name_, type_, data_type_new_, attr_length_, object_type_ "
             "FROM iform_bo_attr WHERE def_id_=%s", (def_id,))
         return {c: {"name": (nm or "").strip(),
                     "type_new": (new or datatype or "").strip(),
                     "datatype": (datatype or "").strip(),
-                    "length": int(length) if length else None}
-                for c, nm, datatype, new, length in cur.fetchall()}
+                    "length": int(length) if length else None,
+                    "object_type": (obj or "").strip()}
+                for c, nm, datatype, new, length, obj in cur.fetchall()}
     except Exception:            # noqa: BLE001 —— 列不存在就走下面那条老查询
         pass
     cur.execute(
@@ -941,7 +944,8 @@ def _attr_fields(cur, def_id: str) -> dict:
     return {c: {"name": "",
                 "type_new": (new or datatype or "").strip(),
                 "datatype": (datatype or "").strip(),
-                "length": int(length) if length else None}
+                "length": int(length) if length else None,
+                "object_type": ""}
             for c, datatype, new, length in cur.fetchall()}
 
 

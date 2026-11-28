@@ -66,7 +66,7 @@ from . import gen_bo
 from .blueprint import control_for
 from .builder import package_name
 from .inspect import inspect_path
-from .model import TABLE_COLUMN_TYPES, BoField, FormField, TableColumn
+from .model import TABLE_COLUMN_TYPES, BoField, FormField, TableColumn, camel_to_snake
 from .template import build_workbook
 from .xmlw import cdata, esc_attr
 
@@ -147,6 +147,22 @@ def _as_options(value) -> dict:
         raise ValueError(f"扩展参数不是合法 JSON：{exc}") from exc
 
 
+def _as_dict_items(value) -> list[dict]:
+    """全局字典的候选值（key 是固定业务码，不能按名称重算）。"""
+    if not isinstance(value, list):
+        return []
+    out: list[dict] = []
+    for i, item in enumerate(value, start=1):
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        if not name:
+            continue
+        out.append({"key": str(item.get("key") or "").strip(), "name": name,
+                    "sn": _as_int(item.get("sn")) or i})
+    return out
+
+
 # ---------------------------------------------------------------- 字段规格
 
 
@@ -186,6 +202,12 @@ def normalize_field(raw: dict, bo_code: str, sn: int = 0) -> BoField:
         object_type=str(raw.get("objectType") or "").strip(),
         cascade_parent=str(raw.get("cascadeParent") or "").strip(),
         choices=_split_choices(raw.get("choices")),
+        # 引用系统里已有的全局字典：typeKey 原样照抄，候选值带固定业务码。
+        # 移植（v8）与「项目对齐」都走这条路——重造一份同名字典会让报表对不上。
+        dict_ref=str(raw.get("dictRef") or raw.get("dict_ref") or "").strip(),
+        dict_name=str(raw.get("dictName") or raw.get("dict_name") or "").strip(),
+        dict_stru=str(raw.get("dictStru") or raw.get("dict_stru") or "").strip(),
+        dict_items=_as_dict_items(raw.get("dictItems") or raw.get("dict_items")),
         # 表格字段（子表）：新增字段时前端可以带 columns，走和 Excel 主流程
         # 完全相同的 TableColumn → options.columns 生成路径。
         table_columns=_normalize_columns(raw.get("columns")),
@@ -238,6 +260,10 @@ def field_payload(field: BoField) -> dict:
         "index": field.is_index,
         "fieldName": field.field_name,
         "desc": field.desc,
+        "dictRef": field.dict_ref,
+        "dictName": field.dict_name,
+        "dictStru": field.dict_stru,
+        "dictItems": list(field.dict_items or []),
         "columns": [
             {"name": c.name, "type": c.input_type, "choices": list(c.choices or []),
              "precision": c.precision, "widthPercent": c.width_percent,
@@ -251,7 +277,12 @@ def field_payload(field: BoField) -> dict:
 
 
 def _parse_bo_xml(text: str) -> dict | None:
-    """读 bo XML 的实体信息与已有字段；解析失败返回 None。"""
+    """读 bo XML 的实体信息与已有字段；解析失败返回 None。
+
+    字段定义要**完整**（类型/长度/必填/选项/全局字典），因为「从其它对象移植」
+    会把这些原样搬到目标对象上，少一项就是搬了个残缺字段。字典块单独出一份
+    ``dicts``，供移植判断是「引用全局字典」还是「复制自定义选项」。
+    """
     try:
         root = ET.fromstring(text)
     except ET.ParseError:
@@ -259,14 +290,73 @@ def _parse_bo_xml(text: str) -> dict | None:
     ent = next((c for c in root if _local(c.tag) == "bodefentity"), None)
     if ent is None:
         return None
+
+    # 字典类型 + 候选值：typeKey 是属性侧 objectType 指向的东西。
+    dicts: dict[str, dict] = {}
+    for child in root:
+        if _local(child.tag) == "dictionaryTypeList":
+            for d in child:
+                if _local(d.tag) != "dictionaryType":
+                    continue
+                key = d.attrib.get("typeKey", "")
+                if not key:
+                    continue
+                hit = dicts.setdefault(key, {"name": "", "stru": "", "scope": "",
+                                            "items": []})
+                hit["name"] = d.attrib.get("name", "") or hit["name"]
+                hit["stru"] = d.attrib.get("struType", "") or hit["stru"]
+                hit["scope"] = d.attrib.get("typeScope", "") or hit["scope"]
+        elif _local(child.tag) == "dictionaryList":
+            for d in child:
+                if _local(d.tag) != "dictionary":
+                    continue
+                key = d.attrib.get("typeKey", "")
+                if not key:
+                    continue
+                hit = dicts.setdefault(key, {"name": "", "stru": "", "scope": "",
+                                            "items": []})
+                hit["items"].append({
+                    "key": d.attrib.get("key", ""),
+                    "name": d.attrib.get("name", ""),
+                    "sn": int(d.attrib["sn"]) if d.attrib.get("sn", "").isdigit()
+                          else len(hit["items"]) + 1,
+                })
+
     attrs = [c for c in ent if _local(c.tag) == "attribute"]
-    fields = [{
-        "code": a.attrib.get("code", ""),
-        "name": a.attrib.get("name", ""),
-        "type": a.attrib.get("dataTypeNew", ""),
-        "fieldName": a.attrib.get("fieldName", ""),
-        "sn": int(a.attrib["sn"]) if a.attrib.get("sn", "").isdigit() else i,
-    } for i, a in enumerate(attrs, 1)]
+    fields = []
+    for i, a in enumerate(attrs, 1):
+        code = a.attrib.get("code", "")
+        typ = a.attrib.get("dataTypeNew", "")
+        object_type = a.attrib.get("objectType", "")
+        dic = dicts.get(object_type) if typ == "dic" and object_type else None
+        # typeScope=GLOBAL 的是系统里共享的字典（需求类型、汇报类型…）：移植要
+        # **引用同一个 typeKey**，不能照 label 重造一份——同名字典两份，报表就对不上。
+        is_global = bool(dic and dic["scope"] == "GLOBAL")
+        choices = [] if is_global else [
+            it["name"] for it in (dic or {}).get("items", []) if it["name"]]
+        field_name = a.attrib.get("fieldName", "")
+        fields.append({
+            "code": code,
+            "name": a.attrib.get("name", ""),
+            "type": typ,
+            "fieldName": field_name,
+            # 物理列名：移植的联动映射要按它写（`industry_=industry`）
+            "column": field_name or (camel_to_snake(code) + "_" if code else ""),
+            "objectType": object_type,
+            "length": a.attrib.get("length", ""),
+            "precision": a.attrib.get("precision", ""),
+            # isnull: Y=允许空（默认，缺省也按允许空），N=必填
+            "required": str(a.attrib.get("isnull") or "Y").upper() != "Y",
+            "default": a.attrib.get("defaultvalue", ""),
+            # 与「新增字段」共用同一份系统字段清单（前后端各判一次，以后端为准）
+            "system": code in _RESERVED_CODES,
+            "choices": choices,
+            "dictRef": object_type if is_global else "",
+            "dictName": (dic or {}).get("name", "") if is_global else "",
+            "dictStru": (dic or {}).get("stru", "") if is_global else "",
+            "dictItems": list((dic or {}).get("items") or []) if is_global else [],
+            "sn": int(a.attrib["sn"]) if a.attrib.get("sn", "").isdigit() else i,
+        })
 
     type_keys: list[str] = []
     type_sn = 0
@@ -852,7 +942,7 @@ def _patch_bo_xml(text: str, info: dict, raw_fields: list[dict], mode: str,
             f = deepcopy(align_fields[code])
         else:
             f = normalize_field(raw, info["code"], 0)
-        if f.type_new == "dic" and not f.choices:
+        if f.type_new == "dic" and not f.choices and not f.dict_ref:
             warns.append(f"{f.code}: 选项类型没填候选值，导入后下拉会是空的")
         if f.type_new == "object" and not f.object_type:
             warns.append(f"{f.code}: 对象类型没填关联对象，导入后可能取不到数据")
@@ -1232,6 +1322,94 @@ def dry_run(data: bytes, spec: dict) -> dict:
 # ---------------------------------------------------------------- 配套 Excel
 
 
+def _form_for_bo(proj, bo) -> list:
+    """这个对象的表单。**两种 boCode 都要认**：原生表单里的 ``formBo boCode``
+    有的写对象编码、有的写物理表名（``pp_project_report``），只比 code 会让
+    「同步补齐表单控件」在表名与编码不同的对象上静默不生效。"""
+    names = {bo.code, bo.tbl_name}
+    names.discard("")
+    return [f for f in proj.forms if f.bo_code in names]
+
+
+def _apply_transplant(proj, bo, tp: dict) -> None:
+    """把「关联并联动」的映射写到关联控件的 link_linkage 上（只改 Excel 底稿）。
+
+    映射一行 = ``目标对象的物理列 -> 本表单控件``，与主流程 Excel 的
+    「联动字段」列同一套格式（``links._linkage`` 读的那份）。
+
+    仅「生成新包」不经过这里：patch 只改对象 XML，带不上表单联动。
+    """
+    maps = []
+    for m in (tp.get("maps") or []):
+        if not isinstance(m, dict):
+            continue
+        # 前端用 column（来源物理列名）表达；Excel/links 那边叫 name
+        column = str(m.get("column") or m.get("name") or "").strip()
+        field = str(m.get("field") or "").strip()
+        if column and field:
+            # 不写 label：紧凑串 `列=控件` 才是主流程 Excel 的常见写法，
+            # 带 label 会退化成 JSON，用户在 Excel 里不好核对。
+            maps.append({"name": column, "field": field, "label": ""})
+    link_code = str((tp.get("link") or {}).get("code") or "").strip()
+    if not maps or not link_code:
+        return
+    link_field = bo.field_by_code(link_code)
+    reuse = bool(tp.get("linkReuse"))
+    forms = _form_for_bo(proj, bo)
+    creatable = [f for f in forms if (f.kind or "create") == "create"] or forms
+
+    def ensure(form, field) -> None:
+        if any(x.name == field.code for x in form.fields):
+            return
+        form.fields.append(FormField(
+            form_key=form.key, name=field.code, label=field.name,
+            field_type=control_for(field), value_source=field.value_source(),
+            full_row=field.type_new == "clob"))
+
+    # 联动只能挂在控件上：映射到的字段即使没勾「同步补齐表单控件」，
+    # 也要在新建表单里把控件补出来，否则导出的 Excel 里根本没有它可挂。
+    for form in creatable:
+        for code in {m["field"] for m in maps}:
+            field = bo.field_by_code(code)
+            if field is not None:
+                ensure(form, field)
+
+    for form in forms:
+        ctrl = next((x for x in form.fields if x.name == link_code), None)
+        if ctrl is None:
+            # 复用的关联字段：表单里没有这个控件时**不擅自加**——它可能本来
+            # 就在别的位置或隐藏着，凭空补一个会让用户的表单多一列。
+            if reuse or link_field is None or form not in creatable:
+                continue
+            ensure(form, link_field)
+            ctrl = next((x for x in form.fields if x.name == link_code), None)
+            if ctrl is None:
+                continue
+        controls = {x.name for x in form.fields}
+        have = {str(it.get("name") or "") for it in (ctrl.linkage or [])
+                if isinstance(it, dict)}
+        add = [dict(m) for m in maps
+               if m["field"] in controls and str(m["name"]) not in have]
+        if add:
+            ctrl.linkage = list(ctrl.linkage or []) + add
+            # 值来源必须**返回**这些列，不然 links._linkage 会把映射丢掉：
+            # 界面上配好了、重新出包后选了记录什么也带不出来。已有的值来源
+            # 常常是「只返回主键+名称」，这里按需补列（不删原有列）。
+            ds = next((d for d in proj.datasets
+                       if d.key == (ctrl.value_source or "")), None)
+            if ds is not None and not ds.result_all:
+                # 空清单在 Excel 里写作 id,name（result_text 的默认口径）；
+                # 补列时把这两列显式带上，导出的 Excel 才不会看着像丢了主键/名称。
+                have_cols = [str(x) for x in (ds.result_fields or [])] or ["id", "name"]
+                known = {x.lower() for x in have_cols}
+                for m in add:
+                    col = str(m["name"] or "")
+                    if col and col.lower() not in known:
+                        have_cols.append(col)
+                        known.add(col.lower())
+                ds.result_fields = have_cols
+
+
 def _project_with_fields(data: bytes, spec: dict):
     """反解原包 → 把新字段并进 Project（供 build_workbook 用）。"""
     with tempfile.TemporaryDirectory() as td:
@@ -1279,9 +1457,12 @@ def _project_with_fields(data: bytes, spec: dict):
             f.sn = alloc_sn()
             bo.fields.append(f)
             touched.add(bo.code)
+            # 联动必须落在关联控件上：即使没勾「同步补齐表单控件」，只要有
+            # 联动映射也要把控件补出来，否则导出的 Excel 里没有它可以挂
+            # （见 _apply_transplant 末尾的兜底）。
             if _truthy(spec.get("syncForm")):
-                for form in proj.forms:
-                    if form.bo_code != bo.code or any(x.name == f.code for x in form.fields):
+                for form in _form_for_bo(proj, bo):
+                    if any(x.name == f.code for x in form.fields):
                         continue
                     form.fields.append(FormField(
                         form_key=form.key,
@@ -1311,13 +1492,18 @@ def _project_with_fields(data: bytes, spec: dict):
             bo.fields.append(lf)
             bo.project_link = True
             touched.add(bo.code)
-            for form in proj.forms:
-                if form.bo_code != bo.code or any(x.name == lf.code for x in form.fields):
+            for form in _form_for_bo(proj, bo):
+                if any(x.name == lf.code for x in form.fields):
                     continue
                 form.fields.append(FormField(
                     form_key=form.key, name=lf.code, label=lf.name,
                     field_type="select", value_source=lf.value_source(),
                 ))
+        # 字段移植（v8）：把勾选的映射挂到关联控件的 link_linkage 上。
+        # 只对**目标对象**生效：同一批草稿可能同时加给多个对象。
+        tp = spec.get("transplant") or {}
+        if tp and str(tp.get("targetFile") or "") in ("", file):
+            _apply_transplant(proj, bo, tp)
     return proj, notes, touched
 
 

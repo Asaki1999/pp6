@@ -17,6 +17,9 @@ const P = {
   link: new Set(),
   align: {},
   alignReport: null,
+  // 最近一次「从其它对象移植」的结果：重开弹窗调整、以及导出 Excel 写联动都靠它。
+  // { targetFile, link:{code,name}, maps:[{column,field,label}], source:{...} }
+  transplant: null,
 };
 
 
@@ -156,6 +159,8 @@ function pHint() {
       + `只应用「名称」，类型/选项等改动会被忽略</span>`;
   }
   pPaintVSteps();
+  // 目标对象被取消勾选后，移植状态条要跟着消失（否则看着像还会生效）
+  pPaintTransNote();
 }
 
 /* ---------------- ③④ 修改字段：改名 / 新增合在一张卡的两个页签 ----------------
@@ -212,6 +217,9 @@ async function pUploadZip(file) {
     P.fileName = file.name;
     P.selected = new Set();
     P.renames = {};
+    // 换包就作废上一次移植：目标对象可能不在了，联动映射也不再对应
+    pClearTransplant();
+    P.fields = P.fields.filter((f) => !f.from);
 
     // 换包就清掉上一包的对齐勾选，否则会给新包里同名 file 算出奇怪的决策。
     // 再按初始页那一档预置「关联项目」：on = 每个对象卡片都勾上，off = 全不勾，
@@ -390,7 +398,10 @@ function pRenderExisting() {
 function pEmptyField() {
   return { code: "", name: "", type: "varchar", choices: "", objectType: "",
            length: "", precision: "", default: "", required: false,
-           index: false, desc: "", src: "manual" };
+           index: false, desc: "", src: "manual",
+           // 移植来源（只影响显示与 pSpec 的归属）、全局字典引用
+           from: "", toFile: "", dictRef: "", dictName: "", dictStru: "",
+           dictItems: [] };
 }
 
 function pNormalizeType(v) {
@@ -425,14 +436,20 @@ function pTypeOptions(selected) {
 let pMoreOpen = new Set();
 
 function pSrcBadge(src) {
+  const text = String(src || "");
+  if (text.startsWith("transplant@")) {
+    const from = text.slice("transplant@".length);
+    // 绿色 = 定义来自别的对象，不是手工填的也不是 Excel 里的
+    return `<span class="v5a-src transplant" title="移植自「${pEsc(from)}」，定义照搬">移植</span>`;
+  }
   // 列宽只有 40px：写全「Excel」会挤掉行尾按钮，用短标 + title 说明来源
   const map = {
     manual: ["手输", "", "手动填写"],
     excel: ["表", "excel", "从 Excel 导入"],
     ai: ["AI", "ai", "AI 对话加入"],
   };
-  const [text, cls, title] = map[src] || map.manual;
-  return `<span class="v5a-src ${cls}" title="${title}">${text}</span>`;
+  const [label, cls, title] = map[src] || map.manual;
+  return `<span class="v5a-src ${cls}" title="${title}">${label}</span>`;
 }
 
 function pRenderFields() {
@@ -440,7 +457,10 @@ function pRenderFields() {
   if (!body) return;
   body.innerHTML = P.fields.map((f, i) => {
     const options = f.type === "dic"
-      ? `<input type="text" data-k="choices" value="${pEsc(f.choices)}" placeholder="高,中,低">`
+      ? (f.dictRef
+          // 引用系统里已有的全局字典：不给空输入框（填了也不生效，会误以为能改选项）
+          ? `<span class="v5a-dictref" title="引用系统字典 ${pEsc(f.dictName || f.dictRef)}（${pEsc(f.dictRef)}），选项在系统里维护">引用字典</span>`
+          : `<input type="text" data-k="choices" value="${pEsc(f.choices)}" placeholder="高,中,低">`)
       : f.type === "object"
         ? `<input type="text" data-k="objectType" value="${pEsc(f.objectType)}" placeholder="project">`
         : `<span class="v5a-none">—</span>`;
@@ -479,9 +499,20 @@ function pRenderFields() {
       const i = Number(tr.dataset.i);
       const k = el.dataset.k;
       if (!P.fields[i]) return;
+      const before = P.fields[i][k];
       if (el.type === "checkbox") P.fields[i][k] = el.checked;
       else if (k === "index") P.fields[i][k] = el.value === "1";
       else P.fields[i][k] = el.value;
+      // 改了移植行的编码：联动映射跟着改，否则导出 Excel 时找不到控件，
+      // 映射被静默丢掉（界面看着配好了，出包后什么也带不出来）。
+      if (k === "code" && before !== el.value && P.fields[i].from && P.transplant) {
+        P.transplant.maps.forEach((m) => {
+          if (m.field === before) m.field = el.value;
+        });
+        if (P.transplant.link && P.transplant.link.code === before) {
+          P.transplant.link.code = el.value;
+        }
+      }
       if (k === "type") pRenderFields();   // 类型变了，第 4 列要换成选项/关联输入
       else pHint();
     };
@@ -497,7 +528,24 @@ function pRenderFields() {
   });
   body.querySelectorAll("[data-del]").forEach((btn) => {
     btn.onclick = () => {
-      P.fields.splice(Number(btn.dataset.del), 1);
+      const i = Number(btn.dataset.del);
+      const gone = P.fields[i];
+      P.fields.splice(i, 1);
+      // 删掉移植来的行，就把它的联动一起撤掉：不然导出的 Excel 里还挂着
+      // 一个草稿里已经不存在的映射。
+      if (gone && gone.from && P.transplant) {
+        const tp = P.transplant;
+        tp.maps = (tp.maps || []).filter((m) => m.field !== gone.code);
+        if (tp.link && tp.link.code === gone.code) {
+          tp.link = null;
+          tp.newLink = false;
+          tp.maps = [];
+        }
+        tp.added = P.fields.filter((f) => f.from && f.toFile === tp.targetFile
+          && !(tp.link && f.code === tp.link.code)).length;
+        if (!tp.added && !tp.maps.length) pClearTransplant();
+        else pPaintTransNote();
+      }
       pMoreOpen = new Set();
       pRenderFields(); pHint();
     };
@@ -546,9 +594,35 @@ function pCollectFields() {
         const v = String(f[k] || "").trim();
         if (v && Number.isFinite(Number(v))) out[k] = Number(v);
       }
+      // 移植来的行只属于某一个目标对象：多选对象时别把字段撒到别的对象上
+      if (f.toFile) out.toFile = f.toFile;
+      // 引用全局字典：四个键原样带走（typeKey / 名称 / 结构 / 固定候选码），
+      // 少了它们，移植来的选项字段会变成空下拉或另造一份同名字典。
+      const ref = String(f.dictRef || "").trim();
+      if (ref) {
+        out.dictRef = ref;
+        out.dictName = String(f.dictName || "").trim();
+        out.dictStru = String(f.dictStru || "").trim();
+        out.dictItems = Array.isArray(f.dictItems) ? f.dictItems : [];
+      }
       return out;
     });
 }
+function pTransplantSpec(picked) {
+  const tp = P.transplant;
+  if (!tp || !tp.targetFile) return null;
+  if (!picked.includes(tp.targetFile)) return null;
+  return {
+    targetFile: tp.targetFile,
+    link: tp.link || null,
+    linkReuse: !!tp.linkReuse,
+    maps: Array.isArray(tp.maps) ? tp.maps : [],
+  };
+}
+
+// 只配联动 = 对象一个字节都没改：zip 出包没东西可出，只能导出 Excel 重新出包。
+let pSpecOnlyLinkage = false;
+
 function pSpec(targets) {
   if (!P.snap) throw new Error("请先上传原来的 zip 包");
   const picked = targets || Array.from(P.selected);
@@ -557,8 +631,14 @@ function pSpec(targets) {
   const renames = pRenamePairs();
   // 勾了「关联项目」时允许一个字段都不填：纯对齐（覆盖已有字段定义 + 补链接字段）
   const linkProject = picked.filter((f) => P.link.has(f));
+  const transplant = pTransplantSpec(picked);
+  pSpecOnlyLinkage = false;
   if (!newFields.length && !renames.length && !linkProject.length) {
-    throw new Error("请至少改一个字段名称、填一个新字段，或勾选「关联项目」");
+    // 「只给已有字段配联动」不产生任何对象改动，但导出 Excel 时要带上映射
+    if (!transplant || !transplant.maps.length) {
+      throw new Error("请至少改一个字段名称、填一个新字段，或勾选「关联项目」");
+    }
+    pSpecOnlyLinkage = true;
   }
   // 已有字段改名按 file 分开传（不同对象可以有同名字段：name 几乎每个对象都有）。
   // byTarget 里同时带上新字段：后端 _fields_for 优先读 byTarget，漏掉就等于新字段丢了。
@@ -573,6 +653,8 @@ function pSpec(targets) {
       seen.add(r.code);
     });
     newFields.forEach((f) => {
+      // 移植行只属于它的目标对象：同一批草稿加给多个对象时，别撒到别人身上
+      if (f.toFile && f.toFile !== file) return;
       if (have.has(f.code)) {
         // 已经有这个字段：只认名称；定义照原样带上，让后端在报告里写明「已忽略」
         if (!f.name || seen.has(f.code)) return;
@@ -602,6 +684,9 @@ function pSpec(targets) {
     syncForm: pId("patchSyncForm").checked,
     linkProject,
     align,
+    // 联动属于表单：只有「导出规格 Excel → 重新出包」这条路上才写得到，
+    // zip 出包（build_patch）只看对象 XML，拿到这个键也不会用它。
+    transplant: transplant || null,
   };
 }
 
@@ -940,12 +1025,803 @@ async function pChatSend() {
   }
 }
 
+/* ---------------- ⑤ 从其它对象移植（v8） ----------------
+   设计稿：out/界面设计-v8/字段移植/（落地说明同目录）。
+
+   字段定义来自服务端对来源对象的解析（包里的 bo XML / 目标库 iform_bo_attr），
+   这里只负责：挑来源对象 → 勾字段 → 决定「关联并联动 / 仅复制」→ 写进草稿。
+
+   坑（设计时踩过，落地照做）：
+     · 弹窗宽度必须用 #ptMask 提权，v3 层把所有 .pl-modal 钉在 560px；
+     · 弹窗 body 自带 20px 内边距，要显式归零，否则和各栏内边距叠成双份；
+     · 系统字段默认折叠，不参与勾选；
+     · 「项目已有」默认不勾，勾了只配联动、不新增字段。
+*/
+const PT = {
+  tab: "pack",
+  picked: "",
+  src: null,            // {code,name,kind}
+  fields: [],
+  target: null,         // {file,code,name}
+  checked: new Set(),
+  way: "link",
+  sysOpen: false,
+  search: "",
+  noLink: new Set(),    // 映射里选了「不联动」的来源字段编码
+  linkReuse: null,
+  hasForm: true,
+  linkName: "",
+  linkCode: "",
+  loading: false,
+  error: "",
+  dbLoaded: false,
+  dbReady: false,
+  dbList: [],
+  upload: { name: "", buf: null, objects: null },
+  pendingRestore: null,
+};
+
+const PT_ICON_SEARCH =
+  '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" ' +
+  'stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.4"/>' +
+  '<path d="M10.4 10.4L14 14"/></svg>';
+
+function pTransTarget() {
+  if (!P.snap) return null;
+  const files = Array.from(P.selected);
+  if (files.length !== 1) return null;
+  const obj = (P.snap.objects || []).find((o) => o.file === files[0]);
+  return obj ? { file: obj.file, code: obj.code, name: obj.name || obj.code } : null;
+}
+
+function pTransPackList() {
+  const seen = new Map();
+  ((P.snap && P.snap.objects) || []).forEach((o) => {
+    if (!o.code || !PT.target || o.code === PT.target.code) return;
+    if (!seen.has(o.code)) {
+      seen.set(o.code, { code: o.code, name: o.name || o.code,
+                         count: o.fieldCount || (o.fields || []).length });
+    }
+  });
+  return Array.from(seen.values());
+}
+
+function pTransTypeLabel(code) {
+  const list = (P.snap && P.snap.types) || [];
+  const hit = list.find((t) => t.code === code);
+  return hit ? hit.label : (code || "字符串");
+}
+
+/* 打开：默认落在「本包内」；包里只有当前对象时退到目标库，再退到上传。
+   调整（pOpenTransplant(true)）时用 P.transplant 里存的勾选还原。 */
+function pTransOpen(adjust = false) {
+  if (!P.snap) { toast("请先上传原包，再移植字段"); return; }
+  const tgt = pTransTarget();
+  if (!tgt) {
+    const n = P.selected.size;
+    toast(n ? "一次只给一个对象移植：先只勾选一个" : "请先在「选择对象」里勾选一个对象", 5200);
+    return;
+  }
+  PT.target = tgt;
+  // 一次只保留一份移植结果：换目标对象再移植时，旧目标的移植行一起清掉，
+  // 否则 P.transplant 被覆盖后，那些行会变成「没有来源、也没有联动」的孤儿行。
+  if (!adjust && P.transplant && P.transplant.targetFile !== tgt.file) {
+    P.fields = P.fields.filter((f) => !f.from);
+    pClearTransplant();
+  }
+  PT.tab = "pack";
+  PT.picked = "";
+  PT.src = null;
+  PT.fields = [];
+  PT.checked = new Set();
+  PT.noLink = new Set();
+  PT.way = "link";
+  PT.sysOpen = false;
+  PT.search = "";
+  PT.linkReuse = null;
+  PT.hasForm = true;
+  PT.linkName = "";
+  PT.linkCode = "";
+  PT.loading = false;
+  PT.error = "";
+  PT.upload = { name: "", buf: null, objects: null };
+  PT.pendingRestore = null;
+
+  if (adjust && P.transplant && P.transplant.targetFile === tgt.file) {
+    const tp = P.transplant;
+    PT.tab = (tp.source && tp.source.kind) || "pack";
+    PT.way = tp.way || "link";
+    PT.linkName = tp.linkName || (tp.link && tp.link.name) || "";
+    PT.linkCode = tp.linkCode || (tp.link && tp.link.code) || "";
+    if (PT.tab === "upload") {
+      // 调整时拿不到上次的文件句柄：让用户重选 zip，别显示一个读不出字段的来源
+      PT.tab = "upload";
+      PT.picked = "";
+    } else {
+      PT.picked = (tp.source && tp.source.code) || "";
+      PT.pendingRestore = { code: PT.picked, checked: tp.checked || [],
+                            noLink: tp.noLink || [], way: PT.way,
+                            linkName: PT.linkName, linkCode: PT.linkCode };
+      if (PT.picked) PT.loading = true;      // 先显示「正在读取」，别闪一下空态
+    }
+  }
+
+  pId("ptMask").hidden = false;
+  document.body.classList.add("pl-modal-open");
+  pTransRender();
+  pTransLoadDb();
+  if (PT.picked && PT.tab !== "upload") pTransLoadFields();
+}
+
+function pTransClose() {
+  const mask = pId("ptMask");
+  if (mask) mask.hidden = true;
+  document.body.classList.remove("pl-modal-open");
+}
+
+async function pTransLoadDb() {
+  if (PT.dbLoaded) { pTransRender(); return; }
+  PT.dbLoaded = true;
+  try {
+    const res = await fetch("/api/objects", { cache: "no-store" });
+    const d = await res.json();
+    PT.dbReady = !!d.dbConfigured;
+    PT.dbList = (d.objects || []).map((o) => ({ code: o.code, name: o.name || o.code }));
+  } catch (_) {
+    PT.dbReady = false;
+    PT.dbList = [];
+  }
+  // 包里没有别的对象时，默认落到目标库（没有就落到上传）
+  if (PT.tab === "pack" && !pTransPackList().length && !PT.picked) {
+    PT.tab = PT.dbReady ? "db" : "upload";
+  }
+  if (!pId("ptMask").hidden) pTransRender();
+}
+
+/* ---------------- 弹窗渲染 ---------------- */
+
+function pTransRender() {
+  const body = pId("ptBody");
+  if (!body || !PT.target) return;
+  pId("ptSub").textContent = `把别的对象里现成的字段，照原样加到「${PT.target.name}」上`;
+  // 勾一个字段就整块重画（右栏映射要跟着变）；不记住滚动位置的话，
+  // 勾到第 20 行会「跳回顶部」，用户以为勾错了。
+  const keepScroll = {};
+  [".pt-fields", ".pt-objs"].forEach((sel) => {
+    const el = body.querySelector(sel);
+    if (el) keepScroll[sel] = el.scrollTop;
+  });
+  const keepBody = body.scrollTop;
+  body.innerHTML =
+    '<div class="pt-main">' + pTransRenderSource() + pTransRenderFields() + "</div>" +
+    '<div class="pt-side">' + pTransRenderWay() + "</div>";
+  Object.keys(keepScroll).forEach((sel) => {
+    const el = body.querySelector(sel);
+    if (el) el.scrollTop = keepScroll[sel];
+  });
+  body.scrollTop = keepBody;
+  pTransRenderFoot();
+  pTransBind();
+}
+
+function pTransSrcTabs() {
+  const pack = pTransPackList();
+  return '<div class="pt-src-tabs" id="ptSrcTabs" role="tablist">' +
+    `<button type="button" data-src="pack"${PT.tab === "pack" ? ' class="on"' : ""}>本包内<span class="pt-n">${pack.length}</span></button>` +
+    `<button type="button" data-src="db"${PT.tab === "db" ? ' class="on"' : ""}>目标库</button>` +
+    `<button type="button" data-src="upload"${PT.tab === "upload" ? ' class="on"' : ""}>上传 zip</button>` +
+    "</div>";
+}
+
+function pTransObjTile(o) {
+  const on = o.code === PT.picked;
+  return `<button type="button" class="pt-obj${on ? " on" : ""}" data-obj="${pEsc(o.code)}">` +
+    `<b>${pEsc(o.name)}</b><code>${pEsc(o.code)}</code>` +
+    (o.count != null ? `<span class="pt-cnt">${o.count} 字段</span>` : "") + "</button>";
+}
+
+function pTransEmpty(icon, html) {
+  return `<div class="pt-src-empty"><svg class="i"><use href="#${icon}"/></svg><span>${html}</span></div>`;
+}
+
+function pTransRenderSource() {
+  const head = '<div class="pt-sec-head"><b>来源对象</b>' +
+    '<span class="hint">只读取字段定义，不会改动来源对象</span></div>';
+  let row = '<div class="pt-src-row">' + pTransSrcTabs();
+  let body = "";
+
+  if (PT.tab === "pack") {
+    row += "</div>";
+    const list = pTransPackList();
+    body = list.length
+      ? '<div class="pt-objs">' + list.map(pTransObjTile).join("") + "</div>"
+      : pTransEmpty("i-info", "包里只有当前对象。换「目标库」选一个，或上传来源对象的 zip");
+  } else if (PT.tab === "db") {
+    if (!PT.dbLoaded) {
+      row += "</div>";
+      body = pTransEmpty("i-db", "正在读取目标库里的对象…");
+    } else if (!PT.dbReady) {
+      row += "</div>";
+      body = pTransEmpty("i-db",
+        '未连接数据库，读不到目标库里的对象。<button type="button" class="linkbtn" id="ptGoSet">打开设置</button>');
+    } else {
+      const kw = PT.search.trim().toLowerCase();
+      const list = PT.dbList.filter((o) => PT.target && o.code !== PT.target.code)
+        .filter((o) => !kw || o.code.toLowerCase().includes(kw) || String(o.name).includes(kw));
+      row += '  <div class="pt-search">' + PT_ICON_SEARCH +
+        `  <input id="ptSearch" type="search" placeholder="按名称或编码找对象" value="${pEsc(PT.search)}"></div></div>`;
+      body = list.length
+        ? '<div class="pt-objs">' + list.map(pTransObjTile).join("") + "</div>"
+        : pTransEmpty("i-info", "没有匹配的对象，换个关键词");
+    }
+  } else {
+    row += "</div>";
+    if (!PT.upload.buf) {
+      body = pTransEmpty("i-sheet",
+        '选来源对象的导出 zip，读完即用、不会保存。' +
+        '<button type="button" class="btn ghost sm" id="ptPickZip">选择 zip</button>');
+    } else if (!PT.upload.objects) {
+      body = pTransEmpty("i-sheet", `正在读取「${pEsc(PT.upload.name)}」…`);
+    } else if (!PT.upload.objects.length) {
+      body = pTransEmpty("i-info", PT.error
+        ? `没能读取这份 zip：${pEsc(PT.error)}`
+        : "这份 zip 里没有业务对象，换一份");
+    } else {
+      body = '<div class="pt-objs">' + PT.upload.objects.map(pTransObjTile).join("") + "</div>" +
+        '<div class="hint" style="margin-top:6px">' + pEsc(PT.upload.name) +
+        ' · <button type="button" class="linkbtn" id="ptPickZip">换一份</button></div>';
+    }
+  }
+  return head + row + body;
+}
+
+function pTransRowKind(f) {
+  if (f.system) return "sys";
+  if (f.exists) return "exists";
+  if (f.sameName) return "same";
+  return "new";
+}
+
+function pTransRenderFields() {
+  const head = (extra) =>
+    '<div class="pt-sec-head"><b>选择字段</b>' + extra + "</div>";
+  if (!PT.picked) {
+    return head("") + '<div class="pt-empty"><b>先选一个来源对象</b><span>上面三处都可以</span></div>';
+  }
+  if (PT.loading) {
+    return head("") + '<div class="pt-empty"><b>正在读取字段…</b><span>定义照搬，不做转写</span></div>';
+  }
+  if (PT.error) {
+    return head("") + `<div class="pt-empty"><b>没能读取来源字段</b><span>${pEsc(PT.error)}</span></div>`;
+  }
+
+  const src = PT.src || { name: "", code: "" };
+  const rows = PT.fields.map((f) => ({ f, kind: pTransRowKind(f) }));
+  const biz = rows.filter((r) => r.kind !== "sys");
+  const sys = rows.filter((r) => r.kind === "sys");
+  const transferable = biz.filter((r) => r.kind !== "exists" || PT.way === "link");
+
+  const headHtml = '<div class="pt-sec-head"><b>选择字段</b>' +
+    `<span class="pt-picked">来自 <b>${pEsc(src.name)}</b><code>${pEsc(src.code)}</code></span>` +
+    '<span class="pt-grow"></span>' +
+    `<span class="hint" id="ptCount">${PT.checked.size ? `已选 ${PT.checked.size} 个` : ""}</span>` +
+    (transferable.length ? '<button type="button" class="linkbtn" id="ptAll">全选</button>' : "") +
+    "</div>";
+
+  let table = "";
+  if (!biz.length) {
+    table = '<div class="pt-empty"><b>这个对象没有业务字段</b><span>换一个来源对象</span></div>';
+  } else if (!transferable.length) {
+    table = '<div class="pt-empty"><b>没有可移植的字段</b>' +
+      `<span>「${pEsc(src.name)}」的业务字段，「${pEsc(PT.target.name)}」上都已经有了</span></div>`;
+  } else {
+    const rowHtml = (r) => {
+      const { f, kind } = r;
+      const off = kind === "exists" && PT.way === "copy";
+      const on = PT.checked.has(f.code);
+      let tag = "";
+      if (kind === "exists") {
+        tag = off
+          ? '<span class="pt-tag off">已有，不需再加</span>'
+          : (on ? '<span class="pt-tag link">只配联动</span>' : '<span class="pt-tag exists">本项目已有</span>');
+      } else if (kind === "same") {
+        tag = '<span class="pt-tag same">同名</span>';
+      }
+      const cls = off ? " is-exists is-off" : (kind === "exists" ? " is-exists" : "");
+      return `<tr class="pt-row${cls}" data-code="${pEsc(f.code)}">` +
+        `<td class="pt-col-chk"><input type="checkbox" data-chk="${pEsc(f.code)}"${on ? " checked" : ""}${off ? " disabled" : ""}></td>` +
+        `<td class="pt-col-name" title="${pEsc(f.name)}">${pEsc(f.name)}</td>` +
+        `<td title="${pEsc(f.code)}"><code>${pEsc(f.code)}</code></td>` +
+        `<td class="pt-col-type" title="${pEsc(pTransTypeLabel(f.type))}${f.objectType ? ` · ${pEsc(f.objectType)}` : ""}">` +
+        `${pEsc(pTransTypeLabel(f.type))}${f.type === "object" && f.objectType ? `<small>${pEsc(f.objectType)}</small>` : ""}</td>` +
+        `<td class="pt-col-tag">${tag}</td>` +
+        "</tr>";
+    };
+    table =
+      '<div class="pt-fields"><table>' +
+      '<colgroup><col style="width:6%"><col style="width:31%"><col style="width:33%">' +
+      '<col style="width:13%"><col style="width:17%"></colgroup>' +
+      '<thead><tr>' +
+      '<th></th><th>字段名称</th><th>字段编码</th><th>类型</th><th>状态</th>' +
+      "</tr></thead><tbody>" +
+      biz.map(rowHtml).join("") +
+      (PT.sysOpen ? sys.map((r) =>
+        `<tr class="is-sys"><td></td><td class="pt-col-name">${pEsc(r.f.name)}</td>` +
+        `<td><code>${pEsc(r.f.code)}</code></td><td class="pt-col-type">${pEsc(pTransTypeLabel(r.f.type))}</td>` +
+        '<td><span class="pt-tag off">系统字段</span></td></tr>').join("") : "") +
+      "</tbody></table>" +
+      (sys.length
+        ? `<div class="pt-sys-toggle"><button type="button" id="ptSys">${PT.sysOpen ? "收起" : "显示"} ${sys.length} 个系统字段</button></div>`
+        : "") +
+      "</div>";
+  }
+  return headHtml + table;
+}
+
+function pTransRenderWay() {
+  if (!PT.picked || !PT.src) {
+    return '<div class="pt-sec-head"><b>移植方式</b></div>' +
+      '<div class="pt-empty">选好来源对象后，在这里决定怎么放</div>';
+  }
+  const src = PT.src;
+  const link = PT.way === "link";
+  const ways =
+    '<div class="pt-sec-head"><b>移植方式</b></div>' +
+    '<div class="pt-ways">' +
+    `<label class="pt-way"><input type="radio" name="ptWay" value="link"${link ? " checked" : ""}>` +
+    `  <span class="pt-way-tx"><b>关联并联动</b><span>加一个「${pEsc(src.name)}」字段，选中后自动带入勾选的字段</span></span></label>` +
+    '<label class="pt-way"><input type="radio" name="ptWay" value="copy"' + (link ? "" : " checked") + ">" +
+    '  <span class="pt-way-tx"><b>仅复制字段</b><span>只照搬字段定义，不建关联，数据各存各的</span></span></label>' +
+    "</div>";
+
+  if (!link) {
+    return ways +
+      '<div class="pt-help">复制过去的是字段定义：类型、长度、选项值与来源一致。' +
+      "数据各存各的，改了一边，另一边不变。</div>";
+  }
+
+  const reuse = PT.linkReuse;
+  const linkRow = reuse
+    ? '<div class="pt-k pt-k-row">关联字段</div>' +
+      `<div class="pt-link-row"><span class="pt-reuse">复用已有 ${pEsc(reuse.name)} <code>${pEsc(reuse.code)}</code></span></div>` +
+      `<div class="pt-link-hint">「${pEsc(PT.target.name)}」已经关联了「${pEsc(src.name)}」，不再新建</div>`
+    : '<div class="pt-k pt-k-row">关联字段</div>' +
+      '<div class="pt-link-row">' +
+      `<label>名称<input type="text" id="ptLinkName" value="${pEsc(PT.linkName)}"></label>` +
+      `<label>编码<input type="text" id="ptLinkCode" class="code" value="${pEsc(PT.linkCode)}" spellcheck="false"></label>` +
+      "</div>" +
+      `<div class="pt-link-hint">新建一个「对象」字段，指向「${pEsc(src.name)}」</div>`;
+
+  const rows = [...PT.checked].map((code) => {
+    const f = PT.fields.find((x) => x.code === code);
+    if (!f) return "";
+    const hit = (PT.target && ((P.snap.objects || []).find((o) => o.file === PT.target.file) || {}).fields || [])
+      .find((x) => x.code === code);
+    const toName = hit ? hit.name : f.name;
+    const off = PT.noLink.has(code);
+    // 「已有」字段勾选的唯一目的就是配联动，不给「不联动」——想不联动就不勾它。
+    const ctl = hit
+      ? '<span class="pt-tag link">联动</span>'
+      : `<select data-map="${pEsc(code)}"><option value="1"${off ? "" : " selected"}>联动</option>` +
+        `<option value="0"${off ? " selected" : ""}>不联动</option></select>`;
+    return '<div class="pt-map-row">' +
+      `<span class="pt-to" title="${pEsc(toName)}">${pEsc(toName)} <small>${hit ? "已有" : "新增"}</small></span>` +
+      "<i>←</i>" +
+      `<span class="pt-from" title="${pEsc(src.name)} · ${pEsc(f.name)}">${pEsc(src.name)} · ${pEsc(f.name)}</span>` +
+      ctl + "</div>";
+  }).join("");
+
+  const map = rows
+    ? `<div class="pt-map"><div class="pt-map-head">选中「${pEsc(src.name)}」记录后自动带入</div>${rows}</div>`
+    : '<div class="pt-map"><div class="pt-map-head pt-map-off">勾选字段后，在这里决定哪些自动带入</div></div>';
+
+  // 联动只写进表单层：先提醒「包里有没有表单」，再说「zip 出包带不上」
+  const tip = !PT.hasForm
+    ? '<div class="pt-tip"><svg class="i"><use href="#i-info"/></svg>' +
+      `<span>这份包里没有「${pEsc(PT.target.name)}」的表单：联动写不进 Excel。` +
+      "可改「仅复制字段」，或换一份带表单的包</span></div>"
+    : (rows
+      ? '<div class="pt-tip"><svg class="i"><use href="#i-info"/></svg>' +
+        "<span>联动属于表单：仅「生成新包」只加对象字段。要联动，请导出 Excel 重新出包</span></div>"
+      : "");
+  return ways + '<div class="pt-link">' + linkRow + map + "</div>" + tip;
+}
+
+function pTransTally() {
+  let add = 0;
+  let linkN = 0;
+  PT.checked.forEach((code) => {
+    const f = PT.fields.find((x) => x.code === code);
+    if (!f) return;
+    if (f.exists) {
+      if (PT.way === "link" && !PT.noLink.has(code)) linkN += 1;
+    } else {
+      add += 1;
+    }
+  });
+  const newLink = PT.way === "link" && PT.src && !PT.linkReuse ? 1 : 0;
+  return { add, linkN, newLink };
+}
+
+function pTransRenderFoot() {
+  const hint = pId("ptFootHint");
+  const go = pId("ptGo");
+  if (!hint || !go) return;
+  const n = pTransTally();
+  const total = n.add + n.newLink;
+  const parts = [];
+  if (total) parts.push(`新增 ${total} 个字段` + (n.newLink ? "（含 1 个关联字段）" : ""));
+  if (n.linkN) parts.push(`为 ${n.linkN} 个字段配联动`);
+  hint.textContent = parts.join("，") || "还没勾选字段";
+
+  if (!PT.src || (!total && !n.linkN)) {
+    go.disabled = true;
+    go.textContent = "加入";
+  } else if (!total) {
+    go.disabled = false;
+    go.textContent = `为 ${n.linkN} 个字段配联动`;
+  } else {
+    go.disabled = false;
+    go.textContent = `加入 ${total} 个字段`;
+  }
+}
+
+/* ---------------- 交互 ---------------- */
+
+function pTransBind() {
+  const body = pId("ptBody");
+  if (!body) return;
+  body.querySelectorAll("[data-src]").forEach((b) => {
+    b.onclick = () => {
+      if (PT.tab === b.dataset.src) return;
+      PT.tab = b.dataset.src;
+      PT.picked = "";
+      PT.src = null;
+      PT.fields = [];
+      PT.checked = new Set();
+      PT.noLink = new Set();
+      PT.error = "";
+      PT.loading = false;
+      PT.search = "";
+      pTransRender();
+    };
+  });
+  body.querySelectorAll("[data-obj]").forEach((b) => {
+    b.onclick = () => {
+      if (!b.dataset.obj || b.dataset.obj === PT.picked) return;
+      PT.picked = b.dataset.obj;
+      PT.checked = new Set();
+      PT.noLink = new Set();
+      PT.fields = [];
+      PT.src = null;
+      PT.error = "";
+      // 同一来源对象重开时不用再等接口
+      if (PT.pendingRestore) { /* 调整：勾选在字段回来后还原 */ }
+      pTransLoadFields();
+    };
+  });
+  body.querySelectorAll("[data-chk]").forEach((el) => {
+    el.onchange = () => {
+      const code = el.dataset.chk;
+      if (el.checked) PT.checked.add(code); else PT.checked.delete(code);
+      pTransRender();
+    };
+  });
+  body.querySelectorAll('input[name="ptWay"]').forEach((el) => {
+    el.onchange = () => {
+      PT.way = el.value;
+      if (PT.way === "copy") PT.noLink = new Set();
+      pTransRender();
+    };
+  });
+  body.querySelectorAll("[data-map]").forEach((el) => {
+    el.onchange = () => {
+      const code = el.dataset.map;
+      if (el.value === "0") PT.noLink.add(code); else PT.noLink.delete(code);
+      pTransRenderFoot();
+    };
+  });
+  const linkName = pId("ptLinkName");
+  if (linkName) linkName.oninput = () => { PT.linkName = linkName.value; };
+  const linkCode = pId("ptLinkCode");
+  if (linkCode) linkCode.oninput = () => { PT.linkCode = linkCode.value; };
+
+  const all = pId("ptAll");
+  if (all) all.onclick = () => {
+    PT.fields.forEach((f) => {
+      if (f.system) return;
+      if (PT.way === "link" || !f.exists) PT.checked.add(f.code);
+    });
+    pTransRender();
+  };
+  const sys = pId("ptSys");
+  if (sys) sys.onclick = () => { PT.sysOpen = !PT.sysOpen; pTransRender(); };
+  const search = pId("ptSearch");
+  if (search) {
+    search.oninput = () => {
+      PT.search = search.value;
+      const pos = search.selectionStart;
+      pTransRender();
+      const again = pId("ptSearch");
+      if (again) { again.focus(); again.setSelectionRange(pos, pos); }
+    };
+  }
+  const pickZip = pId("ptPickZip");
+  if (pickZip) pickZip.onclick = () => pId("ptZipInput").click();
+  const goSet = pId("ptGoSet");
+  if (goSet) goSet.onclick = () => {
+    pTransClose();
+    const m = document.querySelector('.mode[data-mode="settings"]');
+    if (m) m.click();
+  };
+}
+
+function pTransPostJson(path, payload) {
+  return fetch(path, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload || {}),
+  }).then(async (res) => {
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok || d.ok === false) throw new Error(d.error || `读取失败 ${res.status}`);
+    return d;
+  });
+}
+
+function pTransPostRaw(path, buf) {
+  return fetch(path, {
+    method: "POST", body: buf,
+    headers: { "Content-Type": "application/octet-stream" },
+  }).then(async (res) => {
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok || d.ok === false) throw new Error(d.error || `读取失败 ${res.status}`);
+    return d;
+  });
+}
+
+async function pTransLoadFields() {
+  if (!PT.picked) return;
+  PT.loading = true;
+  PT.error = "";
+  pTransRender();
+  try {
+    let d;
+    if (PT.tab === "upload") {
+      if (!PT.upload.buf) throw new Error("请先选择来源对象的 zip");
+      const q = new URLSearchParams({ kind: "upload", token: P.snap.token,
+                                      target: PT.target.file, src: PT.picked });
+      d = await pTransPostRaw(`/api/patch/transplant/inspect?${q.toString()}`, PT.upload.buf);
+    } else {
+      d = await pTransPostJson("/api/patch/transplant/inspect", {
+        token: P.snap.token, targetFile: PT.target.file,
+        source: { kind: PT.tab, code: PT.picked },
+      });
+    }
+    PT.src = d.source || null;
+    PT.fields = d.fields || [];
+    PT.linkReuse = d.linkReuse || null;
+    PT.hasForm = d.hasForm !== false;
+    PT.linkName = (d.source && d.source.name) || PT.picked;
+    PT.linkCode = (d.source && d.source.code) || PT.picked;
+    if (PT.pendingRestore) {
+      const st = PT.pendingRestore;
+      /* 只在「为同一个来源对象重开」时还原；换了对象就按新对象来 */
+      if (st.code === PT.picked) {
+        PT.way = st.way || "link";
+        PT.checked = new Set((st.checked || []).filter(
+          (c) => PT.fields.some((f) => f.code === c && !f.system)));
+        PT.noLink = new Set(st.noLink || []);
+        if (st.linkName) PT.linkName = st.linkName;
+        if (st.linkCode) PT.linkCode = st.linkCode;
+      }
+      PT.pendingRestore = null;
+    }
+  } catch (err) {
+    PT.src = null;
+    PT.fields = [];
+    PT.error = err.message || String(err);
+  } finally {
+    PT.loading = false;
+    pTransRender();
+  }
+}
+
+async function pTransReadZip(file) {
+  if (!file) return;
+  if (!/\.zip$/i.test(file.name)) { toast("请选择 .zip 文件"); return; }
+  PT.upload = { name: file.name, buf: null, objects: null };
+  PT.picked = "";
+  PT.src = null;
+  PT.fields = [];
+  PT.checked = new Set();
+  PT.error = "";
+  pTransRender();
+  try {
+    const buf = await file.arrayBuffer();
+    PT.upload.buf = buf;
+    const q = new URLSearchParams({ kind: "upload", token: P.snap.token,
+                                    target: PT.target.file });
+    const d = await pTransPostRaw(`/api/patch/transplant/inspect?${q.toString()}`, buf);
+    PT.upload.objects = d.objects || [];
+    if (PT.upload.objects.length === 1) {
+      PT.picked = PT.upload.objects[0].code;
+      pTransLoadFields();
+      return;
+    }
+  } catch (err) {
+    PT.upload.objects = [];
+    PT.error = err.message || String(err);
+  }
+  pTransRender();
+}
+
+/* 写进草稿：先剔除上一次移植的行，再按当前勾选重建，避免「调整」后重复。 */
+function pTransApply() {
+  const src = PT.src;
+  const tgt = PT.target;
+  if (!src || !tgt) return;
+
+  const tgtObj = (P.snap.objects || []).find((o) => o.file === tgt.file) || {};
+  const tgtCodes = new Set((tgtObj.fields || []).map((f) => f.code));
+  const tgtNames = new Set((tgtObj.fields || []).map((f) => f.name));
+  const n = pTransTally();
+
+  let newLink = false;
+  let link = null;
+  if (PT.way === "link") {
+    if (PT.linkReuse) {
+      link = { code: PT.linkReuse.code, name: PT.linkReuse.name, reuse: true };
+    } else {
+      const code = String(PT.linkCode || "").trim();
+      const name = String(PT.linkName || "").trim() || src.name;
+      if (!code) { toast("关联字段编码不能为空"); return; }
+      if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(code)) {
+        toast("关联字段编码需英文开头，只用字母、数字、下划线"); return;
+      }
+      if (tgtCodes.has(code)
+          || P.fields.some((f) => f.code === code
+            && (!f.toFile || f.toFile === tgt.file))) {
+        toast(`编码 ${code} 已被占用，换一个`); return;
+      }
+      link = { code, name, reuse: false };
+    }
+  }
+
+  // 先剔除上一次移植加入的行（只动这个目标对象的），cancel 时不会提前删
+  P.fields = P.fields.filter((f) => !(f.from && f.toFile === tgt.file));
+  pMoreOpen = new Set();
+
+  const maps = [];
+  const addedIndexes = [];
+  let copied = 0;                  // 照搬过来的字段数（不含关联字段本身）
+  if (link && !link.reuse) {
+    P.fields.push({ ...pEmptyField(), code: link.code, name: link.name,
+                    type: "object", objectType: src.code,
+                    src: `transplant@${src.name}`, from: src.name, toFile: tgt.file });
+    addedIndexes.push(P.fields.length - 1);
+    newLink = true;
+  }
+
+  [...PT.checked].forEach((code) => {
+    const f = PT.fields.find((x) => x.code === code);
+    if (!f) return;
+    const exists = tgtCodes.has(code);
+    if (!exists) {
+      if (P.fields.some((x) => x.code === code
+                        && (!x.toFile || x.toFile === tgt.file))) return;
+      P.fields.push({
+        ...pEmptyField(),
+        code: f.code,
+        name: f.name || (tgtNames.has(f.code) ? f.name : f.code),
+        type: f.type || "varchar",
+        objectType: f.objectType || "",
+        choices: (f.choices || []).join("，"),
+        length: f.length == null ? "" : String(f.length),
+        precision: f.precision == null ? "" : String(f.precision),
+        default: f.default || "",
+        required: !!f.required,
+        dictRef: f.dictRef || "",
+        dictName: f.dictName || "",
+        dictStru: f.dictStru || "",
+        dictItems: Array.isArray(f.dictItems) ? f.dictItems : [],
+        src: `transplant@${src.name}`, from: src.name, toFile: tgt.file,
+      });
+      addedIndexes.push(P.fields.length - 1);
+      copied += 1;
+    }
+    if (PT.way === "link" && !PT.noLink.has(code)) {
+      maps.push({ column: f.column, field: code, label: f.name });
+    }
+  });
+
+  P.transplant = {
+    targetFile: tgt.file,
+    targetCode: tgt.code,
+    source: { code: src.code, name: src.name, kind: PT.tab },
+    link,
+    linkReuse: PT.way === "link" && !!PT.linkReuse,
+    way: PT.way,
+    linkName: link && link.name,
+    linkCode: link && link.code,
+    maps,
+    hasForm: PT.hasForm,
+    checked: [...PT.checked],
+    noLink: [...PT.noLink],
+    added: copied,
+    newLink,
+  };
+
+  pRenderFields();
+  pHint();
+  if (addedIndexes.length) pFlashRows(addedIndexes);
+  pPaintTransNote();
+  pTransClose();
+  const total = copied;
+  const bits = [];
+  if (total) bits.push(`已从「${src.name}」移植 ${total} 个字段`);
+  if (newLink) bits.push(`新建关联字段「${link.name}」`);
+  else if (link && link.reuse) bits.push(`复用已有「${link.name}」`);
+  if (maps.length) bits.push(`${maps.length} 个联动`);
+  const msg = total ? bits.join("，")
+    : `已为「${src.name}」的 ${maps.length} 个字段配联动`
+      + (newLink && link ? `，并新建关联字段「${link.name}」` : "");
+  toast(msg + (total ? "" : "；出包请用「下载规格 Excel」"), total ? 4800 : 6800);
+}
+
+/* 草稿表下方：一句话说清这次移植了什么，带「调整」回弹窗。 */
+function pPaintTransNote() {
+  const host = document.querySelector("#patchFieldsCard .v5a-main");
+  const el = pId("ptDraftNote");
+  const tp = P.transplant;
+  if (!host) return;
+  const keep = tp && (P.snap.objects || []).some((o) => o.file === tp.targetFile)
+    && P.selected.has(tp.targetFile);
+  if (!keep) { if (el) el.remove(); return; }
+  let box = el;
+  if (!box) {
+    box = document.createElement("div");
+    box.id = "ptDraftNote";
+    box.className = "pt-draft-note";
+    host.insertBefore(box, host.querySelector(".v5a-draftfoot"));
+  }
+  const d = tp;
+  const bits = [];
+  const srcName = pEsc(d.source.name);
+  if (d.added) {
+    bits.push(`已从「${srcName}」移植 ${d.added} 个字段`);
+    if (d.newLink && d.link) bits.push(`新建关联字段「${pEsc(d.link.name)}」`);
+    else if (d.linkReuse) bits.push(`复用已有「${srcName}」的关联字段`);
+    if (d.maps.length) bits.push(`选中后自动带入 ${d.maps.length} 个`);
+  } else if (d.maps.length) {
+    bits.push(`已从「${srcName}」为 ${d.maps.length} 个字段配联动`);
+    if (d.newLink && d.link) bits.push(`新建关联字段「${pEsc(d.link.name)}」`);
+  } else if (d.newLink && d.link) {
+    bits.push(`已新建关联字段「${pEsc(d.link.name)}」，还没勾要带入的字段`);
+  }
+  box.innerHTML =
+    '<svg class="i"><use href="#i-link"/></svg>' +
+    `<span>${bits.join("，")}</span>` +
+    '<button type="button" class="linkbtn" id="ptAgain">调整</button>';
+  const again = pId("ptAgain");
+  if (again) again.onclick = () => pTransOpen(true);
+}
+
+function pClearTransplant() {
+  P.transplant = null;
+  const el = pId("ptDraftNote");
+  if (el) el.remove();
+}
+
 /* ---------------- ④ 出包 ---------------- */
 
 async function pPreview(btn) {
   pBusy(btn, true, "正在预览…");
   try {
-    const res = await pApi("/api/patch/dry-run", pSpec());
+    const spec = pSpec();
+    if (pSpecOnlyLinkage) {
+      toast("联动只写在表单里：请点「下载规格 Excel」重新出包", 6800);
+      return;
+    }
+    const res = await pApi("/api/patch/dry-run", spec);
     const data = await res.json();
     const box = pId("patchReport");
     box.hidden = false;
@@ -957,6 +1833,10 @@ async function pPreview(btn) {
 async function pBuild(btn) {
   const spec = (() => { try { return pSpec(); } catch (e) { pFail(e); return null; } })();
   if (!spec) return;
+  if (pSpecOnlyLinkage) {
+    toast("联动只写在表单里：请点「下载规格 Excel」重新出包", 6800);
+    return;
+  }
   const split = pId("patchSplit").checked;
   const jobs = split ? spec.targets.map((t) => [t]) : [spec.targets];
   pBusy(btn, true, "正在生成…");
@@ -1084,6 +1964,30 @@ function pEmptyState() {
 /* ---------------- 绑定 ---------------- */
 
 function pBind() {
+  // 字段移植：入口 + 弹窗（v8）。上传来源 zip 的 input 只建一次，藏在 body 上。
+  const transBtn = pId("patchTransplant");
+  if (transBtn) transBtn.onclick = () => pTransOpen(false);
+  const ptMask = pId("ptMask");
+  if (ptMask) {
+    pId("ptClose").onclick = pTransClose;
+    pId("ptCancel").onclick = pTransClose;
+    pId("ptGo").onclick = pTransApply;
+    ptMask.addEventListener("click", (e) => { if (e.target === ptMask) pTransClose(); });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !ptMask.hidden) pTransClose();
+    });
+    if (!pId("ptZipInput")) {
+      const inp = document.createElement("input");
+      inp.type = "file"; inp.id = "ptZipInput"; inp.accept = ".zip"; inp.hidden = true;
+      document.body.appendChild(inp);
+      inp.onchange = (e) => {
+        const f = e.target.files && e.target.files[0];
+        e.target.value = "";
+        if (f) pTransReadZip(f);
+      };
+    }
+  }
+
   const zipInput = pId("patchZipInput");
   // 选文件守卫必须和普通工作区是同一把锁（app.js 暴露的 window.PP6_PICK）：
   // 两处各自弹一个原生面板，就是用户看到的「同时两个选择窗口」。

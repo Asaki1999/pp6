@@ -796,7 +796,7 @@
               </div>
               <div class="v5a-empty" id="patchEmpty" hidden>
                 <b>还没有要新增的字段</b>
-                <span>在右侧导入 Excel，或直接说出要加的字段</span>
+                <span>在右侧导入 Excel、从其它对象移植，或直接说出要加的字段</span>
               </div>
               <div class="v5a-draftfoot" id="patchDraftFoot">
                 <button type="button" class="btn ghost sm" id="patchAddRow">+ 手动加一行</button>
@@ -830,6 +830,14 @@
                   <button type="button" class="linkbtn" id="patchTplDownload">下载模板</button>
                   <input type="file" id="patchTplInput" accept=".xlsx,.xlsm" hidden>
                 </div>
+                <!-- 移植是「照搬现成定义」的第三条路，放在模板链接之后：
+                     夹在「用文件导入」和模板链接中间会被读成并列的第三种导入。 -->
+                <button type="button" class="btn file-tile" id="patchTransplant"
+                        title="把别的对象里现成的字段照原样加过来">
+                  <span class="ft-ic"><svg class="i"><use href="#i-link"/></svg></span>
+                  <span class="ft-tx"><b class="ft-title">从其它对象移植</b>
+                    <span class="ft-sub">照搬现有对象的字段</span></span>
+                </button>
               </div>
               <div class="v5a-chat" id="v5aChat">
                 <div class="v5a-chathead"><svg class="i sm"><use href="#i-spark"/></svg>AI 调整字段
@@ -1096,6 +1104,28 @@
     <div class="pc-foot">
       <button class="btn ghost" id="pcCancel">取消</button>
       <button class="btn primary" id="pcGo">开始克隆</button>
+    </div>
+  </div>
+</div>
+
+<!-- 字段移植弹窗（v8）：来源对象三档（本包 / 目标库 / 上传 zip）→ 勾字段 →
+     右栏决定「关联并联动」还是「仅复制」。字段定义由服务端从包/库读出，不靠模型转写。 -->
+<div class="pl-mask pt-mask" id="ptMask" hidden>
+  <div class="pl-modal pt-modal" role="dialog" aria-modal="true" aria-labelledby="ptTitle">
+    <div class="pl-modal-head">
+      <div>
+        <h3 id="ptTitle">移植字段</h3>
+        <div class="sub" id="ptSub"></div>
+      </div>
+      <button class="pl-modal-close" id="ptClose" title="关闭（Esc）">×</button>
+    </div>
+    <div class="pl-modal-body pt-body" id="ptBody"></div>
+    <div class="pl-modal-foot">
+      <div class="pt-foot"><span class="hint" id="ptFootHint"></span></div>
+      <span style="display:flex;gap:10px">
+        <button type="button" class="btn ghost" id="ptCancel">取消</button>
+        <button type="button" class="btn primary" id="ptGo">加入</button>
+      </span>
     </div>
   </div>
 </div>

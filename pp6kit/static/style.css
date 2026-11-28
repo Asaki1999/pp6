@@ -6078,3 +6078,264 @@ body.v3 .btn.primary:disabled:hover {
   .q-tools input[type="search"] { width: 100%; }
   .q-hist-item { max-width: 130px; }
 }
+
+/* ============================================================
+   界面 v8 · 存量包修订 · 字段移植（从其它对象照搬字段）
+   ------------------------------------------------------------
+   删掉本段即回退。只作用于「修改字段 → 新增字段」右栏与 #ptMask。
+   字号只用 12 / 14 / 16；间距按 4 的倍数；一屏只有一个实心主按钮。
+   布局：左栏「挑什么」，右栏「怎么放」——左边勾一个，右边映射多一行。
+   ============================================================ */
+
+/* ---------- 入口：与「用文件导入」同构的描边按钮 ----------
+   拉满与「用文件导入」等宽；与上方「用文件导入 + 模板链接」这一组隔开 14px，
+   否则三个东西等距排成一串，看着像并列的三种导入方式。 */
+#patchTransplant { width: 100%; margin-top: 14px; }
+
+/* ---------- 弹窗外框 ---------- */
+/* v3 层把所有 .pl-modal 钉在 560px（body.v3 .pl-modal），单类选择器压不过它；
+   两栏布局至少要 1040，照 #pcMask 的做法用 id 作用域提权。 */
+#ptMask .pl-modal.pt-modal { width: min(1040px, 94vw); max-height: min(92vh, 880px); }
+/* v3 层给 .pl-modal-body 加了 20px 内边距，会和下面各栏自己的内边距叠成双份 */
+body.v3 .pl-modal-body.pt-body {
+  display: grid; grid-template-columns: minmax(0, 1fr) 408px;
+  padding: 0; flex: 1; min-height: 0;
+}
+.pt-main { min-width: 0; padding: 16px 20px 16px 22px; border-right: 1px solid var(--line); }
+.pt-side {
+  display: flex; flex-direction: column; gap: 12px; min-width: 0;
+  padding: 16px 22px; background: var(--surface-2);
+}
+
+.pt-sec-head {
+  display: flex; align-items: center; gap: 8px;
+  min-height: 24px; margin: 0 0 8px;
+}
+.pt-main > .pt-sec-head:not(:first-child) { margin-top: 16px; }
+.pt-sec-head > b { margin-right: 4px; font-size: 14px; font-weight: 600; color: var(--text); }
+.pt-sec-head .hint { font-size: 12px; }
+.pt-grow { flex: 1; }
+
+/* ---------- ① 来源对象 ---------- */
+.pt-src-row { display: flex; align-items: center; gap: 8px; }
+.pt-src-tabs {
+  display: inline-flex; flex: none; gap: 2px; padding: 3px;
+  background: var(--surface-3, #f1f4f8); border-radius: 8px;
+}
+.pt-src-tabs button {
+  height: 28px; padding: 0 12px; border: none; border-radius: 6px;
+  background: transparent; color: var(--text-2);
+  font-size: 12px; cursor: pointer; white-space: nowrap;
+}
+.pt-src-tabs button:hover:not(.on) { color: var(--text); }
+.pt-src-tabs button.on {
+  background: #fff; color: var(--text); font-weight: 600;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, .08);
+}
+.pt-n {
+  margin-left: 4px; padding: 0 5px; border-radius: 8px;
+  background: rgba(18, 110, 250, .10); color: #126efa;
+  font-size: 12px; font-weight: 500;
+}
+
+.pt-search {
+  display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0;
+  height: 34px; padding: 0 10px;
+  border: 1px solid #cdd5e1; border-radius: 7px; background: #fff;
+}
+.pt-search:focus-within { border-color: #126efa; box-shadow: 0 0 0 3px rgba(18, 110, 250, .12); }
+.pt-search input {
+  flex: 1; min-width: 0; border: none; outline: none; background: transparent;
+  font-size: 12px; color: var(--text);
+}
+.pt-search svg { width: 14px; height: 14px; flex: none; color: var(--faint); }
+
+.pt-objs {
+  /* 单列：目标库对象名常有十来个字（「项目类型基本参数独立配置」），
+     两列时名称会被截成「项目类…」，而名称比编码重要 */
+  display: grid; grid-template-columns: minmax(0, 1fr);
+  gap: 6px; margin-top: 8px; max-height: 120px; overflow: auto;
+}
+.pt-obj {
+  display: flex; align-items: center; gap: 8px;
+  height: 36px; padding: 0 10px; text-align: left;
+  border: 1px solid var(--border); border-radius: 8px;
+  background: #fff; color: var(--text); font-size: 12px; cursor: pointer;
+  white-space: nowrap; overflow: hidden;
+}
+.pt-obj:hover { border-color: #126efa; }
+.pt-obj.on { border-color: #126efa; background: #f3f8ff; }
+.pt-obj b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; }
+.pt-obj code { color: var(--faint); font-size: 12px; }
+.pt-obj .pt-cnt { margin-left: auto; color: var(--faint); }
+
+.pt-src-empty {
+  display: flex; align-items: center; gap: 10px;
+  margin-top: 8px; min-height: 52px; padding: 10px 14px;
+  border-radius: 8px; background: var(--surface-2);
+  color: var(--text-2); font-size: 12px;
+}
+.pt-src-empty svg { width: 16px; height: 16px; flex: none; color: var(--faint); }
+
+/* ---------- ② 选择字段 ---------- */
+.pt-picked { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-2); }
+.pt-picked b { font-weight: 600; color: var(--text); }
+.pt-picked code { color: var(--faint); }
+.pt-fields {
+  border: 1px solid var(--border); border-radius: 10px;
+  max-height: 432px; overflow: auto; background: #fff;
+}
+.pt-fields table { width: 100%; border-collapse: collapse; font-size: 12px; }
+/* 固定布局：真实对象名/编码可以很长（progressLightDescription），
+   auto 布局会把「状态」列挤出弹窗；固定后按 colgroup 分配，超长省略。 */
+.pt-fields table { table-layout: fixed; }
+.pt-fields th, .pt-fields td {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.pt-fields .pt-col-tag { overflow: hidden; }
+.pt-fields .pt-tag { max-width: 100%; overflow: hidden; }
+.pt-fields th {
+  position: sticky; top: 0; z-index: 1;
+  padding: 8px 12px; text-align: left; font-weight: 600;
+  background: var(--surface-2); color: var(--text-2);
+  border-bottom: 1px solid var(--border);
+}
+.pt-fields td {
+  padding: 8px 12px; border-bottom: 1px solid var(--line);
+  color: var(--text); vertical-align: middle;
+}
+.pt-fields tbody tr:last-child td { border-bottom: 0; }
+.pt-fields tbody tr:hover td { background: #f8fbff; }
+.pt-fields code { color: var(--text-2); font-size: 12px; }
+.pt-fields .pt-col-type { color: var(--text-2); white-space: nowrap; }
+.pt-fields .pt-col-type small { color: var(--faint); margin-left: 4px; }
+.pt-fields input[type="checkbox"] {
+  width: 15px; height: 15px; margin: 0; accent-color: #126efa; vertical-align: -2px;
+}
+.pt-fields tr.is-exists td { background: #fafbfd; }
+.pt-fields tr.is-off td { color: var(--faint); }
+.pt-fields tr.is-off td.pt-col-name { color: var(--text-2); }
+.pt-fields tr.is-sys td { color: var(--faint); }
+
+/* 状态标记：三种底色，各自说明「为什么这一行是这样」 */
+.pt-tag {
+  display: inline-flex; align-items: center; height: 20px; padding: 0 7px;
+  border-radius: 5px; font-size: 12px; white-space: nowrap;
+}
+.pt-tag.exists { background: #eef1f6; color: var(--text-2); }
+.pt-tag.same   { background: #fff4e0; color: #9a5b00; }
+.pt-tag.link   { background: #eef7f1; color: #067a3c; }
+.pt-tag.off    { padding: 0; color: var(--faint); background: transparent; }
+
+.pt-sys-toggle { padding: 6px 12px; background: var(--surface-2); border-top: 1px solid var(--line); }
+.pt-sys-toggle button {
+  padding: 0; border: none; background: transparent;
+  color: #0958d9; font-size: 12px; cursor: pointer;
+}
+.pt-empty { padding: 24px 12px; text-align: center; color: var(--text-2); font-size: 12px; }
+.pt-empty b { display: block; margin-bottom: 4px; font-size: 14px; color: var(--text); }
+
+/* ---------- ③ 移植方式（右栏） ---------- */
+.pt-ways { display: grid; gap: 8px; }
+.pt-way {
+  display: flex; align-items: flex-start; gap: 10px;
+  padding: 10px 12px; border: 1px solid #cdd5e1; border-radius: 10px;
+  background: #fff; cursor: pointer;
+}
+.pt-way:hover { border-color: #9dbef5; }
+.pt-way:has(input:checked) { border-color: #126efa; background: #f3f8ff; }
+.pt-way input { width: 15px; height: 15px; margin: 2px 0 0; accent-color: #126efa; flex: none; }
+.pt-way-tx { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.pt-way-tx b { font-size: 14px; font-weight: 600; color: var(--text); }
+.pt-way-tx span { font-size: 12px; color: var(--text-2); line-height: 1.6; }
+
+.pt-link {
+  padding: 12px 14px;
+  border: 1px solid var(--border); border-radius: 10px; background: #fff;
+}
+.pt-k { font-size: 12px; color: var(--text-2); }
+.pt-k-row { margin-bottom: 8px; }
+.pt-link-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.pt-link-row label {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 12px; color: var(--text-2);
+}
+.pt-link-row input[type="text"] {
+  width: 128px; height: 30px; padding: 0 8px;
+  border: 1px solid #cdd5e1; border-radius: 6px;
+  background: #fff; color: var(--text); font-size: 12px;
+}
+.pt-link-row input.code { width: 124px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.pt-reuse {
+  display: inline-flex; align-items: center; gap: 6px;
+  min-height: 30px; padding: 0 10px; border-radius: 6px;
+  background: #eef7f1; color: #067a3c; font-size: 12px;
+}
+.pt-reuse code { font-size: 12px; }
+.pt-link-hint { margin-top: 6px; font-size: 12px; color: var(--text-2); line-height: 1.6; }
+
+.pt-map { margin-top: 12px; }
+.pt-map-head { margin-bottom: 4px; font-size: 12px; color: var(--text-2); }
+.pt-map-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) 16px minmax(0, 1.25fr) 62px;
+  align-items: center; gap: 8px;
+  padding: 7px 0; border-top: 1px dashed var(--border); font-size: 12px;
+}
+.pt-map-row:first-of-type { border-top: 0; }
+.pt-map-row .pt-to { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pt-map-row .pt-to small { color: var(--text-2); }
+.pt-map-row i { color: var(--faint); font-style: normal; text-align: center; }
+.pt-map-row .pt-from { color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pt-map-row select {
+  height: 28px; padding: 0 4px;
+  border: 1px solid #cdd5e1; border-radius: 6px;
+  background: #fff; color: var(--text); font-size: 12px;
+}
+.pt-map-off { color: var(--faint); }
+.pt-map .pt-tag.link { justify-self: end; }
+
+/* 「仅复制」时右栏的说明：虚线框，和上面的实线卡片区分开，一看就不是可点的东西 */
+.pt-help {
+  padding: 12px 14px; border: 1px dashed #cdd5e1; border-radius: 10px;
+  background: #fff; color: var(--text-2); font-size: 12px; line-height: 1.7;
+}
+
+/* 联动提醒贴着「关联并联动」放，不放页脚：它解释的是这个选项的代价 */
+.pt-tip {
+  display: flex; gap: 8px; margin-top: auto;
+  padding: 10px 12px; border-radius: 8px;
+  background: #fff8e8; border: 1px solid #ffe1a8; color: #8a5a00;
+  font-size: 12px; line-height: 1.6;
+}
+.pt-tip svg { width: 15px; height: 15px; flex: none; margin-top: 2px; }
+
+/* ---------- 页脚：只放计数与按钮 ---------- */
+.pt-modal .pl-modal-foot { justify-content: space-between; }
+.pt-foot { min-width: 0; }
+.pt-foot .hint { font-size: 12px; }
+
+/* ---------- 草稿表里的来源标记：绿色 = 来自别的对象 ---------- */
+body.v3 .v5a-src.transplant { background: #eef7f1; color: #067a3c; }
+/* 引用全局字典的字段：选项列不该给一个空输入框（填了也不会生效） */
+.v5a-dictref {
+  display: inline-flex; align-items: center; height: 24px; padding: 0 8px;
+  border-radius: 5px; background: #eef7f1; color: #067a3c; font-size: 12px;
+}
+
+/* ---------- 草稿表下方：移植结果一句话，带「调整」可回到弹窗 ---------- */
+.pt-draft-note {
+  display: flex; align-items: center; gap: 8px;
+  margin-top: 10px; padding: 8px 12px;
+  border: 1px solid #d6eade; border-radius: 8px;
+  background: #f4faf6; color: #067a3c; font-size: 12px;
+}
+.pt-draft-note .i { width: 15px; height: 15px; flex: none; }
+.pt-draft-note .linkbtn { margin-left: auto; color: #067a3c; }
+
+/* ---------- 窄窗口：两栏改上下堆叠，右栏的映射列收成两列 ---------- */
+@media (max-width: 960px) {
+  body.v3 .pl-modal-body.pt-body { grid-template-columns: minmax(0, 1fr); overflow: auto; }
+  .pt-main { border-right: 0; border-bottom: 1px solid var(--line); }
+  .pt-map-row { grid-template-columns: minmax(0, 1fr) 16px minmax(0, 1fr); }
+  .pt-map-row select, .pt-map .pt-tag.link { grid-column: 1 / -1; justify-self: stretch; }
+}

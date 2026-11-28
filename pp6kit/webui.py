@@ -966,6 +966,32 @@ def patch_workbook(payload: dict) -> tuple[bytes, str]:
     return bo_patch.patched_workbook(raw, spec)
 
 
+def patch_transplant_preview(payload: dict) -> dict:
+    """字段移植预检（来源是当前包 / 目标库）。只读，不改原包。"""
+    from . import transplant as _transplant
+
+    raw, _spec = _patch_spec(payload)
+    source = (payload or {}).get("source") or {}
+    return _transplant.preview(
+        raw,
+        str((payload or {}).get("targetFile") or ""),
+        str(source.get("kind") or "pack"),
+        str(source.get("code") or ""))
+
+
+def patch_transplant_upload(data: bytes, token: str, target_file: str,
+                            code: str = "") -> dict:
+    """字段移植预检（来源是临时上传的 zip）。
+
+    ``code`` 为空 = 只列这份 zip 里有哪些对象（界面先让用户选一个）；
+    带 code = 真正读该对象的字段定义，读完即弃、不落盘。
+    """
+    from . import transplant as _transplant
+
+    return _transplant.preview(_patch_load(token), target_file, "upload", code,
+                               source_data=data)
+
+
 # ---------------------------------------------------------------- 按模块导入
 
 # 系统导出包按模块区分：bo/ form/ data_template/ …；用户上传时经常只有一个模块，
@@ -3811,8 +3837,11 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self._json({"ok": False, "error": str(exc)}, 400)
         elif path == "/api/objects":
-            # 业务对象目录：接了库就是目标库里的真实对象，没接就是随包快照
-            self._json({"ok": True, **objects.status(), "objects": objects.ensure()})
+            # 业务对象目录：接了库就是目标库里的真实对象，没接就是随包快照。
+            # dbConfigured 让「从其它对象移植」能区分「库里没有对象」和「没连库」。
+            from . import projlink as _pl
+            self._json({"ok": True, "dbConfigured": _pl.db_is_configured(),
+                        **objects.status(), "objects": objects.ensure()})
         elif path == "/api/objects/fields":
             # 值来源面板：目标对象有哪些列能当返回列 / 过滤列
             from urllib.parse import parse_qs, urlparse
@@ -3992,6 +4021,19 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(patch_inspect(self._body()))
             elif self.path == "/api/patch/fields":
                 self._json(patch_fields(self._body()))
+            elif self.path.split("?")[0] == "/api/patch/transplant/inspect":
+                # 来源是 zip 时走二进制 body（和克隆同一个口径：文件名/参数放 query），
+                # 来源是当前包或目标库时走 JSON（token 指向前者缓存的原包）。
+                from urllib.parse import parse_qs, urlparse
+                qs = parse_qs(urlparse(self.path).query)
+                if (qs.get("kind") or [""])[0] == "upload":
+                    self._json(patch_transplant_upload(
+                        self._body(),
+                        (qs.get("token") or [""])[0],
+                        (qs.get("target") or [""])[0],
+                        (qs.get("src") or [""])[0]))
+                else:
+                    self._json(patch_transplant_preview(json.loads(self._body())))
             elif self.path.split("?")[0] == "/api/patch/fields/free":
                 # 任意 Excel → 候选字段（不落库）。模板路径 /api/patch/fields 一行不动。
                 from urllib.parse import parse_qs, unquote, urlparse

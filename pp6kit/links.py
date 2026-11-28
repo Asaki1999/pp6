@@ -415,6 +415,7 @@ def _target_from_system(code: str) -> LinkTarget | None:
             column=camel_to_snake(c) + "_",
             datatype=str(meta.get("datatype") or "varchar"),
             type_new=str(meta.get("type_new") or "varchar"),
+            object_type=str(meta.get("object_type") or ""),
             sn=i,
             # 目标库元数据的列清单里混着 id_/tenant_id_/create_time_/process_*，
             # 按 ai_bo.SYSTEM_CODES（+ links 侧补充的 isDraft/isDefault/process*）
