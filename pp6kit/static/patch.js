@@ -1061,6 +1061,9 @@ const PT = {
   pendingRestore: null,
 };
 
+// 快速切换来源对象时，先发的请求可能后到：只认最后一次
+let pTransSeq = 0;
+
 const PT_ICON_SEARCH =
   '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" ' +
   'stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.4"/>' +
@@ -1103,6 +1106,7 @@ function pTransOpen(adjust = false) {
     return;
   }
   PT.target = tgt;
+  pTransSeq += 1;                  // 作废上一次打开时还没回来的请求
   // 一次只保留一份移植结果：换目标对象再移植时，旧目标的移植行一起清掉，
   // 否则 P.transplant 被覆盖后，那些行会变成「没有来源、也没有联动」的孤儿行。
   if (!adjust && P.transplant && P.transplant.targetFile !== tgt.file) {
@@ -1580,6 +1584,7 @@ function pTransPostRaw(path, buf) {
 
 async function pTransLoadFields() {
   if (!PT.picked) return;
+  const my = ++pTransSeq;
   PT.loading = true;
   PT.error = "";
   pTransRender();
@@ -1596,6 +1601,7 @@ async function pTransLoadFields() {
         source: { kind: PT.tab, code: PT.picked },
       });
     }
+    if (my !== pTransSeq) return;       // 已经切到别的来源对象了
     PT.src = d.source || null;
     PT.fields = d.fields || [];
     PT.linkReuse = d.linkReuse || null;
@@ -1616,18 +1622,22 @@ async function pTransLoadFields() {
       PT.pendingRestore = null;
     }
   } catch (err) {
+    if (my !== pTransSeq) return;
     PT.src = null;
     PT.fields = [];
     PT.error = err.message || String(err);
   } finally {
-    PT.loading = false;
-    pTransRender();
+    if (my === pTransSeq) {
+      PT.loading = false;
+      pTransRender();
+    }
   }
 }
 
 async function pTransReadZip(file) {
   if (!file) return;
   if (!/\.zip$/i.test(file.name)) { toast("请选择 .zip 文件"); return; }
+  pTransSeq += 1;                  // 旧来源的字段请求作废
   PT.upload = { name: file.name, buf: null, objects: null };
   PT.picked = "";
   PT.src = null;
