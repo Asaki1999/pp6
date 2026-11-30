@@ -372,6 +372,20 @@ def short_code(code: str, limit: int = 32) -> str:
     return out
 
 
+def field_column(name: str) -> str:
+    """物理列名收口：去首尾空白，**不是 ``_`` 结尾就补一个**。
+
+    系统里的物理列一律以 ``_`` 结尾（手册要求，见 ``docs/线上系统对照.md``）。
+    用户在 Excel「物理列名」里经常只写 ``contract_amount``；这里在生成前统一补，
+    而不是只报一条 warning——少一个下划线进库就是列名不符，导入端不认。
+    已带 ``_`` 的保持原样（``x__`` 也不做二次加工），空值仍返回空（走按编码推导）。
+    """
+    text = str(name or "").strip()
+    if not text:
+        return ""
+    return text if text.endswith("_") else text + "_"
+
+
 def unique(base: str, taken: set[str], sep: str = "", limit: int = 0) -> str:
     """重名时加数字后缀：name → name2 → name3。
 

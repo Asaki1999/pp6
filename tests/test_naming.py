@@ -175,3 +175,14 @@ def _():
         naming.pinyin_parts("设备点检记录")
     # 「记录」是 _NOISE 尾巴：不参与命名，也不该被算成拼音兜底
     assert all(cn != "记录" for cn, _py in naming.pinyin_parts("设备点检记录"))
+
+
+@case("NAM22", "naming", "物理列名收口：缺尾下划线自动补，空值不产出", "P1",
+      ["contract_amount → contract_amount_", "x_ 保持", "空 → 空（走按编码推导）"])
+def _():
+    from pp6kit import naming
+
+    assert naming.field_column("contract_amount") == "contract_amount_"
+    assert naming.field_column(" contract_amount_ ") == "contract_amount_"
+    assert naming.field_column("x__") == "x__"
+    assert naming.field_column("") == ""

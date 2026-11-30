@@ -1874,3 +1874,13 @@ def _():
         projlink.load_snapshot = old_load
         projlink.load_snapshot_file = old_load_file
         _llm2.chat_any = old_chat
+
+
+@case("BO54", "bo", "手填物理列名缺尾下划线时自动补", "P0",
+      ["contract_amount → contract_amount_",
+       "已带 _ 的保持原样（不重复补）"])
+def _():
+    x = bo_xml([field("contract", "合同金额", "数字", **{"物理列名": "contract_amount"})])
+    assert attr_of(x, "attribute", "heTongJinE", "fieldName") == "contract_amount_"
+    y = bo_xml([field("contract", "合同金额", "数字", **{"物理列名": "contract_amount_"})])
+    assert attr_of(y, "attribute", "heTongJinE", "fieldName") == "contract_amount_"

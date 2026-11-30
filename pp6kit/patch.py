@@ -63,6 +63,7 @@ from xml.etree import ElementTree as ET
 
 from . import fieldtypes as _ft
 from . import gen_bo
+from . import naming as _naming
 from .blueprint import control_for
 from .builder import package_name
 from .inspect import inspect_path
@@ -88,7 +89,7 @@ FIELD_COLUMNS = [
     ("默认值", "default", 14, "填了会同时打开 isDefault 开关"),
     ("必填", "required", 10, "是 / 否，默认否"),
     ("建索引", "index", 10, "是 / 否，默认否"),
-    ("物理列名", "fieldName", 20, "留空自动 = 下划线_，如 risk_level_"),
+    ("物理列名", "fieldName", 20, "留空自动 = 下划线_；手填的没写尾下划线会自动补，如 risk_level_"),
     ("字段说明", "desc", 28, "选填"),
 ]
 
@@ -198,7 +199,7 @@ def normalize_field(raw: dict, bo_code: str, sn: int = 0) -> BoField:
         default_value=str(raw.get("default", raw.get("default_value") or "") or ""),
         options=_as_options(raw.get("options")),
         desc=str(raw.get("desc") or "").strip(),
-        field_name=str(raw.get("fieldName") or "").strip(),
+        field_name=_naming.field_column(raw.get("fieldName")),
         object_type=str(raw.get("objectType") or "").strip(),
         cascade_parent=str(raw.get("cascadeParent") or "").strip(),
         choices=_split_choices(raw.get("choices")),
@@ -946,6 +947,10 @@ def _patch_bo_xml(text: str, info: dict, raw_fields: list[dict], mode: str,
             warns.append(f"{f.code}: 选项类型没填候选值，导入后下拉会是空的")
         if f.type_new == "object" and not f.object_type:
             warns.append(f"{f.code}: 对象类型没填关联对象，导入后可能取不到数据")
+        raw_col = str(raw.get("fieldName") or "").strip()
+        if raw_col and raw_col != f.field_name:
+            warns.append(f"{f.code}: 物理列名 {raw_col} 缺少尾下划线，"
+                         f"已按 {f.field_name} 生成")
 
         if f.code in existing:
             # 只可能是对齐行（上面已把非对齐的已有字段挡掉了）

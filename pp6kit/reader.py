@@ -469,6 +469,15 @@ def read_workbook(path: Path) -> tuple[Project, list[str], dict]:
             ctrl = {k: raw_opts.pop(k) for k in
                     ("dict_ref", "dict_name", "dict_stru", "dict_items") if k in raw_opts}
             cascade_parent = str(get("cascade_parent") or "").strip()
+            # 物理列名一律以 _ 结尾（手册要求）：手填漏了下划线就补上，并明说，
+            # 别让用户以为填的 contract_amount 原样进库了。
+            raw_col = str(get("field_name") or "").strip()
+            field_col = naming.field_column(raw_col)
+            if raw_col and raw_col != field_col:
+                note = (f"字段 {code} 的物理列名 {raw_col} 缺少尾下划线，"
+                        f"已补为 {field_col}")
+                if note not in auto_notes:
+                    auto_notes.append(note)
             f = BoField(
                 bo_code=bo_code,
                 code=code,
@@ -483,7 +492,7 @@ def read_workbook(path: Path) -> tuple[Project, list[str], dict]:
                 default_value=str(get("default_value") or "").strip(),
                 options=raw_opts,
                 desc=str(get("desc") or "").strip(),
-                field_name=str(get("field_name") or "").strip(),
+                field_name=field_col,
                 sn=sn or (len(bo.fields) + 1),
                 # 级联子字段只收子项，父选项不能混进子字段的候选值
                 choices=_parse_choices(get("options_text"), grouped=bool(cascade_parent)),

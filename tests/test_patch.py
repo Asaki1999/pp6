@@ -387,3 +387,14 @@ def ai_free_fields_normalize():
     assert [f["code"] for f in out["fields"]] == ["riskLevel"], out["fields"]
     assert out["fields"][0]["type"] == "dic", out["fields"][0]
     assert len(out["conflicts"]) == 3, out["conflicts"]
+
+
+@case("PAT24", "patch", "增量字段手填物理列名缺尾下划线时自动补", "P1",
+      ["risk_level → risk_level_", "导入端不认没有 _ 的列名"])
+def _():
+    _, body, _, report, obj = add_field(
+        [{"code": "riskLevel", "name": "风险等级", "type": "varchar",
+          "fieldName": "risk_level"}])
+    assert row_of(texts(body)[obj["file"]], "riskLevel")["fieldName"] == "risk_level_"
+    warns = " ".join(report["changed"][obj["file"]]["warnings"])
+    assert "尾下划线" in warns, warns

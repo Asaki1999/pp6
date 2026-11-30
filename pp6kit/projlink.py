@@ -33,6 +33,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from . import fieldtypes as _ft
+from . import naming
 from .model import Bo, BoField, camel_to_snake
 from .resources import resource_root, work_dir
 
@@ -3187,7 +3188,7 @@ def _bo_field_from_raw(raw: dict, bo_code: str) -> BoField:
         default_value=str(raw.get("default") or raw.get("defaultvalue") or ""),
         options=dict(raw.get("options") or {}) if isinstance(raw.get("options"), dict) else {},
         choices=list(choices or []),
-        field_name=str(raw.get("fieldName") or raw.get("field_name") or ""),
+        field_name=naming.field_column(raw.get("fieldName") or raw.get("field_name")),
         sn=_as_int(raw.get("sn")) or 0,
     )
 
