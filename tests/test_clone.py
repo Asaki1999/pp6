@@ -215,3 +215,55 @@ def clone_ai_names_the_object():
         objects.code_taken = real_taken
         objects.lookup = real_lookup
         w._clone_name = real_name
+
+
+@case("CLONE07", "clone", "改名称后 AI 按新名称重算英文编码", "P0",
+      ["名称是用户定的：接口返回的名称不再被覆盖",
+       "按新名称请求模型，只让它给 code",
+       "AI 失败退语义/拼音兜底，不报错",
+       "前端防抖触发，用户手改过编码就不再自动改"])
+def clone_code_follows_typed_name():
+    from pp6kit import objects, webui as w
+    from pp6kit.nlq import llm
+
+    real_taken = objects.code_taken
+    real_chat = llm.chat_any
+    objects.code_taken = lambda code: None
+    try:
+        seen = {}
+
+        def _fake(cfg, messages, **kwargs):
+            seen["prompt"] = messages[-1]["content"]
+            return '{"code": "contract_change_apply"}', {"model": "fake"}
+
+        llm.chat_any = _fake
+        out = w.clone_suggest_name(_zip_bytes(), "project", "合同变更申请")
+        assert out["ok"] is True, out
+        assert out["name"] == "合同变更申请", out
+        assert out["code"] == "contract_change_apply", out
+        assert "合同变更申请" in seen["prompt"], "模型没拿到用户改的名称"
+        assert "只输出 JSON" in seen["prompt"], "提示词没说清只回编码"
+
+        # 模型给回源编码 → 不能覆盖原对象
+        llm.chat_any = lambda *a, **k: ('{"code": "project"}', {"model": "fake"})
+        out = w.clone_suggest_name(_zip_bytes(), "project", "项目变更")
+        assert out["code"] == "project_copy", out
+
+        # AI 不可用：名称保持用户输入，编码退拼音/词典兜底
+        def _boom(*args, **kwargs):
+            raise RuntimeError("no llm")
+
+        llm.chat_any = _boom
+        out = w.clone_suggest_name(_zip_bytes(), "project", "项目变更二期")
+        assert out["name"] == "项目变更二期", out
+        assert out["code"] == "project_change_erqi", out
+        assert out["notes"], "兜底时要说明编码不是 AI 起的"
+    finally:
+        objects.code_taken = real_taken
+        llm.chat_any = real_chat
+
+    clone = (ROOT / "pp6kit" / "static" / "clone.js").read_text(encoding="utf-8")
+    assert " function suggestCode(" in clone, "前端没有按名称重算编码"
+    assert "&name=${encodeURIComponent(typed)}" in clone, "请求没带新名称"
+    assert "setTimeout(() => suggestCode(typed), 650)" in clone, "名称输入没防抖"
+    assert "if (touched.code) return;" in clone, "用户手改过编码仍会被覆盖"

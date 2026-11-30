@@ -25,7 +25,7 @@ from urllib.parse import parse_qs, quote, urlparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import ai_bo, ai_form, ai_list, ai_sheet, ai_wf, blueprint, fieldtypes, objects
+from . import ai_bo, ai_form, ai_list, ai_sheet, ai_wf, blueprint, fieldtypes, naming, objects
 from . import patch as bo_patch
 from .builder import build, ensure_default_workflow, ensure_project_links, package_name
 from .model import (
@@ -1388,6 +1388,46 @@ def _clone_name(desc: str, snap, cfg) -> tuple[str, str, list[str]]:
             f"没起成新名字（{str(exc)[:60]}），已用默认名，可在预览里改"]
 
 
+def _clone_code_for(name: str, snap, cfg) -> tuple[str, list[str]]:
+    """按用户手写的新对象名称生成英文编码。
+
+    为什么要单独起一次：弹窗打开时 AI 只看到源对象，它给的是「按原对象推断」的
+    名字与编码。用户把名称改成「合同变更申请」后，编码还停在 project_change，
+    就变成「名称与编码各说一套」——用户 2026-11-30 反馈的正是这个。
+    这里把**用户定的名称**交给模型翻译，只产出编码，不回头改名称。
+    失败退 ``naming.to_english``（语义词典优先、拼音兜底），仍不合法由
+    ``_clone_safe_code`` 收口。
+    """
+    name = " ".join(str(name or "").split())[:60]
+    old_name = str((snap.project or {}).get("name") or "")
+    old_code = str((snap.project or {}).get("code") or "")
+    field_names = "、".join(f.name for f in (snap.fields or [])[:12] if f.name)
+    try:
+        from .nlq import llm
+        text, _used = llm.chat_any(ai_bo._fast_cfg(cfg), [
+            {"role": "system", "content": "你只输出 JSON，不解释。"},
+            {"role": "user", "content":
+                "用户要把一个已有业务对象克隆成新对象，新对象名称已经由用户定好。\n"
+                f"源对象：{old_name}（编码 {old_code}）\n"
+                f"主要字段：{field_names or '（未解析到）'}\n"
+                f"新对象名称：{name}\n\n"
+                "给这个新名称起一个语义化的小写英文编码：能看出对象类型或用途"
+                "（例：合同变更申请 → contract_change_apply），不用拼音，20 字符内，"
+                "必须以小写字母开头、只用小写字母数字下划线。"
+                '只输出 JSON：{"code": "..."}'},
+        ], timeout=20, max_tokens=400)
+        spec = ai_bo._extract_json(text)
+        code = str(spec.get("code") or "").strip()
+        if not code:
+            raise ValueError("模型没给编码")
+        return code, []
+    except Exception as exc:
+        # 对象编码走 object_code（语义英文，缺词才退拼音）；不能用 to_english，
+        # 那个是字段/列名专用的「一律拼音」，会把「合同变更申请」写成 he_tong_...
+        return naming.object_code(name), [
+            f"没起成英文编码（{str(exc)[:60]}），已按名称兜底生成，可改"]
+
+
 def _clone_fresh_name(name: str, src_code: str) -> str:
     """AI 起的名字撞上系统已有对象时加「副本」。
 
@@ -1859,11 +1899,14 @@ def clone_inspect(data: bytes) -> dict:
     return {"ok": True, "objects": items, "notes": [n for n in notes if n][:5]}
 
 
-def clone_suggest_name(data: bytes, src_code: str) -> dict:
+def clone_suggest_name(data: bytes, src_code: str, name: str = "") -> dict:
     """给克隆对象起名（AI）：弹窗打开后立刻调，把名称与编码填好。
 
     用户明确要求「编码别手填」（2026-11-27）。起名失败不报错——回退规则名，
     照样能克隆；只是名字朴素一点，预览里还能改。
+
+    ``name`` 非空 = 用户在弹窗里改了名称，只要**按这个名称生成编码**
+    （不回头覆盖名称）。这条入口不写缓存，名称每变一次都要重算。
     """
     from . import projlink
 
@@ -1880,6 +1923,15 @@ def clone_suggest_name(data: bytes, src_code: str) -> dict:
     if snap.source == "unavailable" or not snap.fields:
         warn = "；".join(snap.warnings) or "没解析到字段"
         raise ValueError(f"没能从 zip 里读到「{src_code}」的字段定义：{warn}")
+
+    typed = " ".join(str(name or "").split())[:60]
+    if typed:
+        code, notes = _clone_code_for(typed, snap, _llm_conf())
+        if not str(code or "").strip():
+            code = naming.object_code(typed)
+        code = _clone_safe_code(code, src_code,
+                                lambda c: objects.code_taken(c) is not None)
+        return {"ok": True, "name": typed, "code": code[:40], "notes": notes}
 
     name, code, notes = _clone_name("", snap, _llm_conf())
     name = _clone_fresh_name(name, src_code)
@@ -4097,10 +4149,13 @@ class Handler(BaseHTTPRequestHandler):
                 # 克隆预检：zip → 对象清单（前端单选）。不调模型，纯本地解析。
                 self._json(clone_inspect(self._body()))
             elif self.path.split("?")[0] == "/api/clone/name":
-                # 起名：zip 二进制 + src（AI 只起名，不碰字段定义）
+                # 起名：zip 二进制 + src（AI 只起名，不碰字段定义）；
+                # name 非空 = 用户改了名称，按这个名称重算编码
                 from urllib.parse import parse_qs, urlparse
                 qs = parse_qs(urlparse(self.path).query)
-                self._json(clone_suggest_name(self._body(), (qs.get("src") or [""])[0]))
+                self._json(clone_suggest_name(
+                    self._body(), (qs.get("src") or [""])[0],
+                    (qs.get("name") or [""])[0]))
             elif self.path.split("?")[0] == "/api/clone":
                 # 显式克隆：zip 走二进制 body，命名与选项放 query（与 /api/ai/sheet 同口径）
                 from urllib.parse import parse_qs, unquote, urlparse

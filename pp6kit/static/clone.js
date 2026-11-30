@@ -31,6 +31,8 @@
   let suggestSeq = 0;
   let suggesting = false;      // 起名中：编码校验的提示先让位，不然会被它覆盖
   const suggestCache = new Map();   // srcCode -> {name, code}
+  let lastCodeName = "";            // 名称 → 编码：同一个名称不重复请求
+  let codePending = null;           // {name, task}：在途的「名称→编码」请求
   const touched = { name: false, code: false };
 
   /* ---------------- 撞库 / 编码校验 ---------------- */
@@ -47,13 +49,13 @@
     return codePool;
   }
 
-  function setSuggesting(on) {
+  function setSuggesting(on, text) {
     suggesting = on;
     const tip = $("#pcCodeCheck");
     if (!tip) return;
     if (on) {
       tip.className = "pc-suggesting";
-      tip.textContent = "AI 正在按原对象起名字和编码…";
+      tip.textContent = text || "AI 正在按原对象起名字和编码…";
     } else {
       checkCode();
     }
@@ -96,11 +98,61 @@
       if (!res.ok || d.ok === false || !d.name || !d.code) return;
       suggestCache.set(o.code, d);
       applySuggestion(d);
+      // 这份建议的编码就是按这个名称起的：记下来，提交时不必再算一遍
+      // （用户改过名称的情况 touched.name=true，不能记）
+      const nameEl = $("#pcName");
+      if (!touched.name && nameEl) lastCodeName = nameEl.value.trim();
     } catch (_) {
       // 起名失败不影响克隆：保留规则占位名，用户仍可改
     } finally {
       if (my === suggestSeq) setSuggesting(false);
     }
+  }
+
+  /* 用户改了名称 → 让 AI 按新名称重算英文编码。
+     与 suggestName 分开：名称是用户定的，只换编码，不能回头覆盖名称。
+     用户已经手改过编码就不再自动改（他要的是自己那份）。
+     返回 task，submit 会等它落定，避免「名称是新的、编码还是旧的」。 */
+  function suggestCode(name) {
+    const typed = String(name || "").trim();
+    if (!picked || !typed || touched.code) return Promise.resolve();
+    if (typed === lastCodeName) {
+      return codePending && codePending.name === typed
+        ? codePending.task : Promise.resolve();
+    }
+    lastCodeName = typed;
+    const my = ++suggestSeq;
+    setSuggesting(true, "AI 正在按名称生成英文编码…");
+    const task = (async () => {
+      try {
+        const buf = await readZip();
+        const res = await fetch(
+          `/api/clone/name?src=${encodeURIComponent(picked)}`
+          + `&name=${encodeURIComponent(typed)}`, {
+            method: "POST", body: buf,
+            headers: { "Content-Type": "application/octet-stream" },
+          });
+        const d = await res.json().catch(() => ({}));
+        if (my !== suggestSeq) return;        // 名称又变了 / 切了对象
+        if (!res.ok || d.ok === false || !d.code) return;
+        if (touched.code) return;             // 这段时间里用户手改了编码
+        const el = $("#pcCode");
+        if (el) {
+          el.value = d.code;
+          checkCode();
+          checkCodeTaken();
+        }
+      } catch (_) {
+        // 编码起名失败不影响克隆：保留当前编码，用户仍可手改
+      } finally {
+        if (my === suggestSeq) setSuggesting(false);
+      }
+    })();
+    codePending = { name: typed, task };
+    task.finally(() => {
+      if (codePending && codePending.task === task) codePending = null;
+    });
+    return task;
   }
 
   function checkCode() {
@@ -175,6 +227,9 @@
     const o = objects.find((x) => x.code === picked) || {};
     const nameEl = $("#pcName");
     const codeEl = $("#pcCode");
+    lastCodeName = "";            // 换了对象：同一个名称也要重新算编码
+    touched.name = false;         // 新对象重新起名，不带上一份的「用户改过」标记
+    touched.code = false;
     if (nameEl) nameEl.value = o.suggestedName || (o.name ? `${o.name}副本` : "");
     if (codeEl) codeEl.value = o.suggestedCode || (o.code ? `${o.code}_copy` : "");
     // 先挂起名（它会占住提示位），再跑本地校验：否则校验的 await 回来会把
@@ -204,6 +259,9 @@
     const mask = $("#pcMask");
     if (mask) mask.hidden = true;
     document.body.classList.remove("pl-modal-open");
+    const nameEl = $("#pcName");
+    if (nameEl) clearTimeout(nameEl._t);   // 关窗后别再发自动编码请求
+    suggestSeq += 1;
     setStatus("");
   }
 
@@ -212,6 +270,7 @@
     zipBuf = null;
     suggestCache.clear();
     suggestSeq += 1;               // 作废上一份 zip 的起名回调
+    lastCodeName = "";
     touched.name = false;
     touched.code = false;
     objects = [];
@@ -251,15 +310,27 @@
     if (busy) return;
     if (!zipFile || !picked) { setStatus("先选择要克隆的对象", true); return; }
     const name = ($("#pcName").value || "").trim();
-    const code = ($("#pcCode").value || "").trim();
     if (!name) { setStatus("新对象名称不能为空", true); $("#pcName").focus(); return; }
-    if (!CODE_RE.test(code)) { checkCode(); setStatus("对象编码不合法", true); $("#pcCode").focus(); return; }
 
     const go = $("#pcGo");
     busy = true;
     if (go) { go.disabled = true; go.textContent = "正在克隆…"; }
-    setStatus("正在按原对象逐字段复制定义，并生成表单与列表…");
     try {
+      // 名称刚改过、编码还在路上：先等它落定。否则用户改完名字立刻点克隆，
+      // 会拿旧编码建出一个「名称与编码对不上」的对象。
+      // 没改过名称就不用等：预填的名称与编码本来就是同一次 AI 建议。
+      if (!touched.code && touched.name) {
+        if (codePending && codePending.name === name) await codePending.task;
+        else if (lastCodeName !== name) await suggestCode(name);
+      }
+      const code = ($("#pcCode").value || "").trim();
+      if (!CODE_RE.test(code)) {
+        checkCode();
+        setStatus("对象编码不合法", true);
+        $("#pcCode").focus();
+        return;
+      }
+      setStatus("正在按原对象逐字段复制定义，并生成表单与列表…");
       const buf = await readZip();
       const q = new URLSearchParams({ src: picked, name, code });
       const res = await fetch(`/api/clone?${q.toString()}`, {
@@ -341,6 +412,8 @@
       if (codeEl) {
         codeEl.addEventListener("input", () => {
           touched.code = true;          // 用户动过：AI 建议不再覆盖它
+          suggestSeq += 1;              // 作废还没回来的自动编码
+          setSuggesting(false);
           checkCode();
           clearTimeout(codeEl._t);
           codeEl._t = setTimeout(checkCodeTaken, 300);
@@ -348,7 +421,16 @@
       }
       const nameEl = $("#pcName");
       if (nameEl) {
-        nameEl.addEventListener("input", () => { touched.name = true; });
+        nameEl.addEventListener("input", () => {
+          touched.name = true;
+          // 名称改了 → 让 AI 按新名称重算编码。防抖：输入法/连续输入
+          // 只发最后一次，别每个字都打一次模型。
+          clearTimeout(nameEl._t);
+          if (touched.code) return;     // 编码已被用户定稿，不覆盖
+          const typed = nameEl.value.trim();
+          if (!typed) return;
+          nameEl._t = setTimeout(() => suggestCode(typed), 650);
+        });
         nameEl.addEventListener("keydown", (e) => {
           if (e.key === "Enter") { e.preventDefault(); submit(); }
         });
