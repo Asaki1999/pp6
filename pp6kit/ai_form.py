@@ -56,7 +56,9 @@ JSON 结构：
   例：采购申请 = 基本信息 / 采购内容 / 时间与说明；
   字段多时（30+ 个）拆细一些，如 基本信息 / 分类与归属 / 研发属性 / 组织与承接 /
   预算与执行 / 目标与进展 / 变更与风险
-- required：必填的字段编码（单号、名称、金额、申请人这类）
+- required：必填的字段编码。**字段清单里标了「必填」的字段必须进 required**；
+  readonly 字段（自动带出/自动识别）一律不得必填；没有依据不要猜必填——
+  单号、名称、金额、申请人这类也只在字段清单标了必填、或业务常识非常明确时才列
 - fullRow：需要独占一行的字段（长文本、附件、说明类）
 - placeholders：个别字段的输入提示（可选，绝大多数不用写）
 - cascades：级联下拉，{"子字段": "父字段"}。父字段必须是同一张表单里
@@ -71,6 +73,10 @@ JSON 结构：
 2. 每个字段**只能出现一次**，且必须全部用上
 3. 分组标题 2~6 个字，不要起「其他」「杂项」这种
 4. 组内字段顺序按填写习惯排（先填什么后填什么）
+5. 必填只能有依据地给：字段清单标「必填」的**必须**进 required；
+   「只读」的字段（自动带出/自动识别/系统生成）**一律不得**进 required
+   ——用户填不了的字段标必填，表单永远提交不过；
+   两头都没提的字段不要猜必填。
 """
 
 
@@ -134,6 +140,13 @@ def build_form(spec: dict, bo: Bo, form_key: str, kind: str = FORM_CREATE,
             ftype = blueprint.control_for(f)
             # 长文本/附件天然占整行；AI 点名的也占整行
             is_full = f.type_new in ("clob", "attachment") or code in full_row
+            # 必填合并：AI 的 required 清单 ∪ 字段级必填（源表「（必填）」标注，
+            # 经 build_bo 落进 BoField.required）——两头任一命中就算必填。
+            # 但 readonly 字段强制不必填：自动带出/自动识别的字段用户填不了，
+            # 再标必填就是矛盾（实测出现过「上报人 readonly+required 同 true」）
+            is_required = code in required or bool(getattr(f, "required", False))
+            if getattr(f, "readonly", False):
+                is_required = False
             form.fields.append(FormField(
                 form_key=form_key,
                 name=code,
@@ -144,7 +157,7 @@ def build_form(spec: dict, bo: Bo, form_key: str, kind: str = FORM_CREATE,
                 value_source=(f.dict_key() if f.type_new == "dic"
                               else (f.object_type if f.type_new == "object" else "")),
                 placeholder=_clean_placeholder(placeholders.get(code)) or _default_placeholder(f.type_new),
-                required=code in required,
+                required=is_required,
                 readonly=bool(getattr(f, "readonly", False)),
                 full_row=is_full,
                 # AI 给的分组名直接就是「布局 V1.0」的分区标题，
@@ -260,6 +273,12 @@ def _compact_fields(bo: Bo) -> list[dict]:
     for f in bo.fields:
         item = {"code": f.code, "name": f.name,
                 "type": fieldtypes.labels().get(f.type_new, f.type_new)}
+        # 必填/只读状态必须传给模型：bo 字段的 required 来自源表「（必填）」标注，
+        # 不标出去模型只能按「单号名称金额这类」瞎猜（实测 3 次漏 1 错 3）
+        if getattr(f, "required", False):
+            item["必填"] = True
+        if getattr(f, "readonly", False):
+            item["只读"] = True
         if f.type_new == "dic" and f.choices:
             item["选项"] = list(f.choices)[:10]
         out.append(item)

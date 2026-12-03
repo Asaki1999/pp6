@@ -4,6 +4,8 @@ const Q = {
   templates: [],
   last: null,
   generatedSql: "",   // 机器给的原版 SQL，用户改动后据此提示「保存修正」
+  saved: [],          // 常用查询（用户存的，不掉）
+  diffRows: null,     // 本次与上一版 SQL 的行级差异
 };
 
 const qEsc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) =>
@@ -661,6 +663,237 @@ Q.get("qClearFilter").onclick = () => {
   paintTable();
 };
 
+/* ---------------- 与上一版对比 ----------------
+   追问 / 优化 / 修复改完 SQL，用户第一句就是「改了哪」。按行 LCS，
+   SQL 一般几十行，O(n·m) 的表完全够用。 */
+function lineDiff(a, b) {
+  const A = String(a || "").split("\n");
+  const B = String(b || "").split("\n");
+  const n = A.length, m = B.length;
+  const dp = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      dp[i][j] = A[i] === B[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    }
+  }
+  const out = [];
+  let i = 0, j = 0;
+  while (i < n && j < m) {
+    if (A[i] === B[j]) { out.push({ t: " ", s: A[i] }); i++; j++; }
+    else if (dp[i + 1][j] >= dp[i][j + 1]) { out.push({ t: "-", s: A[i] }); i++; }
+    else { out.push({ t: "+", s: B[j] }); j++; }
+  }
+  while (i < n) out.push({ t: "-", s: A[i++] });
+  while (j < m) out.push({ t: "+", s: B[j++] });
+  return out;
+}
+
+function showDiff(base, next) {
+  const bar = Q.get("qDiffBar");
+  if (!bar) return;
+  Q.get("qDiff").hidden = true;
+  Q.diffRows = null;
+  const a = String(base || "").trim();
+  const b = String(next || "").trim();
+  if (!a || !b || a === b) { bar.hidden = true; return; }
+  const d = lineDiff(a, b);
+  const add = d.filter((x) => x.t === "+").length;
+  const del = d.filter((x) => x.t === "-").length;
+  if (!add && !del) { bar.hidden = true; return; }
+  Q.diffRows = d;
+  Q.get("qDiffSummary").textContent = `与上一版相差 ${add + del} 行：+${add} −${del}`;
+  bar.hidden = false;
+}
+
+Q.get("qDiffBar").onclick = () => {
+  const box = Q.get("qDiff");
+  if (!Q.diffRows) return;
+  if (box.hidden) {
+    box.innerHTML = Q.diffRows.map((r) =>
+      `<div class="q-diff-row ${r.t === "+" ? "add" : r.t === "-" ? "del" : "ctx"}">` +
+      (r.s ? qEsc(r.s) : "&nbsp;") + "</div>").join("");
+  }
+  box.hidden = !box.hidden;
+};
+
+/* ---------------- 追问建议 ----------------
+   本地按结果形状生成，不花模型调用：分组列给「只看这一行」，
+   数值列给「合计」，时间列给「只看最近一个月」，撞上限给「继续往下查」。
+   点一下填进问题框直接跑——追问上下文（上一轮 SQL）会自动带上。 */
+function suggestFor(d) {
+  const tips = [];
+  const rows = d && d.rows || [];
+  const cols = d && d.columns || [];
+  if (!rows.length || !cols.length) return tips;
+
+  if (rows.length >= 500) tips.push("跳过前 500 行，继续往下查");
+
+  const first = rows[0] || [];
+  const head = String(first[0] ?? "").trim();
+  if (head && rows.length > 3 && isNaN(Number(head))) {
+    tips.push(`只看${shortQ(head, 12)}这一行`);
+  }
+
+  // 列名带函数痕迹（COUNT(*)、SUM(...)）或纯符号时，建议念出来没人知道在说什么
+  const readable = (c) => String(c).trim() && !/[(*]/.test(String(c));
+  const numCol = cols.findIndex((c, i) =>
+    i > 0 && readable(c) && rows.every((r) => r[i] !== null && r[i] !== "" && !isNaN(Number(r[i]))));
+  if (numCol > 0) tips.push(`把${shortQ(String(cols[numCol]), 10)}合计一下`);
+
+  const timeCol = cols.findIndex((c) => readable(c) && /时间|日期|date|time/i.test(String(c)));
+  if (timeCol >= 0) tips.push("只看最近一个月的");
+
+  return tips.slice(0, 3);
+}
+
+function paintSuggest(d) {
+  const box = Q.get("qSuggest");
+  const list = Q.get("qSuggestList");
+  if (!box || !list) return;
+  if (d.clarify || d.kind === "text") { box.hidden = true; return; }
+  const tips = suggestFor(d);
+  box.hidden = !tips.length;
+  list.innerHTML = tips.map((t) =>
+    `<button type="button" class="q-hist-item q-suggest-item">${qEsc(t)}</button>`).join("");
+  list.querySelectorAll("button").forEach((btn) => {
+    btn.onclick = () => {
+      Q.get("qQuestion").value = btn.textContent;
+      ask();
+    };
+  });
+}
+
+/* ---------------- 常用查询 ----------------
+   用户存的不掉；与自动记录的「最近」分开。同 SQL 只存一条。 */
+function paintSaved() {
+  const bar = Q.get("qSavedBar");
+  const list = Q.get("qSavedList");
+  if (!bar || !list) return;
+  bar.hidden = !(Q.saved || []).length;
+  list.innerHTML = (Q.saved || []).map((h, i) =>
+    `<span class="q-saved-item" data-i="${i}" title="${qEsc(h.ts + " · " + h.question)}">` +
+    `<button type="button" class="q-hist-item">${qEsc(shortQ(h.question))}</button>` +
+    `<button type="button" class="q-saved-del" data-del="${i}" title="删除这条常用">×</button></span>`
+  ).join("");
+  list.querySelectorAll("[data-i] .q-hist-item").forEach((btn) => {
+    btn.onclick = () => {
+      const h = Q.saved[Number(btn.closest("[data-i]").dataset.i)];
+      if (!h) return;
+      Q.get("qQuestion").value = h.question || "";
+      showSql(h.sql, h.question || "", true);
+      Q.get("qErr").hidden = true;
+      Q.get("qSqlWarn").hidden = true;
+      Q.get("qDiffBar").hidden = true;
+      Q.get("qDiff").hidden = true;
+      renderOrigin({ origin: "assist", origin_label: "常用查询", source: "收藏于 " + h.ts });
+      setThread(h.question, h.sql);
+      clearEmpty();
+    };
+  });
+  list.querySelectorAll("[data-del]").forEach((btn) => {
+    btn.onclick = async (e) => {
+      e.stopPropagation();
+      const h = Q.saved[Number(btn.dataset.del)];
+      if (!h) return;
+      try {
+        await qApi("/api/nlq/saved/remove", { ts: h.ts });
+        loadSaved();
+        toast("已删除");
+      } catch (err) { toast("删除失败：" + err.message); }
+    };
+  });
+}
+
+async function loadSaved() {
+  try {
+    const d = await qApi("/api/nlq/saved");
+    Q.saved = d.items || [];
+    paintSaved();
+  } catch (e) { /* 后端还没有这个接口时静默 */ }
+}
+
+Q.get("qSaveSaved").onclick = async () => {
+  const q = Q.get("qQuestion").value.trim();
+  const sql = Q.get("qSql").value.trim();
+  if (!q || !sql) { toast("问题和 SQL 都要有"); return; }
+  const btn = Q.get("qSaveSaved");
+  btn.disabled = true;
+  try {
+    await qApi("/api/nlq/saved", { question: q, sql });
+    toast("已存入常用查询");
+    loadSaved();
+  } catch (e) {
+    toast(e.message, 5000);
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+/* ---------------- 看执行计划 ----------------
+   只 EXPLAIN 不执行，看扫描行数与索引使用；慢查询先在这里见分晓。 */
+Q.get("qExplainPlan").onclick = async () => {
+  const sql = Q.get("qSql").value.trim();
+  if (!sql) { toast("先有 SQL 才能看执行计划"); return; }
+  const btn = Q.get("qExplainPlan");
+  btn.disabled = true;
+  try {
+    const d = await qApi("/api/nlq/explain-plan", { sql });
+    renderAnswer({ action: "explain_plan", answer: d.answer,
+                   source: "只读执行计划，没有执行查询" });
+    Q.get("qResultCard").hidden = true;
+    Q.get("qAnswerCard").scrollIntoView({ behavior: "smooth", block: "nearest" });
+  } catch (e) {
+    toast("执行计划失败：" + e.message, 5000);
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+/* ---------------- 导出 Excel ----------------
+   当前结果（含前端筛选与排序）原样导出，不重跑查询。 */
+Q.get("qExportXlsx").onclick = async () => {
+  const d = Q.last;
+  if (!d || !d.rows || !d.rows.length) { toast("没有可导出的数据"); return; }
+  const btn = Q.get("qExportXlsx");
+  btn.disabled = true;
+  try {
+    const res = await fetch("/api/nlq/export", {
+      method: "POST",
+      body: JSON.stringify({ columns: d.columns, rows: d.rows }),
+    });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const blob = await res.blob();
+    const name = res.headers.get("X-Filename");
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = name ? decodeURIComponent(name) : "查询结果.xlsx";
+    a.click();
+    URL.revokeObjectURL(a.href);
+    toast("已导出 Excel");
+  } catch (e) {
+    toast("导出失败：" + e.message, 5000);
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+/* ---------------- 刷新结构 ----------------
+   库里加了字段或新表，不用重启工具。 */
+Q.get("qRefreshSchema").onclick = async () => {
+  const btn = Q.get("qRefreshSchema");
+  btn.disabled = true;
+  try {
+    const d = await qApi("/api/nlq/refresh-schema");
+    toast(`已刷新：${d.tableCount} 张业务表`);
+    const t = await qApi("/api/nlq/test");
+    renderConnStats(t);
+  } catch (e) {
+    toast("刷新失败：" + e.message, 5000);
+  } finally {
+    btn.disabled = false;
+  }
+};
+
 /* ---------------- 生成 / 执行 ---------------- */
 /* 空状态只在「这次会话第一次出结果之前」出现，一旦有 SQL 或结果就撤掉 */
 function clearEmpty() {
@@ -752,6 +985,7 @@ const ANSWER_TITLE = {
   chat: "回答", explain: "SQL 解释", optimize: "改了什么", fix: "问题在哪",
   dialect: "转换说明", sample: "样例说明", schema: "表结构",
   run_explain: "结果说明", dryrun: "说明",
+  explain_plan: "执行计划",
 };
 
 function renderAnswer(d) {
@@ -925,6 +1159,7 @@ async function runSql(sql) {
     Q.get("qErr").hidden = true;
     showSql(d.sql, Q.get("qSqlMeta").textContent.replace(/^来自：/, ""));
     renderResult(d, Math.round(performance.now() - t0));
+    paintSuggest(d);
     // 结果在 SQL 卡片下面，长 SQL 会把它挤出视野；直接带用户过去
     Q.get("qResultCard").scrollIntoView({ behavior: "smooth", block: "nearest" });
   } catch (e) {
@@ -1021,6 +1256,8 @@ async function ask(opts = {}) {
     return;
   }
 
+  // 对比基线：这次覆盖掉的那条 SQL。追问 / 优化 / 修复之后用户第一句就是「改了哪」
+  const diffBase = sqlText;
   Q.get("qRuleBox").hidden = true;
   Q.get("qErr").hidden = true;
   const btn = Q.get("qAsk");
@@ -1110,7 +1347,11 @@ async function ask(opts = {}) {
       ruleBox.hidden = true;
     }
     renderResult(d, Math.round(performance.now() - t0));
-    if (d.sql) setThread(question, d.sql);
+    if (d.sql) {
+      setThread(question, d.sql);
+      showDiff(diffBase, d.sql);
+    }
+    paintSuggest(d);
     loadHistory();          // 历史是异步的，不挡结果展示
     const target = isText ? Q.get("qAnswerCard") : Q.get("qResultCard");
     if (target && !target.hidden) {
@@ -1513,6 +1754,7 @@ renderTemplates();      // 先用本地兜底问法把空状态填满，连库�
 loadConfig();
 loadActions();          // 动作菜单：拿到后端清单后替换内置兜底
 loadHistory();          // 最近查询：问过的不用重打
+loadSaved();            // 常用查询：用户存的，不掉
 
 /* 首屏把光标放进输入框：打开就能打字，省掉「先点一下」这一步。
    preventScroll 防止长页面被浏览器拽到输入框位置。 */

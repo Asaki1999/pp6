@@ -1884,3 +1884,356 @@ def _():
     assert attr_of(x, "attribute", "heTongJinE", "fieldName") == "contract_amount_"
     y = bo_xml([field("contract", "合同金额", "数字", **{"物理列名": "contract_amount_"})])
     assert attr_of(y, "attribute", "heTongJinE", "fieldName") == "contract_amount_"
+
+
+def _raw_xlsx(rows: list[list], sheet: str = "Sheet1") -> bytes:
+    """按行直接造一个 xlsx（不走 spec 模板——字段清单表不是标准填写表）。
+
+    None 写成空单元格，靠 openpyxl 原生序列化，和真实文件一致。
+    """
+    import io as _io
+
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = sheet
+    for row in rows:
+        ws.append(list(row))
+    buf = _io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+@case("BO55", "bo", "字段清单表（字段|字段类型）识别成表单规格", "P0",
+      ["两列表头命中「字段名+类型说明」关键词、数据行≥5 → kind=form，每行一个字段",
+       "空行跳过（样本第 16 行是整行空），字段数与有效行数一致",
+       "样例字段 label/note 正确（note 是第二列整句说明）",
+       "render_summary 的 form 输出包含全部字段名（原来只有 2 行概要）",
+       "真实样本：问题管理表单.xlsx 的 24 个字段全量进概要"])
+def _():
+    from pp6kit import ai_sheet
+
+    # ① 内存构造：仿「问题管理表单.xlsx」的两列字段清单，中间插一行空行
+    rows = [["字段", "字段类型"]]
+    data = [
+        ["问题ID号", "字符串，PMS 侧按此去重"],
+        ["报警等级", "R1 / R2 / R3"],
+        ["上报人（自动识别）", "同上（userId）"],
+        ["上报部门（自动识别）", "部门 ID 数组（推送前建议转部门名）"],
+        ["报警标题（必填）", "文本"],
+        ["异常发生时间（必填）", "毫秒时间戳"],
+        ["现场照片 / 附件（非必填）", "平台文件对象数组"],
+        ["当前状态（问题阶段）", "下拉选项：定义问题，评估分派中，原因分析"],
+        ["异常项目整改责任人", "userId（读回姓名数组）"],
+        ["异常项目责任部门", "文本，根据整改责任人匹配责任部门"],
+    ]
+    rows += data[:5] + [[None, None]] + data[5:]
+    summary = ai_sheet.summarize(_raw_xlsx(rows))
+    sh = summary["sheets"][0]
+    assert sh["kind"] == "form", sh.get("kind")
+    assert len(sh["fields"]) == len(data), len(sh["fields"])  # 空行被跳过
+    assert [f["label"] for f in sh["fields"]] == [r[0] for r in data]
+    by = {f["label"]: f for f in sh["fields"]}
+    assert by["报警标题（必填）"]["note"] == "文本"
+    assert by["问题ID号"]["note"] == "字符串，PMS 侧按此去重"
+    assert by["异常项目责任部门"]["note"] == "文本，根据整改责任人匹配责任部门"
+    assert "dropped" in sh and sh["dropped"] == 0
+    # inventory 计数也按 form 走
+    assert summary["inventory"][0]["kind"] == "form"
+    assert summary["inventory"][0]["fieldCount"] == len(data)
+
+    # ② render_summary：全部字段名都要出现（bug 现场是只有 2 行概要）
+    text = ai_sheet.render_summary(summary)
+    for r in data:
+        assert r[0] in text, f"render_summary 缺字段 {r[0]}"
+    assert "【表单 Sheet1】" in text
+
+    # ③ 第三列起拼接进说明：字段|类型|备注 三列的清单不丢备注
+    tri = [["字段", "字段类型", "备注"]]
+    tri += [[f"字段{i}", "文本", f"备注{i}"] for i in range(1, 7)]
+    s3 = ai_sheet.summarize(_raw_xlsx(tri))
+    f3 = s3["sheets"][0]["fields"][0]
+    assert f3["note"] == "文本；备注1", f3["note"]
+
+    # ④ 真实样本（在才跑；微信临时目录可能已被清理）
+    from pathlib import Path
+
+    from tests._harness import skip
+
+    real = Path("/Users/asaki/Library/Containers/com.tencent.xinWeChat/Data/Documents"
+                "/xwechat_files/wxid_jyj5m9o6nfya22_021b/temp/RWTemp/2026-12/"
+                "2112fc4feeac6ce83c4e54024bd1184c/问题管理表单.xlsx")
+    if not real.is_file():
+        skip("缺少真实样本 问题管理表单.xlsx（①②③ 已跑完，只跳过真实样本段）")
+    rs = ai_sheet.summarize(real.read_bytes())
+    rsh = rs["sheets"][0]
+    assert rsh["kind"] == "form", rsh.get("kind")
+    assert len(rsh["fields"]) == 24, len(rsh["fields"])
+    assert rsh["fields"][0]["label"] == "问题ID号"
+    assert ai_sheet.render_summary(rs).count("  - ") == 24
+
+
+@case("BO56", "bo", "字段清单识别的防误判护栏：真数据表不被劫持", "P0",
+      ["表头 ≥5 列的数据表仍走 table 分支（即使前两列命中关键词）",
+       "第二列不命中类型/说明关键词（名称|编码 对照表）不算字段清单",
+       "数据行 <5 不算；第一列取值重复率高（distinct 比例 <0.8）不算",
+       "普通数据表的 kind=table、样例值概要不回退"])
+def _():
+    from pp6kit import ai_sheet
+
+    # ① 普通 5 列数据表：即使表头第一列含「字段」也不能被劫持
+    five = [["字段名称", "编码", "数量", "金额", "日期"]]
+    five += [[f"物料{i}", f"WL{i:03d}", i * 10, i * 100.5, "2026-01-0%d" % (i + 1)]
+             for i in range(1, 7)]
+    s = ai_sheet.summarize(_raw_xlsx(five))
+    assert s["sheets"][0]["kind"] == "table", s["sheets"][0].get("kind")
+    assert [c["header"] for c in s["sheets"][0]["columns"]][:2] == ["字段名称", "编码"]
+
+    # ② 两列对照表（名称|编码）：第二列不命中类型/说明关键词，天然排除
+    duo = [["名称", "编码"]] + [[f"项目{i}", f"PJ{i:03d}"] for i in range(1, 9)]
+    s = ai_sheet.summarize(_raw_xlsx(duo))
+    assert s["sheets"][0]["kind"] == "table", s["sheets"][0].get("kind")
+
+    # ③ 表头命中但数据行只有 4 行：不够字段清单的规模，走数据表
+    short = [["字段", "字段类型"]] + [[f"字段{i}", "文本"] for i in range(1, 5)]
+    s = ai_sheet.summarize(_raw_xlsx(short))
+    assert s["sheets"][0]["kind"] == "table", s["sheets"][0].get("kind")
+
+    # ④ 第一列重复率高（分组数据）：不是「每行一个字段」，不劫持
+    dup = [["字段", "字段类型"]]
+    dup += [[["月度", "季度"][i % 2], f"说明{i}"] for i in range(8)]
+    s = ai_sheet.summarize(_raw_xlsx(dup))
+    assert s["sheets"][0]["kind"] == "table", s["sheets"][0].get("kind")
+
+    # ⑤ 第一列取值超长：更像普通文本数据，不劫持
+    long = [["字段", "字段类型"]]
+    long += [[f"这是一个特别长的取值用来撑过四十个字符上限的边界测试{i:02d}"
+              f"再补几个字确保超过四十字的长度限制约束生效", "文本"] for i in range(6)]
+    s = ai_sheet.summarize(_raw_xlsx(long))
+    assert s["sheets"][0]["kind"] == "table", s["sheets"][0].get("kind")
+
+
+@case("BO57", "bo", "字段清单的 SHEET_EXTRA 映射口径进提示词", "P1",
+      ["无【】标记的字段清单有一段专门说明，模型能看到第三种输入形态",
+       "枚举取值（R1 / R2 / R3）→ dic+values、毫秒时间戳 → datetime、"
+       "userId → user、部门 ID → department、附件 → attachment、下拉选项：… → dic",
+       "括号后缀口径：必填→required、非必填不设 required、自动识别→readonly、"
+       "其余括号内容保留在字段名里"])
+def _():
+    from pp6kit import ai_sheet
+
+    extra = ai_sheet.SHEET_EXTRA
+    for kw in ("无【】标记的字段清单", "R1 / R2 / R3", "values", "毫秒时间戳",
+               "datetime", "userId", "department", "attachment", "下拉选项",
+               "必填", "非必填", "readonly"):
+        assert kw in extra, f"SHEET_EXTRA 缺少口径关键词：{kw}"
+
+
+@case("BO58", "bo", "AI 字段级必填与数组多选落进 BoField（不再被悄悄丢掉）", "P0",
+      ["build_bo 读字段 required（布尔与字符串 \"true\" 都认）→ BoField.required",
+       "没给 required 的字段保持 False，不误标",
+       "to_dict 把 required 带出去（预览/再改一版往返不丢）",
+       "options.isMultiple 与顶层 isMultiple 两种写法都落 options（仅 dic/user/department）"])
+def _():
+    from pp6kit import ai_bo
+
+    spec = {"name": "问题管理", "fields": [
+        {"code": "title", "name": "报警标题", "type": "varchar", "required": True},
+        {"code": "occurPlace", "name": "异常发生地点", "type": "varchar",
+         "required": "true"},                     # 模型偶发给字符串
+        {"code": "issueId", "name": "问题ID号", "type": "varchar"},  # 源表没标必填
+        {"code": "stakeholders", "name": "干系人（报警）", "type": "user",
+         "options": {"isMultiple": True}},        # 干系人 userId 数组
+        {"code": "reportDept", "name": "上报部门", "type": "department",
+         "isMultiple": True},                     # 克隆 spec 的顶层写法
+        {"code": "spreadDesc", "name": "横展效果说明", "type": "clob",
+         "isMultiple": True},                     # clob 不认 isMultiple（噪声）
+    ]}
+    bo, _ = ai_bo.build_bo(spec)
+    by = {f.code: f for f in bo.fields}
+    assert by["title"].required is True
+    assert by["occurPlace"].required is True
+    assert by["issueId"].required is False
+    assert (by["stakeholders"].options or {}).get("isMultiple") is True
+    assert (by["reportDept"].options or {}).get("isMultiple") is True
+    assert "isMultiple" not in (by["spreadDesc"].options or {})
+
+    # to_dict 往返：required / isMultiple 都要能带出去，预览改一版才不丢
+    payload = ai_bo.to_dict(bo)
+    pf = {f["code"]: f for f in payload["fields"]}
+    assert pf["title"]["required"] is True
+    assert pf["occurPlace"]["required"] is True
+    assert pf["issueId"]["required"] is False
+    assert pf["stakeholders"]["isMultiple"] is True
+    assert pf["reportDept"]["isMultiple"] is True
+    assert pf["spreadDesc"]["isMultiple"] is False
+
+
+@case("BO59", "bo", "表单必填合并字段级 required，只读字段强制不必填", "P0",
+      ["AI 的 required 清单 ∪ 字段级 required（源表「（必填）」标注）都落控件必填",
+       "readonly 字段即使被 AI 点名必填也不必填（自动带出字段用户填不了）",
+       "两头都没依据的字段不因合并而误必填",
+       "字段清单把必填/只读状态传给模型（_compact_fields 标出来）"])
+def _():
+    from pp6kit import ai_bo, ai_form
+    from pp6kit.model import FORM_CREATE
+
+    spec = {"name": "问题管理", "fields": [
+        {"code": "title", "name": "报警标题", "type": "varchar", "required": True},
+        {"code": "reporter", "name": "上报人", "type": "user",
+         "readonly": True, "required": True},     # 源表标了必填却又是自动识别
+        {"code": "occurTime", "name": "异常发生时间", "type": "datetime",
+         "required": True},
+        {"code": "spreadDesc", "name": "横展效果说明", "type": "clob"},
+    ]}
+    bo, _ = ai_bo.build_bo(spec)
+    # AI 的表单设计把只读的上报人也猜进必填（真实审计里出现过）
+    layout = {"groups": [{"title": "基本信息",
+                          "fields": ["title", "reporter", "occurTime", "spreadDesc"]}],
+              "required": ["reporter"]}
+    form, _notes = ai_form.build_form(layout, bo, "create_issue", FORM_CREATE, "新建")
+    req = {f.name: f.required for f in form.fields}
+    assert req["title"] is True          # 字段级 required（AI 没点名）
+    assert req["occurTime"] is True      # 字段级 required
+    assert req["reporter"] is False      # readonly 压过 AI 猜测与字段级标注
+    assert req["spreadDesc"] is False    # 两头都没有依据
+    ro = {f.name: f.readonly for f in form.fields}
+    assert ro["reporter"] is True
+
+    # generate 给模型的字段清单要带上必填/只读状态，否则只能瞎猜
+    items = {x["code"]: x for x in ai_form._compact_fields(bo)}
+    assert items["title"].get("必填") is True
+    assert items["occurTime"].get("必填") is True
+    assert items["reporter"].get("只读") is True
+    assert "必填" not in items["spreadDesc"]
+
+
+@case("BO60", "bo", "必填与多选口径写进 SYSTEM / SHEET_EXTRA / 表单设计提示词", "P1",
+      ["ai_bo.SYSTEM：数组/多个/清单 → user/department 输出 options.isMultiple=true，"
+       "readonly 字段不得必填、没依据不猜必填",
+       "SHEET_EXTRA：（必填）→ required=true、（非必填）→ required=false、"
+       "数组语义 → isMultiple、只读字段不得必填",
+       "ai_form.SYSTEM：字段清单标必填的必须进 required、readonly 一律不必填"])
+def _():
+    from pp6kit import ai_bo, ai_form, ai_sheet
+
+    s = ai_bo.SYSTEM
+    for kw in ("isMultiple", "数组", "多个", "清单", "user / department",
+               "required", "readonly", "明确标注必填"):
+        assert kw in s, f"ai_bo.SYSTEM 缺少口径关键词：{kw}"
+    e = ai_sheet.SHEET_EXTRA
+    for kw in ("required", "true", "false", "（必填）", "（非必填）",
+               "isMultiple", "数组", "user / department", "一律不得"):
+        assert kw in e, f"SHEET_EXTRA 缺少口径关键词：{kw}"
+    f = ai_form.SYSTEM
+    for kw in ("必填", "只读", "readonly", "不要猜"):
+        assert kw in f, f"ai_form.SYSTEM 缺少口径关键词：{kw}"
+
+
+@case("BO61", "bo", "「再改一版」沿用字段级 required / readonly（模型不回带也不丢）", "P0",
+      ["模型 spec 不回带 required/readonly 时按旧 payload 沿用（同 length 的口径）",
+       "_compact 把 required 传给模型（看得见才抄得回，抄不回还有兜底）",
+       "沿用后的 required 经 build_form 落进表单控件必填",
+       "readonly 字段保持不必填（改一句话不退回必填全丢）"])
+def _():
+    import json as _json
+    from pp6kit import ai_refine
+
+    # 模型只回带 code/name/type——required/readonly 都不回（丢字段的真实形态）
+    fake = {"bo": {"code": "bo61_demo", "name": "问题跟踪",
+                   "fields": [
+                       {"code": "title", "name": "报警标题", "type": "varchar"},
+                       {"code": "reporter", "name": "上报人", "type": "user"},
+                       {"code": "occurTime", "name": "异常发生时间", "type": "datetime"},
+                   ]},
+            "form": {"key": "create_bo61_demo", "name": "新建问题跟踪",
+                     "fields": [{"name": "title", "label": "报警标题", "type": "text"},
+                                {"name": "reporter", "label": "上报人", "type": "user"},
+                                {"name": "occurTime", "label": "异常发生时间", "type": "date"}]},
+            "changes": ["改了类型"]}
+    captured = {}
+
+    def _chat(cfg, msgs, timeout=90, max_tokens=0):
+        captured["user"] = msgs[-1]["content"]
+        return _json.dumps(fake, ensure_ascii=False), {"model": "fake"}
+
+    old = ai_refine.llm.chat_any
+    ai_refine.llm.chat_any = _chat
+    try:
+        payload = {
+            "instruction": "把异常发生时间改成日期类型",
+            "bo": {"code": "bo61_demo", "name": "问题跟踪", "fields": [
+                {"code": "title", "name": "报警标题", "type": "varchar",
+                 "required": True},
+                {"code": "reporter", "name": "上报人", "type": "user",
+                 "readonly": True},
+                {"code": "occurTime", "name": "异常发生时间", "type": "varchar",
+                 "required": True},
+            ]},
+            "form": {"key": "create_bo61_demo", "name": "新建问题跟踪", "fields": [
+                {"name": "title", "label": "报警标题", "type": "text",
+                 "required": True},
+                {"name": "reporter", "label": "上报人", "type": "user"},
+                {"name": "occurTime", "label": "异常发生时间", "type": "text"},
+            ]},
+        }
+        res = ai_refine.refine(payload, {})
+    finally:
+        ai_refine.llm.chat_any = old
+
+    # ① _compact 把 required 带给了模型（json indent=1 的写法）
+    assert '"required": true' in captured["user"], "当前结果里看不到 required"
+
+    # ② 兜底沿用：模型没回带，按旧 payload 补回
+    by = {f["code"]: f for f in res["bo"]["fields"]}
+    assert by["title"]["required"] is True, "必填被「再改一版」丢掉了"
+    assert by["occurTime"]["required"] is True
+    assert by["reporter"]["required"] is False
+    assert by["reporter"]["readonly"] is True, "只读标记被「再改一版」丢掉了"
+    assert by["title"]["readonly"] is False
+
+    # ③ 表单控件：沿用后的 required 落必填；readonly 强制不必填
+    ff = {f["name"]: f for f in (res["form"] or {}).get("fields", [])}
+    assert ff["title"]["required"] is True
+    assert ff["occurTime"]["required"] is True
+    assert ff["reporter"]["required"] is False
+    assert ff["reporter"]["readonly"] is True
+
+
+@case("BO62", "bo", "多选 user/department/dic 长度不足 1000 时放宽，不再截断", "P0",
+      ["模板链：显式 length=20 + isMultiple=true（模型爱照示例抄的小值）→ 1000",
+       "单选字段长度原样（20 就是 20，不被误放宽）",
+       "显式给了更大的长度（2000）保留",
+       "AI 链路：build_bo 产出的多选 BoField 经 resolved() 同样放宽"])
+def _():
+    from pp6kit import ai_bo
+
+    x = pick(build({
+        S.S_BO: [{"对象名称": "问题跟踪", "对象编码": "issue_track",
+                  "物理表名": "pp_issue_track"}],
+        S.S_FIELD: [
+            field("issue_track", "上报部门", "部门", 字段编码="reportDept",
+                  长度=20, 扩展参数='{"isMultiple": true}'),
+            field("issue_track", "上报人", "用户", 字段编码="reporter",
+                  长度=20),
+            field("issue_track", "标签", "选项", 字段编码="tags",
+                  选项值="a,b", 长度=20, 扩展参数='{"isMultiple": true}'),
+            field("issue_track", "抄送人", "用户", 字段编码="ccUsers",
+                  长度=2000, 扩展参数='{"isMultiple": true}'),
+        ],
+    }), "bo/")
+    by = {attrs(t)["code"]: attrs(t) for t in all_tags(x, "attribute")}
+    assert by["reportDept"]["length"] == "1000", by["reportDept"]
+    assert by["reporter"]["length"] == "20", by["reporter"]
+    assert by["tags"]["length"] == "1000", by["tags"]
+    assert by["ccUsers"]["length"] == "2000", by["ccUsers"]
+
+    # AI 链路：模型照 SYSTEM 示例抄 length=20 + options.isMultiple
+    bo, _ = ai_bo.build_bo({"name": "问题跟踪", "fields": [
+        {"code": "stakeholders", "name": "干系人（报警）", "type": "user",
+         "length": 20, "options": {"isMultiple": True}},
+        {"code": "reporter", "name": "上报人", "type": "user", "length": 20},
+    ]})
+    assert bo.field_by_code("stakeholders").resolved()["length"] == 1000
+    assert bo.field_by_code("reporter").resolved()["length"] == 20

@@ -27,7 +27,7 @@ SYSTEM = """你在帮用户**修改**一个已经设计好的业务对象。
 规则（必须遵守）：
 1. 输出**完整的**新 JSON，结构和 current 一致（不要只输出 diff）
 2. 没提到的字段：name / code / type / length / choices / **cascadeParent** /
-   分组 values 全部原样照抄，一个字都不改。
+   分组 values / readonly / required 全部原样照抄，一个字都不改。
    **字段级 cascadeParent（级联父字段编码）尤其不能丢**——current 里给了的，
    输出里必须原样带回，哪怕这次修改跟它毫无关系。
    候选值里出现「父值：子1、子2」的，整行原样保留，不要拍平。
@@ -101,6 +101,10 @@ def _compact(payload: dict) -> dict:
             item["cascadeParent"] = f["cascadeParent"]
         if f.get("readonly"):
             item["readonly"] = True
+        # 必填也要让模型看见：refine 提示词的规矩是「没提到的原样照抄」，
+        # 看不见就抄不回；抄不回还有 build_bo 后的兜底沿用（见 refine 里的循环）
+        if f.get("required"):
+            item["required"] = True
         if f.get("isMultiple"):
             item["isMultiple"] = True
         if f.get("isLink"):
@@ -260,6 +264,14 @@ def refine(payload: dict, cfg: dict, timeout: int = 150,
         # 长度：模型没给就沿用旧值，别因为回传丢失变成默认 200
         if f.length is None and old and old.get("length"):
             f.length = old["length"]
+        # 必填/只读：同样「模型没给才沿用」的口径。微调是从零重建对象，
+        # 模型不回带这两个键时，源表标注的「（必填）」和「自动识别」会被
+        # build_bo 的默认 False 悄悄抹掉——用户改一句话，必填就全丢了。
+        # 模型显式给了新值（含 false = 用户要求取消必填）则以模型为准。
+        if raw.get("required") is None and old:
+            f.required = bool(old.get("required"))
+        if raw.get("readonly") is None and old:
+            f.readonly = bool(old.get("readonly"))
 
     # 「XX选择」链接字段：模型抄不回 isLink（内部口径），只能重新注入。
     # 与 ai_generate_bo / ai_apply_bo 同一份实现（projlink.ensure_link_field）：

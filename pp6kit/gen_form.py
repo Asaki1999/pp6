@@ -31,6 +31,7 @@ from .model import (
     Form,
     FormField,
     form_style,
+    truthy,
 )
 from .xmlw import DECL_STANDALONE, el, json_attr, wrap
 
@@ -757,6 +758,26 @@ def _apply_options(base: dict, field: FormField, parents: set[str] | None = None
         out["cascadeParentCode"] = field.cascade_parent
     if _is_cascade_control(field, parents):
         _dict_cascade_shape(out, field)
+
+    # 字段级多选 → 控件 multiple（继承必须在 out.update(field.options) 之前，
+    # 用户在「4_表单控件」扩展参数里显式写的 multiple 优先级最高）。
+    #
+    # 为什么必须显写而不是 setdefault：骨架的 multiple 来自样例快照
+    # （dropSelector=true、dropSelectOrg/dictionary=false——分支里那些
+    # setdefault("multiple", False) 对 dropSelector 本来就压不动），而
+    # BoField.options.isMultiple 才是字段的真实意图（源表「userId 数组」→
+    # 多选、单个上报人 → 单选）。以前整条链没有任何一步把字段层多选映射
+    # 到控件层，多选/单选完全倒挂（QA 实测：部门 ID 数组出成单选部门选择器、
+    # 单 userId 出成多选人员选择器）。
+    #
+    # bo 层的多选必须显式声明（扩展参数 {"isMultiple": true}），没写就是单选——
+    # 这正是要压掉骨架值的点：dropSelector 骨架是 multiple=true，不压就是
+    # 「单 userId 字段 + 多选控件」。控件编码对不上对象字段的（异常输入）
+    # 保持骨架值不动。
+    if bo is not None and t in ("dropSelector", "dropSelectOrg", "dictionary"):
+        bf = bo.field_by_code(field.name)
+        if bf is not None:
+            out["multiple"] = truthy((bf.options or {}).get("isMultiple"))
 
     # 显式覆盖优先级最高
     out.update(field.options or {})

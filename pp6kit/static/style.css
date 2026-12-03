@@ -6339,3 +6339,55 @@ body.v3 .v5a-src.transplant { background: #eef7f1; color: #067a3c; }
   .pt-map-row { grid-template-columns: minmax(0, 1fr) 16px minmax(0, 1fr); }
   .pt-map-row select, .pt-map .pt-tag.link { grid-column: 1 / -1; justify-self: stretch; }
 }
+
+/* ============================================================
+   查询能力第三轮：与上一版对比 / 追问建议 / 常用查询 / 执行计划 / 导出
+   删掉这一段只是少几个入口，查询链路本身不受影响。
+   本层自带 @media，不盖上面各层的断点。
+   ============================================================ */
+
+/* ---------- 与上一版对比 ---------- */
+.q-diff-bar {
+  display: flex; align-items: center; gap: 8px;
+  width: 100%; margin: 8px 0 0; padding: 7px 11px;
+  border: 1px solid var(--border, #e6eaf0); border-radius: 7px;
+  background: var(--surface-2, #fafbfd); color: var(--text-2, #475467);
+  font-size: 12px; cursor: pointer; text-align: left;
+}
+.q-diff-bar:hover { border-color: #126efa; color: var(--text); }
+.q-diff-bar .i { width: 14px; height: 14px; flex: none; color: #126efa; }
+.q-diff-bar .hint { margin-left: auto; }
+
+.q-diff {
+  margin: 8px 0 0; max-height: 320px; overflow: auto;
+  border: 1px solid var(--border, #e6eaf0); border-radius: 7px;
+  background: #0f172a; color: #dbe4f0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+}
+.q-diff-row { padding: 1px 10px; white-space: pre; }
+.q-diff-row.add { background: rgba(46, 160, 67, .22); color: #b8ecc6; }
+.q-diff-row.add::before { content: "+ "; color: #7ee29a; }
+.q-diff-row.del { background: rgba(218, 54, 51, .20); color: #f2c4c0; }
+.q-diff-row.del::before { content: "− "; color: #ff9d97; }
+.q-diff-row.ctx { color: #64748b; }
+
+/* ---------- 追问建议：同一排胶囊的语法，但描边用主色，读作「可点的下一步」 ---------- */
+.q-suggest {
+  display: flex; align-items: center; gap: 8px;
+  margin: 8px 20px 12px; min-width: 0;
+}
+.q-suggest-item { border-color: #b9d4ff; color: #126efa; }
+.q-suggest-item:hover { background: #f3f8ff; }
+
+/* ---------- 常用查询：与「最近」同一排，多一个删除钮 ---------- */
+.q-saved-item { display: inline-flex; align-items: center; flex: none; gap: 2px; }
+.q-saved-del {
+  width: 18px; height: 18px; line-height: 1;
+  border: none; border-radius: 50%; background: transparent;
+  color: var(--faint, #9aa6b6); font-size: 13px; cursor: pointer;
+}
+.q-saved-del:hover { color: var(--danger, #d92d20); background: #fdeceb; }
+
+@media (max-width: 720px) {
+  .q-suggest { flex-wrap: wrap; margin: 8px 16px 12px; }
+}

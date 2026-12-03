@@ -906,6 +906,8 @@
       <span class="sep"></span>
       <span class="grp"><i class="led brand" id="qLlmLed"></i>大模型 <b id="qLlmState">未配置</b></span>
       <span class="grow"></span>
+      <button class="linkbtn" id="qRefreshSchema" title="库里加了字段或新表，点这里重读">
+        刷新结构</button>
       <button class="linkbtn" id="qOpenSettings">打开设置</button>
     </div>
 
@@ -918,6 +920,11 @@
         <button type="button" id="qThreadClear" title="清除上下文，当新问题处理">×</button>
       </div>
       <!-- 最近查询：问过的不用重打，点一下回填 SQL -->
+      <!-- 常用查询：用户自己存的，不掉；与自动记录的「最近」分开 -->
+      <div class="q-hist" id="qSavedBar" hidden>
+        <span class="q-hist-label">常用</span>
+        <div class="q-hist-list" id="qSavedList"></div>
+      </div>
       <div class="q-hist" id="qHistBar" hidden>
         <span class="q-hist-label">最近</span>
         <div class="q-hist-list" id="qHistList"></div>
@@ -975,6 +982,11 @@
         <button class="btn ghost sm" id="qClearFilter" hidden>清空筛选</button>
       </div>
       <div class="tbl-wrap q-result" id="qResult"></div>
+      <!-- 追问建议：本地按结果形状生成，不花模型调用 -->
+      <div class="q-suggest" id="qSuggest" hidden>
+        <span class="q-hist-label">接着问</span>
+        <div class="q-hist-list" id="qSuggestList"></div>
+      </div>
     </div>
 
     <!-- 文字类动作的回答（通用问答 / 解释 SQL / 查看表结构 / 结果说明）。
@@ -994,13 +1006,23 @@
         <div><h3>SQL</h3><div class="sub" id="qSqlMeta"></div></div>
         <div class="q-sql-actions">
           <button class="btn ghost sm" id="qCopySql">复制 SQL</button>
+          <button class="btn ghost sm" id="qSaveSaved" title="存进「常用查询」，下次一键回填">存为常用</button>
           <button class="btn ghost sm" id="qSaveExample">存为示例</button>
+          <button class="btn ghost sm" id="qExplainPlan" title="只看执行计划，不执行查询">看执行计划</button>
           <button class="btn ghost sm" id="qRun">重新执行</button>
+          <button class="btn ghost sm" id="qExportXlsx" title="按现在的筛选与排序导出 Excel">导出 Excel</button>
         </div>
       </div>
       <textarea id="qSql" rows="7" spellcheck="false"
                 placeholder="这里显示生成的 SQL，也可以直接粘贴或改写"></textarea>
       <div class="q-warn" id="qSqlWarn" hidden></div>
+      <!-- 与上一版的差异：追问 / 优化 / 修复之后，改了哪几行一目了然 -->
+      <button type="button" class="q-diff-bar" id="qDiffBar" hidden>
+        <svg class="i"><use href="#i-patch"/></svg>
+        <span id="qDiffSummary"></span>
+        <span class="hint">点开对比</span>
+      </button>
+      <div class="q-diff" id="qDiff" hidden></div>
       <div class="q-fixbar" id="qFixBar" hidden>
         <input id="qFixNote" type="text" maxlength="200"
                placeholder="为什么这么改？（可选，比如「我们只看未关闭的」）">

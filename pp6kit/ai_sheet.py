@@ -106,6 +106,28 @@ SHEET_EXTRA = """
 5. 分组〔提报信息〕〔品种基本信息〕保留：同组字段排相邻，顺序按文档。
 6. **文档里出现的每个字段都要输出，一个都不能少**；字段多时宁可写得紧凑
    （不写 note、不加解释），也不要截断。
+
+============ 第三种输入：无【】标记的字段清单 ============
+
+如果概要里是「【表单 xxx】N 个字段」，但字段说明**不是**【控件类型】标记，
+而是自然语言（表头是「字段/字段名/数据项」+「字段类型/说明」两列的清单表，
+每行一个字段），这是**字段清单型规格表**。说明文字按下面口径映射：
+
+- 「R1 / R2 / R3」这类斜杠/顿号枚举的取值 → dic，把枚举值填进 `values`
+- 「毫秒时间戳 / 时间戳」→ datetime；「userId」→ user；
+  「部门 ID / 部门」→ department；「文件对象数组 / 附件」→ attachment
+- 「下拉选项：…」→ dic，冒号后面的值填进 `values`
+- 字段名括号后缀「（必填）」→ 字段 JSON `required: true`；「（非必填）」→
+  `required: false`；字段名没带这类后缀就**不要**设 required（没依据不要猜）；
+  「自动识别 / 自动带出」→ `readonly: true`，且这类只读字段**一律不得**再设
+  required（系统带出的字段谈不上必填）；
+  其余括号内容（如「（编号+名称）」）是字段语义的一部分，保留在字段名里
+- 说明里出现「数组 / 多个 / 清单」（如「userId 数组」「部门 ID 数组」「姓名数组」）
+  且该字段判成 user / department 时，输出 `"options": {"isMultiple": true}`——
+  不写的话用户/部门控件是单选，多个干系人、多个部门录不进去；
+  没提数组/多个的字段保持单选，其他类型不要写 isMultiple
+- 说明里混着的补充解释（「PMS 侧按此去重」「推送前建议转部门名」这类）
+  不是类型也不是候选值，只参考、不要把它们当成取值填进 `values`
 """
 
 
@@ -397,6 +419,82 @@ def _cascade_hints(fields: list[dict]) -> None:
             f["groups"] = groups
 
 
+# --------------------------------------------------------------- 字段清单表
+# 「问题管理表单.xlsx」这类规格表：表头两列是「字段 | 字段类型」，
+# 每行一个字段、第二列是自然语言说明（「字符串，PMS 侧按此去重」）。
+# 它没有【】标记，_form_score=0，过去会掉进数据表分支——
+# render_summary 只给模型 3 个样例字段名，AI 建出来的对象残缺。
+# 识别成 form 后每行一个字段，note 带整句说明，AI 才有足够信息判类型。
+
+# 第一列表头：说明这一列放的是字段名
+FIELDLIST_NAME_WORDS = ("字段", "数据项", "属性")
+# 第二列表头：说明这一列放的是类型/校验口径（「对照表」的 名称|编码 不命中，天然排除）
+FIELDLIST_TYPE_WORDS = ("类型", "控件", "说明", "校验", "备注")
+
+# 第一列取值长度上限：字段名不会超过这个长度，超长的更像普通数据
+FIELDLIST_LABEL_MAX = 40
+# 第一列取值 distinct/行数 的下限：字段清单每行名字都不一样，
+# 重复率高的（比如按月分组的数据）不是字段清单
+FIELDLIST_DISTINCT_MIN = 0.8
+
+
+def _fieldlist_from_grid(grid: list[list[str]]) -> dict | None:
+    """识别「字段 | 字段类型」两列的字段清单表，每行转一个字段。
+
+    防误判护栏（真数据表不能被劫持）：
+    - 表头两列必须分别命中字段名类 / 类型说明类关键词；
+    - 表头 ≥5 列的表不认（那是数据表的形态，见「里程碑激励计算汇总表」）；
+    - 数据行 <5 不算；
+    - 第一列取值要短（≤40 字）且高度唯一（distinct 比例 ≥0.8）。
+
+    产物与 _extract_form 同构（label/note/section），kind="form"，
+    让 analyze 的字段数核对、render_summary、inventory 全部自然工作。
+    """
+    hit = -1
+    for i, cells in enumerate(grid[:HEADER_SCAN]):
+        h0 = cells[0] if cells else ""
+        h1 = cells[1] if len(cells) > 1 else ""
+        if not any(w in h0 for w in FIELDLIST_NAME_WORDS):
+            continue
+        if not any(w in h1 for w in FIELDLIST_TYPE_WORDS):
+            continue
+        # 表头 ≥5 列更像数据表（护栏：表头≥5 列的表不得因本改动误判）
+        if sum(1 for c in cells if c) >= 5:
+            continue
+        hit = i
+        break
+    if hit < 0:
+        return None
+
+    body = [r for r in grid[hit + 1:] if any(r)]
+    if len(body) < 5:
+        return None
+    labels = [(r[0] if r else "").strip() for r in body]
+    labels = [x for x in labels if x]
+    if len(labels) < 5:
+        return None
+    if any(len(x) > FIELDLIST_LABEL_MAX for x in labels):
+        return None
+    if len(set(labels)) / len(labels) < FIELDLIST_DISTINCT_MIN:
+        return None
+
+    fields = []
+    for r in body:
+        label = (r[0] if r else "").strip()
+        if not label:
+            continue  # 空行/只有说明没有名字的行跳过
+        # 第三列起（若还有）拼进说明，不丢信息
+        note = "；".join(c for c in r[1:] if c)
+        fields.append({"label": label, "note": note, "section": ""})
+    if len(fields) < 5:
+        return None
+    # 和 _extract_form 同构：说明里出现「随"XX"联动」「父：子」也能抽出级联提示，
+    # analyze 的 _apply_cascade_hints 才能把关系盖回模型输出
+    _cascade_hints(fields)
+    return {"title": "", "sections": [], "fields": fields,
+            "kind": "form", "dropped": 0}
+
+
 def _table_from_grid(grid: list[list[str]]) -> dict | None:
     """数据表：前几行里非空格子最多的那行当表头（跳过标题行/空行）。"""
     best, best_n = 0, -1
@@ -433,6 +531,9 @@ def summarize(data: bytes, only: str | None = None) -> dict:
     - 数据表：表头 + 样例值（原来的路）
     - 表单规格：`标签 | 【控件类型】说明`，直接拆出字段（新增）
 
+    还有第三种：「字段 | 字段类型」的字段清单表（无【】标记，每行一个字段、
+    说明是自然语言），也按表单规格处理——见 _fieldlist_from_grid。
+
     传 only 只分析指定那张（26 张表单的表，一次只生成一个对象才合理）。
     """
     wb = load_workbook(io.BytesIO(data), data_only=True, read_only=True)
@@ -452,7 +553,9 @@ def summarize(data: bytes, only: str | None = None) -> dict:
             if len(got["fields"]) < 5 and table and len(table["columns"]) >= 5:
                 got = table
         else:
-            got = table
+            # 没有【】标记：先试「字段 | 字段类型」的字段清单表（问题管理表单.xlsx），
+            # 认不出再落回数据表。字段清单的护栏见 _fieldlist_from_grid。
+            got = _fieldlist_from_grid(grid) or table
         if not got:
             inventory.append({"name": ws.title, "kind": "empty", "fieldCount": 0, "title": ""})
             continue

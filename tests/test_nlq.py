@@ -2390,3 +2390,184 @@ def _():
     assert 'id="qFilter"' in html
     assert "paintTable" in js and "Q.sort" in js
     assert "可能被截断" in js, "500 行上限没提示，用户会当全量"
+
+
+# ================================================================ 十一、查询能力第三轮（对比 / 收藏 / 执行计划 / 导出 / 刷新）
+# 这一轮是把 dbx 剩下的查询能力搬完：改完 SQL 能看差异、常用查询不掉、
+# 慢查询先看计划、结果能导成 Excel、库结构变了不用重启。
+# 收藏与历史一样会写真实 HOME，用例里必须把 _file 指到临时目录。
+
+@case("NLQA20", "nlq", "查询收藏：同 SQL 去重、上限 50 拒收不挤掉、按 ts 删除", "P0",
+      ["收藏与历史的区别就是「不掉」：满了还挤掉旧条目，收藏就名存实亡",
+       "不测会怎样：存满 50 条后新的悄悄顶掉旧的，用户没感觉直到要用"])
+def _():
+    import tempfile
+    from pathlib import Path
+    from unittest.mock import patch
+
+    from pp6kit.nlq import saved as nlq_saved
+
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "query_saved.json"
+        with patch.object(nlq_saved, "_file", lambda: path):
+            nlq_saved.clear()
+            for i in range(50):
+                nlq_saved.add(f"问题{i}", f"SELECT {i}")
+            items = nlq_saved.load()
+            assert len(items) == 50
+
+            # 满 50 条再存 → 明确拒绝，而不是挤掉旧的
+            try:
+                nlq_saved.add("再来一条", "SELECT extra")
+            except ValueError as exc:
+                assert "已满" in str(exc), str(exc)
+            else:
+                raise AssertionError("收藏满了应该拒绝而不是挤掉")
+            assert len(nlq_saved.load()) == 50
+
+            # 同 SQL（问句不同）只留一条，且排到最前
+            r = nlq_saved.add("换个问法", "SELECT 0")
+            now = nlq_saved.load()
+            assert now[0]["question"] == "换个问法", now[0]
+            assert sum(1 for x in now if x["sql"] == "SELECT 0") == 1
+            assert r["total"] == 50
+
+            # 按 ts 删除；删不存在的要报错
+            ts = now[0]["ts"]
+            nlq_saved.remove(ts)
+            rest = nlq_saved.load()
+            assert all(x["ts"] != ts for x in rest)
+            try:
+                nlq_saved.remove(ts)
+            except ValueError as exc:
+                assert "不存在" in str(exc) or "已被删除" in str(exc), str(exc)
+            else:
+                raise AssertionError("删不存在的收藏不该静默成功")
+
+            # 空问句 / 空 SQL：直接报错而不是存一条残缺的收藏
+            for bad in ({"question": "", "sql": "SELECT 1"},
+                        {"question": "有问句", "sql": ""}):
+                try:
+                    nlq_saved.add(bad["question"], bad["sql"])
+                except ValueError as exc:
+                    assert "问题和 SQL" in str(exc), str(exc)
+                else:
+                    raise AssertionError(f"空值不该被收下：{bad}")
+            assert len(nlq_saved.load()) == len(rest), "空值不该改变收藏数量"
+
+
+@case("NLQA21", "nlq", "执行计划解读：全表扫描 / 索引 / 临时表各说各的，空计划不空话", "P0",
+      ["「看执行计划」的全部价值在解读：type=ALL 要翻成「全表扫描 N 行」",
+       "不测会怎样：把一张原始 EXPLAIN 表甩给用户，等于没做这个功能",
+       "覆盖索引（Using index）曾把「不用回表」接到「临时表」句尾，两件事连成一句鬼话"])
+def _():
+    from pp6kit.nlq import explain_plan as ep
+
+    # 空计划：不编话
+    assert ep.explain_notes([])["notes"] == []
+
+    plan = [
+        {"id": 1, "table": "p", "type": "ALL", "key": None, "rows": 32,
+         "Extra": "Using where; Using temporary"},
+        {"id": 1, "table": "s", "type": "eq_ref", "key": "PRIMARY", "rows": 1,
+         "Extra": "Using index"},
+    ]
+    out = ep.explain_notes(plan)
+    text = "\n".join(out["notes"])
+    assert out["verdict"] == "有优化空间", out
+    assert "全表扫描" in text and "32" in text
+    assert "PRIMARY" in text
+    assert "临时表" in text
+    assert "覆盖索引" in text
+    # 覆盖索引必须独立成句，不能接到别的句子后面
+    assert not any("临时表" in n and "覆盖索引" in n for n in out["notes"]), out["notes"]
+
+    # 小表全表扫描：32 行也照实说「全表扫描」——是全表就是全表，行数多寡是另一件事
+    single = [{"id": 1, "table": "t", "type": "ALL", "key": None, "rows": 5, "Extra": ""}]
+    assert "全表扫描" in ep.explain_notes(single)["notes"][0]
+
+    # 文本行数不对等时的 Markdown 渲染不能炸
+    md = ep.render_markdown(plan, out["verdict"], out["notes"])
+    assert "| id | table | type | key | rows | Extra |" in md
+
+
+@case("NLQA22", "nlq", "导出 Excel：数字列整体转数、文本列原样、空值留空", "P1",
+      ["导出的 Excel 要能求和排序：12 和 3.5 必须是数字而不是文本",
+       "不测会怎样：长编码变成科学计数法，或者数字列全是文本没法算"])
+def _():
+    import io
+    from openpyxl import load_workbook
+
+    from pp6kit import webui
+
+    data, name = webui.nlq_export({
+        "columns": ["项目", "数量", "外部编号", "备注"],
+        "rows": [["甲", "12", "1537206199525572608", ""],
+                 ["乙", "3.5", "1537206237182033920", None],
+                 ["丙", "0", "1537206257801232384", "好"]],
+    })
+    assert name.endswith(".xlsx")
+    wb = load_workbook(io.BytesIO(data))
+    ws = wb.active
+    got = list(ws.iter_rows(values_only=True))
+    assert got[0] == ("项目", "数量", "外部编号", "备注")
+    # 数量列转成数字（能求和）；编号列 16 位超过 15 位上限，保持文本不被科学计数
+    # openpyxl 对整数值读回是 int，对带小数的读回是 float；关键是「是数字」
+    assert got[1][1] == 12 and isinstance(got[1][1], (int, float))
+    assert isinstance(got[2][1], float) and got[2][1] == 3.5
+    assert got[2][1] == 3.5
+    assert got[3][1] == 0
+    assert got[1][2] == "1537206199525572608"
+    # 空值是 None，不是空串也不是 "None"
+    assert got[1][3] is None and got[3][3] == "好"
+
+    # 没有列时明确报错
+    try:
+        webui.nlq_export({"columns": [], "rows": []})
+    except ValueError as exc:
+        assert "没有可导出" in str(exc)
+    else:
+        raise AssertionError("空结果不该导出空文件")
+
+
+@case("NLQA23", "nlq", "安全闸对 EXPLAIN 的口径照旧：放行计划、拦下写语句", "P0",
+      ["「看执行计划」是新开的执行口：EXPLAIN DELETE 或越界表溜过去就是事故",
+       "不测会怎样：以看计划的名义执行了 DELETE 的真执行计划（等于执行）"])
+def _():
+    # EXPLAIN 在 guard.is_read_only 里走 Describe 节点，天然只读
+    assert guard.is_read_only("EXPLAIN SELECT name_ FROM pp_project LIMIT 5")
+    # 写语句带上 EXPLAIN 前缀也拦——里面的 Delete 节点会被禁节点检查揪出来
+    assert not guard.is_read_only("EXPLAIN DELETE FROM pp_project WHERE id_ = 1")
+    assert not guard.is_read_only("EXPLAIN UPDATE pp_project SET name_ = 'x'")
+
+
+@case("NLQA24", "nlq", "前后端把对比 / 收藏 / 计划 / 导出 / 刷新都接上了", "P0",
+      ["刷新按钮走 GET、其余走 POST——qApi 不带 body 时发的是 GET，挂错分支就是 404",
+       "不测会怎样：按钮在界面上，点了 404，功能看起来坏了"])
+def _():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    py = (root / "pp6kit" / "webui.py").read_text(encoding="utf-8")
+    js = (root / "pp6kit" / "static" / "query.js").read_text(encoding="utf-8")
+    html = (root / "pp6kit" / "static" / "index.html").read_text(encoding="utf-8")
+
+    # 收藏：GET 列表 + POST 存/删
+    assert 'elif path == "/api/nlq/saved"' in py
+    assert 'elif self.path == "/api/nlq/saved"' in py
+    assert 'elif self.path == "/api/nlq/saved/remove"' in py
+    # 执行计划 / 导出 / 刷新
+    assert "/api/nlq/explain-plan" in py and "/api/nlq/export" in py
+    # 刷新在 GET 与 POST 两条链上都要有（按钮走 GET）
+    assert py.count("/api/nlq/refresh-schema") >= 2, "刷新接口只挂了一条链"
+
+    # 前端节点
+    for mark in ("qDiffBar", "qSuggestList", "qSavedList", "qExplainPlan",
+                 "qExportXlsx", "qRefreshSchema", "qSaveSaved"):
+        assert mark in html, mark
+    # 前端逻辑
+    assert "function lineDiff" in js and "function showDiff" in js
+    assert "function suggestFor" in js and "function paintSuggest" in js
+    assert 'qApi("/api/nlq/refresh-schema")' in js
+    # 建议不把机器列名念出来（COUNT(*) 这种）
+    assert "readable(c)" in js

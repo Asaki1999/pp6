@@ -794,3 +794,47 @@ def _():
 
     # ③ 两者都没有 → 新建
     assert kind_of("采购申请", {}) == "create"
+
+
+@case("FRM27", "form", "字段级多选继承到控件 multiple，骨架值不再倒挂", "P0",
+      ["多选 department（2_字段 扩展参数 isMultiple）→ dropSelectOrg multiple=true",
+       "单选 user（没写 isMultiple）→ dropSelector multiple=false（骨架是 true，必须压掉）",
+       "dic 多选/单选：dictionary 控件 multiple 跟字段层",
+       "控件「扩展参数」显式写 multiple 覆盖字段层值（用户为准）"])
+def _():
+    x = form_only([
+        {"表单key": "create_contract", "字段编码": "reporter", "显示标签": "上报人",
+         "控件类型": "dropSelector"},
+        {"表单key": "create_contract", "字段编码": "reportDept", "显示标签": "上报部门",
+         "控件类型": "dropSelectOrg"},
+        {"表单key": "create_contract", "字段编码": "status", "显示标签": "状态",
+         "控件类型": "dictionary", "取值来源": "contract_status"},
+        {"表单key": "create_contract", "字段编码": "tags", "显示标签": "标签",
+         "控件类型": "dictionary", "取值来源": "contract_tags"},
+        # 控件层显式 multiple=false：用户口径优先，压过字段层的 isMultiple=true
+        {"表单key": "create_contract", "字段编码": "checker", "显示标签": "审核人",
+         "控件类型": "dropSelector", "扩展参数": '{"multiple": false}'},
+    ], fields=[
+        field("contract", "上报人", "用户", 字段编码="reporter"),
+        field("contract", "上报部门", "部门", 字段编码="reportDept",
+              扩展参数='{"isMultiple": true}'),
+        field("contract", "状态", "选项", 字段编码="status", 选项值="草稿,生效"),
+        field("contract", "标签", "选项", 字段编码="tags", 选项值="a,b",
+              扩展参数='{"isMultiple": true}'),
+        field("contract", "审核人", "用户", 字段编码="checker",
+              扩展参数='{"isMultiple": true}'),
+    ])
+    fo: dict[str, dict] = {}
+    for t in all_tags(x, "formField"):
+        a = attrs(t)
+        fo[a["name"]] = json.loads(
+            (a.get("fieldOptions") or "{}").replace("&quot;", '"'))
+    # 多选部门：字段层 isMultiple=true → 控件 multiple=true（骨架是 false）
+    assert fo["reportDept"]["multiple"] is True, "多选部门被骨架压成单选"
+    # 单选人员：字段层没写 isMultiple → 控件 multiple=false（骨架是 true，倒挂修复点）
+    assert fo["reporter"]["multiple"] is False, "单选人员仍被骨架倒挂成多选"
+    # dic：多选 true / 单选 false
+    assert fo["tags"]["multiple"] is True, fo["tags"]
+    assert fo["status"]["multiple"] is False, fo["status"]
+    # 控件扩展参数显式 multiple=false 覆盖字段层 isMultiple=true
+    assert fo["checker"]["multiple"] is False, "控件扩展参数的 multiple 没盖过字段层"

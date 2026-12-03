@@ -3302,6 +3302,109 @@ def nlq_history_clear() -> dict:
     return {"ok": True, "items": []}
 
 
+def nlq_saved() -> dict:
+    from .nlq import saved as nlq_saved_mod
+    return {"ok": True, "items": nlq_saved_mod.load()}
+
+
+def nlq_saved_add(payload: dict) -> dict:
+    from .nlq import saved as nlq_saved_mod
+    return nlq_saved_mod.add(payload.get("question") or "",
+                             payload.get("sql") or "",
+                             note=payload.get("note") or "")
+
+
+def nlq_saved_remove(payload: dict) -> dict:
+    from .nlq import saved as nlq_saved_mod
+    return nlq_saved_mod.remove(str(payload.get("ts") or ""))
+
+
+def nlq_explain_plan(payload: dict) -> dict:
+    """看执行计划：EXPLAIN + 把计划翻成人话。
+
+    只做解读，不给索引建议——索引建议依赖表上已有的索引分布，猜错比不说糟。
+    """
+    sql = (payload.get("sql") or "").strip()
+    if not sql:
+        raise ValueError("SQL 不能为空")
+    # 用户可能直接贴一条 EXPLAIN 开头的；闸门校验的是里面的查询
+    if sql.upper().startswith("EXPLAIN"):
+        sql = sql[7:].strip()
+    conn = _connect()
+    try:
+        pack = _schema()
+        allowed = set(pack.tables) | nlq_guard.PARTY_TABLES | {"iform_cat_dic", "iform_cat_type"}
+        safe = nlq_guard.validate(sql, allowed)
+        cur = conn.cursor()
+        cur.execute("EXPLAIN " + safe)
+        cols = [d[0] for d in (cur.description or [])]
+        plan = [dict(zip(cols, r)) for r in cur.fetchmany(50)]
+        cur.close()
+    finally:
+        conn.close()
+    from .nlq import explain_plan as nlq_ep
+    out = nlq_ep.explain_notes(plan)
+    return {"ok": True, "sql": safe, "verdict": out["verdict"],
+            "notes": out["notes"],
+            "answer": nlq_ep.render_markdown(plan, out["verdict"], out["notes"]),
+            "action": "explain_plan", "kind": "text"}
+
+
+_NUM_OK = re.compile(r"^-?\d{1,15}(\.\d+)?$")
+
+
+def _nlq_export_value(v, numeric: bool):
+    if v is None or v == "":
+        return None
+    if numeric and isinstance(v, str) and _NUM_OK.match(v):
+        return float(v)
+    return v
+
+
+def nlq_export(payload: dict):
+    """把当前结果导出成 Excel。
+
+    数据由前端回传（500 行 × N 列，几百 KB），后端只负责打包——
+    不重新执行：用户看到的表里的筛选/排序是前端做的，重跑会丢掉这些加工。
+    """
+    cols = [str(c) for c in (payload.get("columns") or [])]
+    rows = payload.get("rows") or []
+    if not cols:
+        raise ValueError("没有可导出的数据")
+    from openpyxl import Workbook
+    from openpyxl.utils import get_column_letter
+
+    # 列级判断是否数字列：全列非空值都是 ≤15 位的数字串才转，
+    # 避免把「外部合同编号」这种长编码变成科学计数法
+    numeric_cols = []
+    for j in range(len(cols)):
+        vals = [str(r[j]) for r in rows if len(r) > j and r[j] not in (None, "")]
+        numeric_cols.append(bool(vals) and all(_NUM_OK.match(v) for v in vals))
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "查询结果"
+    ws.append(cols)
+    for r in rows:
+        ws.append([_nlq_export_value(r[j] if len(r) > j else None, numeric_cols[j])
+                   for j in range(len(cols))])
+    for j, c in enumerate(cols, start=1):
+        width = max([len(str(c))] + [min(len(str(r[j])) if len(r) > j else 0, 40)
+                                     for r in rows[:200]] or [8])
+        ws.column_dimensions[get_column_letter(j)].width = min(width + 4, 60)
+    buf = io.BytesIO()
+    wb.save(buf)
+    name = "查询结果-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".xlsx"
+    return buf.getvalue(), name
+
+
+def nlq_refresh() -> dict:
+    """重读目标库的结构缓存。库结构变了（新加字段）不用重启工具。"""
+    _SCHEMA_CACHE.clear()
+    d = nlq_test()
+    return {"ok": True, "database": d["database"], "tableCount": d["tableCount"]}
+
+
 def nlq_ask(payload: dict) -> dict:
     """对外入口：在结果上补一句「查询理解」，前端直接展示。"""
     t0 = time.time()
@@ -3883,6 +3986,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json(nlq_actions())
         elif path == "/api/nlq/history":
             self._json(nlq_history())
+        elif path == "/api/nlq/saved":
+            self._json(nlq_saved())
+        elif path == "/api/nlq/refresh-schema":
+            self._json(nlq_refresh())
         elif path == "/api/nlq/test":
             try:
                 self._json({"ok": True, **nlq_test()})
@@ -4044,6 +4151,20 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": True, **nlq_run(json.loads(self._body()))})
             elif self.path == "/api/nlq/history/clear":
                 self._json(nlq_history_clear())
+            elif self.path == "/api/nlq/saved":
+                self._json(nlq_saved_add(json.loads(self._body())))
+            elif self.path == "/api/nlq/saved/remove":
+                self._json(nlq_saved_remove(json.loads(self._body())))
+            elif self.path == "/api/nlq/explain-plan":
+                self._json({"ok": True, **nlq_explain_plan(json.loads(self._body()))})
+            elif self.path == "/api/nlq/export":
+                # 二进制响应：Excel 直接下载，不走 _json
+                data, name = nlq_export(json.loads(self._body()))
+                self._send(200, data,
+                           "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                           name, extra={"Cache-Control": "no-store"})
+            elif self.path == "/api/nlq/refresh-schema":
+                self._json(nlq_refresh())
             elif self.path == "/api/nlq/verify":
                 self._json(nlq_verify(json.loads(self._body())))
             elif self.path == "/api/nlq/example":

@@ -766,6 +766,11 @@ class BoField:
     sn: int = 0
     is_system: bool = False
     readonly: bool = False          # 表单上只读展示（文档写「自动带出/只读文本」）
+    # 字段级必填（AI 链路专用）：源表/需求明确标注「（必填）」时由 AI 承接进来，
+    # build_form 会把它合并进表单控件的 required。注意权威落点在控件层——
+    # Excel 的 2_字段 没有这一列，落包时以 3_表单 的「必填」列为准，
+    # 这里只是 AI 生成阶段的载体，别的地方（Excel 解析/反解）都不读它。
+    required: bool = False
     # 是不是本次出包的「XX选择」链接字段（关联项目→项目选择 / 关联其它对象→合同选择）。
     #
     # 为什么需要这个标记，而不是靠「object_type == 目标对象编码」现算：
@@ -958,7 +963,11 @@ class BoField:
             opts["isDefault"] = bool(self.default_value)
             opts["format"] = "datetime-second" if (fmt or "").endswith(":ss") else "datetime-minute"
         if type_new in ("user", "department") and "isMultiple" in opts:
-            if truthy(opts.get("isMultiple")) and not self.length:
+            # 多选存逗号分隔的多个 id：库里实测多选字段长度一律 1000。
+            # 以前只在「没给长度」时才放宽——模型照 SYSTEM 示例抄 length=20 时
+            # 会原样落 20，varchar(20) 存两个 id 就截断。改成显式给了但
+            # 小于 1000 的一并放宽；用户给了更大的值则保留。
+            if truthy(opts.get("isMultiple")) and (not self.length or self.length < 1000):
                 length = 1000
 
         # 选项字段的「单选 / 多选」（搭建视频里叫「选项类型」，界面是必选项）。
@@ -967,12 +976,14 @@ class BoField:
         #   80 个 dic 字段的 options_ 全都带 isMultiple，其中 32 个是 true
         #   多选的 attr_length_ 一律是 1000（要存逗号分隔的多个 key）
         #   单选的通常是 32 / 50 / 64 / 255
-        # 所以我们没显式给的时候默认单选（false），只有明确声明多选才放宽长度。
+        # 所以我们没显式给的时候默认单选（false）。多选放宽长度的口径与上面
+        # user/department 一致：显式给了但小于 1000 也放宽（逗号分隔的多个 key
+        # 同样撑不进小列），用户给了更大的保留。
         if type_new == "dic":
             two = opts.get("isMultiple")
             multi = truthy(two) if two is not None else False
             opts["isMultiple"] = multi
-            if multi and not self.length:
+            if multi and (not self.length or self.length < 1000):
                 length = 1000
 
         # 自动编号必须有编号规则，否则导入后这个字段**不会自动生成任何值**。

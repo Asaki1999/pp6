@@ -137,6 +137,15 @@ JSON 结构：
    {"name":"计划开始时间","type":"date"},{"name":"是否里程碑","type":"dic","values":["是","否"]}]`。
    只有用户明确说「明细/多行/表格/子表」（如「里程碑计划」「预算明细」）时才用 table；
    普通的一对一字段不要用。
+11. `required` 只有描述/源表**明确标注必填**（如字段名带「（必填）」）时才设 true，
+   没有依据一律 false，不要按「单号、名称、金额这类通常必填」去猜；
+   `readonly` 字段**不要**再设 `required`（只读/自动带出的字段由系统填，必填就是死锁）。
+12. 说明里出现「数组 / 多个 / 清单」（如「userId 数组」「部门 ID 数组」「多个干系人」）
+   且字段类型是 user / department 时，输出 `"options": {"isMultiple": true}`——
+   不写的话用户/部门控件是单选，多个人、多个部门录不进去。
+   多选的 user / department 字段**不要给 length**（多选要存逗号分隔的多个 id，
+   系统会自动放宽到 1000，显式给 20 这类小值反而会截断）。
+   其他类型不要写 isMultiple；说明里没提数组/多个的 user/department 也保持单选。
 """
 
 
@@ -544,6 +553,19 @@ def build_bo(spec: dict, known_objects: list | None = None,
             length = None
             object_type = ""
 
+        # 多选开关：说明里出现「数组/多个/清单」（干系人 userId 数组、上报部门
+        # 部门 ID 数组）时，user/department 控件必须 isMultiple=true 才能多选。
+        # 模型按提示词输出 options.isMultiple，克隆/微调 spec 给的是顶层
+        # isMultiple——两种写法都认，只对 dic/user/department 生效
+        # （别的类型塞进去是噪声，见 webui._field_options 同一口径）。
+        _raw_opts = raw.get("options")
+        _multi = raw.get("isMultiple")
+        if _multi is None and isinstance(_raw_opts, dict):
+            _multi = _raw_opts.get("isMultiple")
+        field_options: dict = {}
+        if truthy(_multi) and ftype in ("dic", "user", "department"):
+            field_options["isMultiple"] = True
+
         bo.fields.append(BoField(
             bo_code=code,
             code=fcode,
@@ -552,11 +574,15 @@ def build_bo(spec: dict, known_objects: list | None = None,
             length=length,
             object_type=object_type,
             readonly=bool(raw.get("readonly")),
+            # 必填：SYSTEM 示例一直让模型输出这个键，但以前构造 BoField 时
+            # 被悄悄丢掉——源表标了「（必填）」的字段，预览和表单两头都看不到
+            required=truthy(raw.get("required")),
             choices=_flat,
             choice_groups=(_groups or _tentative),
             # 级联：AI 想表达「这个下拉只列父字段选过之后剩下的项」就填父字段编码
             cascade_parent=str(raw.get("cascadeParent") or "").strip(),
             table_columns=table_columns,
+            options=field_options,
             sn=len(bo.fields) + 1,
         ))
 
@@ -1185,6 +1211,10 @@ def to_dict(bo: Bo) -> dict:
                 "objectType": f.object_type,
                 "index": f.is_index,
                 "readonly": f.readonly,
+                # 字段级必填（源表「（必填）」标注的承接）：预览要带出去，
+                # 否则「再改一版」/导出就丢了；表单控件层的必填以 form payload
+                # 的 required 为准（build_form 已把字段级必填合并进去）
+                "required": bool(f.required),
                 # 是不是「XX选择」链接字段（项目选择 / 合同选择）
                 "isLink": bool(getattr(f, "is_link", False)),
                 # 选项值：预览里要能编辑（从非标准 Excel 分析出来的 dic 字段会带上原表取值）
