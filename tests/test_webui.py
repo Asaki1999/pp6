@@ -1810,3 +1810,45 @@ def _():
     for mark in ("#pcMask", ".pc-obj", ".clone-chip", ".ai-bo-name-in", ".clone-chat-hint"):
         assert mark in seg, mark
     assert "#1677ff" not in seg, "还在用旧主色 #1677ff（当前是 #126efa）"
+
+
+@case("WEB59", "webui", "v10 整体焕新层：结构、字号纪律与自带断点", "P1",
+      ["v10 层在 style.css 末尾，删掉整段即回退",
+       "层内声明的字号只在 12/14/16/20/24",
+       "层内自带 @media，1040 断点重申 --side-w: 72px",
+       "层内不出现旧主色 #1677ff（与 WEB58 同口径）"])
+
+
+def _():
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    css = (root / "pp6kit" / "static" / "style.css").read_text(encoding="utf-8")
+
+    mark = "v10 设计补丁 · 整体焕新"
+    assert mark in css, "v10 层不见了（被误删？）"
+    start = css.index(mark)
+    seg = css[start:]
+
+    # ① 必须是最后一段：后面不能再有别的层标记，否则 v10 的「后写者赢」前提不成立
+    for other in ("界面 v8 · 存量包修订", "连续查询：追问上下文", "SQL 助手动作菜单",
+                  "按钮体系 · 显眼度分级", "界面 v3 · 落地层"):
+        assert other not in seg, f"v10 之后又出现了 {other}，层的先后顺序被改了"
+
+    # ② 字号五档
+    sizes = {float(x) for x in re.findall(r"font-size:\s*([0-9.]+)px", seg)}
+    assert sizes <= {12, 14, 16, 20, 24}, f"字号越界：{sorted(sizes)}"
+
+    # ③ 自带断点：token 块无条件覆盖了 --side-w，1040 必须重申一次
+    assert "@media (max-width: 1040px)" in seg, "v10 层没有自带 1040 断点"
+    block = seg[seg.index("@media (max-width: 1040px)"):]
+    block = block[:block.index("}")]
+    assert "--side-w: 72px" in block, "1040 断点没有重申 --side-w: 72px，窄窗口侧栏不会收成图标条"
+
+    # ④ 旧主色字面量（v7 之后的层一律不许出现）
+    assert "#1677ff" not in seg, "v10 层里出现了旧主色 #1677ff（用 var(--accent) 继承）"
+
+    # ⑤ 关键 token 还在
+    assert "--v10-nav: #10151f" in seg, "深色侧栏 token 没了"
+    assert "--accent-2: #126efa" in seg, "主按钮色 token 没了"
