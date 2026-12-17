@@ -407,9 +407,10 @@ def _():
 
 
 @case("BO24", "bo", "AI 显式指定的对象编码不会被名字覆盖", "P0",
-      ["微调时 prefer_code=True 照用显式编码",
+      ["用户 2026-12-17：「你这字典没有 ai 生成的好」——AI 的编码优先，词典只当兜底",
+       "微调 / 克隆时 prefer_code=True 照用显式编码",
        "拼音长串仍按名字推导",
-       "首次生成（prefer_code=False）保持名字优先"])
+       "AI 给了合法英文时，连词典认得的名字也采信 AI"])
 def _():
     from pp6kit import ai_bo
 
@@ -427,62 +428,55 @@ def _():
     assert code_of("项目立项信息", "", True) == "project_create"
     # 拼音长串（AI 把整段标题当名字的产物）不采信，退回名字推导
     assert code_of("项目立项信息表单", "liuxianglingshixinxibiaodan", True) == "project_create"
-    # 首次生成保持「名字优先」，防止整段标题生成拼音编码
-    assert code_of("项目立项信息", "whatever_code", False) == "project_create"
+    # 首次生成：AI 给了合法英文就用 AI 的——连词典认得的名字也不覆盖（2026-12-17 用户口径）
+    assert code_of("项目立项信息", "project_apply", False) == "project_apply"
+    # AI 没给 / 给了拼音长串 → 词典按名字兜底（project_create 对齐线上真实对象）
+    assert code_of("项目立项信息", "liuxianglingshixinxibiaodan", False) == "project_create"
 
 
-@case("BO91", "bo", "词典查不到的中文名不再静默退成拼音：AI 起的英文编码优先", "P0",
-      ["用户 2026-12-17：「业务对象又给我整成拼音的」",
-       "词典能完整翻出来 → 仍以词典为准（对齐线上真实对象）",
-       "词典缺词 + AI 给了合法英文 → 用 AI 的；没给才退回拼音并出提示"])
+@case("BO91", "bo", "AI 编码优先，词典只当兜底：AI 没给才按名字推导", "P0",
+      ["用户 2026-12-17：「业务对象又给我整成拼音的」+「你这字典没有 ai 生成的好」",
+       "AI 给了合法英文 → 用 AI 的（哪怕词典认得这个名字）",
+       "AI 没给 / 给了拼音长串 → 词典按名字兜底，缺词才退拼音并出声提示"])
 def _():
-    """判定口径：`naming.has_pinyin(name)` 为真说明词典里有片段翻不出来。
+    """口径（2026-12-17 用户两条合并后的最终版）：
 
-    以前 `_norm_code` 无条件用 `object_code(name)` 覆盖，词典里一个行业词都没有
-    （科技创新 26 张表：产学研合作 / 科技奖项 / 论文…），于是对象编码整批变成
-    `chanxueyanhezuo` `kejijiangxiang` `lunwen`。现在：
-      · 词典认得（has_pinyin 假）→ 照旧用 object_code（project_create 这类对齐线上）；
-      · 词典缺词 + AI 给了合法英文 → 用 AI 的（chanxueyan_hezuo 比拼音强）；
-      · 词典缺词 + AI 没给 → 才退回拼音，并在 notices 里点名说清楚。
+      · AI 给了合法英文编码 → **用 AI 的**，词典认得也不覆盖
+        （`tech_award` 比词典硬拼的 `tech_award_item` 好，用户原话「字典没有 ai 生成的好」）；
+      · AI 没给 / 给了拼音长串等不合规串 → `naming.object_code(name)` 兜底；
+      · 词典也翻不出来 → 最后退拼音，并在 notices 里点名说清楚，不静默。
     """
     from pp6kit import ai_bo, naming
 
-    # 词典能完整翻出来：仍以词典为准（哪怕 AI 给了别的）
-    bo, _ = ai_bo.build_bo({"name": "项目立项信息", "code": "whatever_code", "fields": []})
-    assert bo.code == "project_create", bo.code
-    bo, _ = ai_bo.build_bo({"name": "采购申请", "code": "purchase_apply_v2", "fields": []})
-    assert bo.code == "purchase_apply", bo.code
-
-    # 词典缺词（之前 26 张表全部走拼音）+ AI 给了英文 → 采信 AI，不能是整串拼音
-    # 用词典里**仍然查不到**的词：高科技（「高」「科技」单字/短语都不在词典）
-    assert naming.has_pinyin("高科技"), naming.pinyin_parts("高科技")
-    bo, _ = ai_bo.build_bo(
-        {"name": "高科技", "code": "high_tech_industry", "fields": []})
-    assert bo.code == "high_tech_industry", bo.code
-    assert not naming.has_pinyin(bo.code) and "chanxueyan" not in bo.code
-
-    # 词典收录了根词 → 空编码也出英文语义名，不再退拼音
+    # AI 给了合法英文 → 用 AI 的，词典认得也不覆盖
     bo, _ = ai_bo.build_bo({"name": "科技奖项", "code": "tech_award", "fields": []})
-    assert bo.code == "tech_award_item", bo.code   # 词典认得 → 以词典为准
-    bo, _ = ai_bo.build_bo({"name": "科技奖项", "code": "", "fields": []})
-    assert bo.code == "tech_award_item" and not naming.has_pinyin(bo.code), bo.code
+    assert bo.code == "tech_award", bo.code
+    bo, _ = ai_bo.build_bo({"name": "项目立项信息", "code": "project_apply", "fields": []})
+    assert bo.code == "project_apply", bo.code
+    bo, _ = ai_bo.build_bo({"name": "采购申请", "code": "purchase_application", "fields": []})
+    assert bo.code == "purchase_application", bo.code
 
-    # 词典缺词 + AI 没给任何编码 → 退回拼音（保底），但必须出声，不静默
-    bo, notes = ai_bo.build_bo({"name": "项目预算科目", "code": "", "fields": []})
-    assert bo.code == "project_budget_kemu", bo.code
-    said = [n for n in notes if "未收录英文词典" in n]
-    assert said and "科目" in said[0] and "kemu" in said[0], notes
-
-    # AI 给的是拼音长串（非法/不合规）→ 不采信，仍走词典生成
+    # AI 给的是拼音长串 / 非法串 → 不采信，词典按名字兜底
+    bo, _ = ai_bo.build_bo(
+        {"name": "项目立项信息", "code": "liuxianglingshixinxibiaodan", "fields": []})
+    assert bo.code == "project_create", bo.code
     bo, _ = ai_bo.build_bo(
         {"name": "产学研合作", "code": "liuxianglingshixinxibiaodan", "fields": []})
     assert bo.code == "industry_academia_cooperation", bo.code
 
-    # 词典能完整翻出来时，不因为 AI 给得更好看就改掉（保持历史行为 / BO24 一致）
-    bo, _ = ai_bo.build_bo({"name": "设备点检记录", "code": "equipment_inspection", "fields": []})
-    assert bo.code == "equipment_inspection", bo.code   # 词典缺词 → 采信 AI
-    bo, _ = ai_bo.build_bo({"name": "采购申请", "code": "purchase_application", "fields": []})
-    assert bo.code == "purchase_apply", bo.code          # 词典认得 → 仍以词典为准
+    # AI 没给编码 → 词典兜底出英文语义名
+    bo, _ = ai_bo.build_bo({"name": "科技奖项", "code": "", "fields": []})
+    assert bo.code == "tech_award_item" and not naming.has_pinyin(bo.code), bo.code
+    assert naming.has_pinyin("高科技"), naming.pinyin_parts("高科技")
+    bo, _ = ai_bo.build_bo(
+        {"name": "高科技", "code": "high_tech_industry", "fields": []})
+    assert bo.code == "high_tech_industry", bo.code
+
+    # 词典也缺词 + AI 没给 → 退回拼音（保底），但必须出声，不静默
+    bo, notes = ai_bo.build_bo({"name": "项目预算科目", "code": "", "fields": []})
+    assert bo.code == "project_budget_kemu", bo.code
+    said = [n for n in notes if "未收录英文词典" in n]
+    assert said and "科目" in said[0] and "kemu" in said[0], notes
 
 
 @case("BO25", "bo", "微调改编码时列表/表单 key 不被改写", "P1",
@@ -3428,18 +3422,24 @@ def _():
         assert by[keep]["type"] == "varchar", (keep, by[keep]["type"])
 
 
-@case("BO94", "bo", "课题的对象编码是 project（用户点名）；AI 起别的也改回 project", "P0",
+@case("BO94", "bo", "课题在词典里的译名是 project；AI 给了别的合法英文则听 AI 的", "P0",
       ["用户 2026-12-17：「课题你给我翻译成 project」",
-       "词典认得 → 无条件以词典为准，覆盖 AI 的 research_project"])
+       "AI 没给编码时，课题 → project（词典口径）",
+       "AI 给了合法英文（research_project 等）→ 采信 AI，不再被词典覆盖回 project"])
 def _():
     from pp6kit import ai_bo, naming
 
     assert naming.object_code("课题") == "project"
     assert not naming.has_pinyin("课题")
 
+    # AI 没给编码 → 用词典译名 project
     bo, _ = ai_bo.build_bo({"name": "课题", "code": "", "fields": []})
     assert bo.code == "project", bo.code
-    # AI 给了 research_project / keti 都不算数，词典认得就以 object_code 为准
-    for raw in ("research_project", "keti", "ke_ti"):
-        bo, _ = ai_bo.build_bo({"name": "课题", "code": raw, "fields": []})
-        assert bo.code == "project", (raw, bo.code)
+
+    # AI 给了合法英文 → 听 AI 的（用户 2026-12-17：「字典没有 ai 生成的好」）
+    bo, _ = ai_bo.build_bo({"name": "课题", "code": "research_project", "fields": []})
+    assert bo.code == "research_project", bo.code
+    # AI 给的是拼音长串（>18 字符、无下划线）→ 不采信，继续走词典（兜底 project）
+    bo, _ = ai_bo.build_bo(
+        {"name": "课题", "code": "chong_fu_biao_dan_ming_cheng_chao_chang_pin_yin_chuan", "fields": []})
+    assert bo.code == "project", bo.code

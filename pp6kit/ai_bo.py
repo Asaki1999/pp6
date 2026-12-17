@@ -236,50 +236,49 @@ def _repair_truncated(text: str) -> dict | None:
 
 
 def _norm_code(raw: str, fallback: str = "biz", name: str = "",
-               prefer_explicit: bool = False) -> str:
-    """对象编码：中文名 → 英文小写下划线，对齐系统真实对象（project_create）。
+               prefer_explicit: bool = False, ai_raw: str | None = None) -> str:
+    """对象编码：AI 给了合法英文编码就用 AI 的；没给才按中文名推导。
 
-    AI 有时会把整个标题当名字（「项目立项信息表单」→ liuxianglingshixinxibiaodan），
-    所以**首次生成**时只要给了 name，就一律以 name 为准重新生成，不采信 raw。
-    用 object_code 而不是拼音：对象编码会派生物理表名 pp_<code>，
-    拼音出来的 pp_xiang_mu 在线上一个都找不到。
+    2026-12-17 用户：「用个屁的字段 你这字典没有 ai 生成的好」——词典只配当
+    **兜底**，不该覆盖 AI。AI 按 SYSTEM 规范（语义化英文、小写下划线）起的
+    `tech_award` / `research_project` 比词典硬拼的 `tech_award_item` / 被
+    「课题→project」覆盖回 `project` 强得多。所以现在的顺序：
 
-    但有一个例外（2026-12-17 用户反馈「业务对象又给我整成拼音的」）：
-    词典**认识**这个对象名时，以词典为准（对齐线上真实对象）；
-    词典**不认识**（科技创新那 26 张表：产学研合作 / 科技奖项 / 论文…，一个词都没收录）
-    而 AI 给了合法英文编码时，采纳 AI 的——AI 按 SYSTEM 规范起的
-    `chanxueyan_hezuo` / `tech_award` 比词典退出来的 `chanxueyanhezuo` 强得多。
-    判据用 `naming.has_pinyin(name)`：词典能完整翻出来才走词典，
-    翻不出来的那一截谁给的英文都行，**别再默默退拼音**。
+    1. AI 给了合规编码（`_clean_code(ai_raw)` 通过：小写下划线、≤40、不是拼音长串）
+       → 用 AI 的，哪怕词典认识这个中文名也不覆盖；
+    2. AI 没给 / 给了拼音长串 / 给了非法串 → `naming.object_code(name)` 英文词典兜底；
+    3. 词典也翻不出来 → 最后才退拼音（build_bo 会出声提示要补词）。
 
-    prefer_explicit=True（微调场景）时反过来：raw 只要语法合法就照用。
+    ``raw``   —— 兜底用的名字来源（通常是 ``spec["name"]`` 或显式编码）；
+    ``ai_raw``—— 调用方明确标注为「AI 生成的原始编码」；不传（None）时按 ``raw``
+                 当 AI 编码处理，兼容直接调用 ``_norm_code("xxx", name="...")``。
+
+    prefer_explicit=True（微调/克隆场景）时：raw 只要**合规**就照用，不二次推导；
+    拼音长串照样拦（那是给「AI 瞎起名」设的闸，跟显式指定不冲突）。
     原因（2026-11-12 用户反馈「让 AI 改编码，每次都说改好了但页面还是旧编码」）：
-    微调时模型会返回 {"code": "想改成的编码", "name": "对象名"}，而 name 非空时
-    上面的规则会把 code 重新按 name 推一遍——用户改成什么都会被悄悄改回旧值，
-    模型却回答「改好了」。同一个字段编码（_norm_field_code）早就采纳显式值，
-    对象编码没道理例外。
+    微调时模型会返回 {"code": "想改成的编码", "name": "对象名"}，任何按 name 重推
+    都会把用户改的编码悄悄改回旧值。
     """
     from . import naming
+    if ai_raw is None:
+        ai_raw = raw
     if prefer_explicit:
-        s = _clean_code(raw)
+        # 显式指定：只要合规就照用，不二次推导——但拼音长串照样拦（退回名字推导）
+        s = _clean_code(ai_raw)
         if s:
             return s
+    # AI 给的合法英文编码优先——哪怕词典认识这个中文名也不覆盖
+    ai = _clean_code(ai_raw)
+    if ai:
+        return ai
     label = (name or "").strip()
     if label:
         # 「XX表单」「XX表」这类尾巴对编码没意义
         clean = re.sub(r"(表单|表)$", "", label).strip() or label
-        # 词典完整认识 → 以词典为准；缺词（有拼音兜底）→ 先看 AI 给的英文编码
-        if not naming.has_pinyin(clean):
-            base = naming.object_code(clean)
-            if base:
-                return base
-        ai = _clean_code(raw)
-        if ai:
-            return ai
         base = naming.object_code(clean)
         if base:
             return base
-    return _clean_code(raw) or fallback
+    return fallback
 
 
 _OBJECT_CODE_RE = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -459,8 +458,8 @@ def build_bo(spec: dict, known_objects: list | None = None,
 
     name = (spec.get("name") or "").strip()
     raw_code = (spec.get("code") or "").strip()
-    code = _norm_code(raw_code or name, name=name,
-                      prefer_explicit=prefer_code)
+    code = _norm_code(name or raw_code, name=name,
+                      prefer_explicit=prefer_code, ai_raw=raw_code)
     name = name or code
     # 词典缺词 → 编码是拼音兜底来的（用户 2026-12-17：「又给我整成拼音的」）。
     # 不静默：明确说出「哪个中文词退成了什么拼音、怎么改」，别让人自己发现。
