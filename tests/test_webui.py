@@ -16,6 +16,7 @@ import urllib.request
 
 from pp6kit import spec as S
 from tests._harness import case, field, native_zip, simple_package, skip, xlsx
+from pathlib import Path
 from tests._projfields import project_fields
 
 _SERVER: dict = {}
@@ -1997,3 +1998,553 @@ def _():
     sizes = {float(x) for x in re.findall(r"font-size:\s*([0-9.]+)px", seg)}
     assert sizes <= {12, 14, 16, 20, 24}, f"开关层字号越界：{sorted(sizes)}"
     assert "#1677ff" not in seg, "开关层里出现了旧主色字面量"
+
+
+# ---------------------------------------------------------------- 多对象批量（v2）
+def _itemlist_sample() -> bytes:
+    """3 张条目清单表 + 1 张空表（批量用例的公共样本）。"""
+    from tests._harness import itemlist_xlsx
+
+    def rows(prefix: str) -> list[list[str]]:
+        return [
+            [f"{prefix}名称", "手动输入文本", ""],
+            [f"{prefix}状态", "下拉选项", "草稿/进行中/已完成"],
+            [f"{prefix}日期", "弹出日历", ""],
+            [f"{prefix}金额", "限定输入数字", ""],
+            [f"{prefix}附件", "上传附件", ""],
+        ]
+
+    return itemlist_xlsx({
+        "科技创新成果": rows("成果"),
+        "专利申请": rows("专利"),
+        "科技奖励": rows("奖励"),
+        "空表": [],
+    })
+
+
+@case("WEB62", "webui", "读表清单接口：一次给出全部表，不调模型", "P0",
+      ["26 张表只解析一遍，清单接口零模型调用",
+       "空表不进清单但如实报数",
+       "notices 返回全部表的读表提示"])
+def _():
+    from pp6kit import ai_sheet, webui
+    from pp6kit.nlq import llm
+
+    data = _itemlist_sample()
+    old = llm.chat_any
+
+    def _boom(*_a, **_k):
+        raise AssertionError("清单接口不该调模型")
+
+    llm.chat_any = _boom
+    try:
+        got = webui.ai_sheet_list(data)
+    finally:
+        llm.chat_any = old
+
+    assert got["ok"] is True
+    assert got["sheetCount"] == 4, got["sheetCount"]
+    assert got["emptyCount"] == 1, got["emptyCount"]
+    names = [x["name"] for x in got["inventory"]]
+    assert names == ["科技创新成果", "专利申请", "科技奖励", "空表"], names
+    kinds = {x["name"]: x["kind"] for x in got["inventory"]}
+    assert kinds["空表"] == "empty" and kinds["科技创新成果"] == "form", kinds
+    assert all(x["fieldCount"] >= 5 for x in got["inventory"]
+               if x["name"] != "空表"), got["inventory"]
+    assert isinstance(got["crossDupes"], list)
+    # 清单与单张分析看到的是同一份 inventory
+    assert got["inventory"] == ai_sheet.summarize(data)["inventory"]
+
+
+@case("WEB63", "webui", "读表解析缓存：同一份文件两次结果相同，换表互不污染", "P0",
+      ["第二次调用命中缓存，输出与第一次完全相同",
+       "only=A 与 only=B 两次调用互不影响",
+       "缓存上限 2 份，不会无限增长"])
+def _():
+    from pp6kit import ai_sheet
+
+    data = _itemlist_sample()
+    first = ai_sheet.summarize(data)
+    second = ai_sheet.summarize(data)          # 命中缓存
+    assert first == second, "命中缓存后输出变了"
+
+    a = ai_sheet.summarize(data, only="专利申请")
+    b = ai_sheet.summarize(data, only="科技奖励")
+    assert [x["name"] for x in a["sheets"]] == ["专利申请"], a["sheets"]
+    assert [x["name"] for x in b["sheets"]] == ["科技奖励"], b["sheets"]
+    # 缓存没被 only 污染
+    assert ai_sheet.summarize(data) == first
+    assert len(ai_sheet._PARSE_CACHE) <= ai_sheet._PARSE_CACHE_MAX
+
+
+@case("WEB64", "webui", "合并底稿：items 出 N 个对象且各表行数正确，不带 items 走老路", "P0",
+      ["1_业务对象 / 2_字段 / 3_表单 / 5_列表 行数正确且互不串行",
+       "N≥2 文件名带「批量N个对象」，N=1 仍是 PP6-{对象名}.xlsx",
+       "不带 items 时产物与改造前一致"])
+def _():
+    from pp6kit import spec as S
+    from pp6kit import webui
+    from tests._harness import read_xlsx_rows
+
+    def bo(code: str, name: str, n: int) -> dict:
+        return {"code": code, "name": name, "desc": "",
+                "fields": [{"code": f"f{i}", "name": f"字段{i}",
+                            "type": "varchar", "length": 100}
+                           for i in range(1, n + 1)]}
+
+    items = [{"sheet": "甲表", "bo": bo("alpha", "甲对象", 3)},
+             {"sheet": "乙表", "bo": bo("beta", "乙对象", 2)}]
+    out: dict = {}
+    body, name = webui.ai_apply_bo({"items": items}, result=out)
+    def rows_of(data: bytes, sheet: str) -> list[dict]:
+        # 模板第一行是逐列的填写说明（以 # 开头），不算数据行
+        return [r for r in read_xlsx_rows(data, sheet)
+                if not str(next(iter(r.values()), "") or "").startswith("#")]
+
+    assert name.startswith("PP6-批量2个对象-") and name.endswith(".xlsx"), name
+    assert len(rows_of(body, S.S_BO)) == 2
+    assert len(rows_of(body, S.S_FIELD)) == 5
+    assert len(rows_of(body, S.S_FORM)) >= 2
+    assert len(rows_of(body, S.S_LIST)) == 2
+    codes = {r.get("对象编码") for r in rows_of(body, S.S_FIELD)}
+    assert codes == {"alpha", "beta"}, codes
+    assert out["skipped"] == []
+
+    # 不带 items：老形状，文件名与产物口径不变
+    out2: dict = {}
+    body1, name1 = webui.ai_apply_bo({"bo": bo("solo", "单对象", 2)}, result=out2)
+    assert name1 == "PP6-单对象.xlsx", name1
+    assert len(rows_of(body1, S.S_BO)) == 1
+    assert len(rows_of(body1, S.S_FIELD)) == 2
+    assert out2["notices"] == [] and out2["skipped"] == []
+
+
+@case("WEB65", "webui", "批内冲突：编码重复 / 撞库都只让那一张失败，其余继续", "P0",
+      ["批内编码重复 → 后者进 skipped 且指名道姓写清与哪张撞",
+       "撞库按单张失败处理，不整批 400",
+       "提示与被跳过的表落进响应头（base64 JSON）"])
+def _():
+    import base64
+    import json
+
+    from pp6kit import objects, webui
+
+    def bo(code: str, name: str) -> dict:
+        return {"code": code, "name": name,
+                "fields": [{"code": "name", "name": "名称", "type": "varchar"}]}
+
+    # ① 批内编码重复：后者剔除，指名道姓
+    out: dict = {}
+    body, _ = webui.ai_apply_bo({"items": [
+        {"sheet": "甲表", "bo": bo("dup", "甲对象")},
+        {"sheet": "乙表", "bo": bo("dup", "乙对象")},
+        {"sheet": "丙表", "bo": bo("other", "丙对象")},
+    ]}, result=out)
+    assert len(out["skipped"]) == 1, out["skipped"]
+    skip = out["skipped"][0]
+    assert skip["sheet"] == "乙表", skip
+    assert "甲表" in skip["reason"] and "dup" in skip["reason"], skip
+
+    # ② 撞库：单张失败，其余继续（不整批 400）
+    old = objects.code_taken
+    objects.code_taken = lambda code: ({"code": code, "name": "库里已有",
+                                        "id": "1", "source": "目标库"}
+                                       if code == "taken" else None)
+    try:
+        out2: dict = {}
+        webui.ai_apply_bo({"items": [
+            {"sheet": "撞库表", "bo": bo("taken", "撞库对象")},
+            {"sheet": "正常表", "bo": bo("fine", "正常对象")},
+        ]}, result=out2)
+    finally:
+        objects.code_taken = old
+    assert [s["sheet"] for s in out2["skipped"]] == ["撞库表"], out2["skipped"]
+    assert "占用" in out2["skipped"][0]["reason"], out2["skipped"][0]
+
+    # ③ 头编码口径：必须是 _header_json（base64 of UTF-8 JSON），前端 decodeHeaderJson 能解
+    raw = webui._header_json(out2["skipped"])
+    assert base64.b64decode(raw).decode("utf-8")
+    assert json.loads(base64.b64decode(raw).decode("utf-8")) == out2["skipped"]
+
+
+@case("WEB66", "webui", "对象筛选头：非法 400，缺省不筛选，全选与不发头一致", "P0",
+      ["X-Objects 不是 JSON 数组 / 元素不是字符串 → 400",
+       "编码不在本份 Excel → 400，不静默丢",
+       "发头全选的 zip 与不发头一致（除生成 id 与时间戳）"])
+def _():
+    import json
+
+    from pp6kit import webui
+    from tests._harness import norm_zip, simple_package
+
+    data = simple_package()
+    base, _ = webui.build_zip(data)
+    codes = ["project"]
+
+    full, _ = webui.build_zip(data, objects_header=json.dumps(codes))
+    assert norm_zip(full) == norm_zip(base), "发头全选的 zip 与不发头不一致"
+
+    for bad in ("not-json", json.dumps({"a": 1}), json.dumps([1, 2])):
+        try:
+            webui.build_zip(data, objects_header=bad)
+            raise AssertionError(f"非法 X-Objects 没报错：{bad}")
+        except ValueError:
+            pass
+
+    try:
+        webui.build_zip(data, objects_header=json.dumps(["nope"]))
+        raise AssertionError("编码不存在时没报错")
+    except ValueError as exc:
+        assert "nope" in str(exc), str(exc)
+
+
+@case("WEB67", "webui", "校验问题归因到对象：前端才能按勾选范围判断能不能出包", "P0",
+      ["业务对象 / 字段 / 表单 / 列表 / 数据集 五类各归一条",
+       "归不上的（读取错误、纯表名）给空串 = 全局问题",
+       "判据只在后端一处，前端零业务规则"])
+def _():
+    from pp6kit import webui
+    from pp6kit.model import (Bo, BoField, DataSet, Form, ListDef, Project)
+    from pp6kit.validate import Issue
+
+    proj = Project()
+    bo = Bo(code="alpha", name="甲", tbl_name="pp_alpha")
+    bo.fields.append(BoField(bo_code="alpha", code="name", name="名称",
+                             type_new="varchar", sn=1))
+    proj.bos = [bo]
+    proj.forms = [Form(key="create_alpha", name="新建甲", bo_code="alpha")]
+    proj.lists = [ListDef(key="alpha_list", name="甲列表", bo_code="alpha")]
+    proj.datasets = [DataSet(key="alpha_value", name="甲值来源", from_table="pp_alpha")]
+
+    issues = [
+        Issue("error", "业务对象 alpha", "没有任何字段"),
+        Issue("error", "字段 alpha.name", "字段编码重复"),
+        Issue("error", "表单 create_alpha", "表单key 重复"),
+        Issue("error", "列表 alpha_list", "列表key 重复"),
+        Issue("error", "数据集 alpha_value", "数据集key 重复"),
+        Issue("error", "读取", "文件坏了"),
+        Issue("error", "1_业务对象", "对象编码为空"),
+    ]
+    got = webui._attribute_issues(proj, issues)
+    assert got[:5] == ["alpha"] * 5, got
+    assert got[5] == "" and got[6] == "", got
+
+
+@case("WEB78", "webui", "门禁4：_downgrade_dropped_refs 按 token 精确匹配，短编码不误降级", "P0",
+      ["被切对象编码是短串（bo）时，message 含 project_bo 的无关 error 不得被降级",
+       "父对象 token 边界：父对象 bo 后紧跟标识符字符不算命中",
+       "宁可不降级（多拦）也不误降级（漏放）"])
+def _():
+    from pp6kit import webui
+    from pp6kit.validate import Issue
+
+    # 被切对象编码是短串 bo：message 里「project_bo」含 bo 子串但 token 不等于 bo
+    issues = [
+        Issue("error", "业务对象 x",
+              "业务对象 x: 父对象 project_bo 既不在本包内，也不在系统对象清单里"),
+        Issue("error", "业务对象 x",
+              "业务对象 x: 父对象 bo 既不在本包内，也不在系统对象清单里"),
+        # 真正命中：父对象 bo 且边界正确
+        Issue("error", "业务对象 x",
+              "业务对象 x: 父对象 bo 既不在本包内，也不在系统对象清单里，导入后关系会失效"),
+    ]
+    got = webui._downgrade_dropped_refs(issues, {"bo"})
+    # 第 1 条是 project_bo —— 不是 bo，必须保持 error（子串匹配会误降级）
+    assert got[0].level == "error", f"短编码误降级了无关 error：{got[0]}"
+    # 第 2/3 条都是「父对象 bo」→ token 命中，降级
+    assert got[1].level == "warn" and got[2].level == "warn", (got[1], got[2])
+
+    # 方向：不命名父对象的 message 即使含被切编码也不降级
+    misc = webui._downgrade_dropped_refs(
+        [Issue("error", "x", "编码 bo 重复了")], {"bo"})
+    assert misc[0].level == "error", misc[0]
+    # 命中但缺「既不在本包内」这个短语 → 不降级
+    other = webui._downgrade_dropped_refs(
+        [Issue("error", "x", "父对象 bo 不存在")], {"bo"})
+    assert other[0].level == "error", other[0]
+
+
+@case("WEB68", "webui", "引用未勾选对象只提示不阻断：父对象被切掉不许整批中止", "P0",
+      ["父对象被切掉 → relations 的 error 降级成 warn",
+       "其余 error 一律不动（宁可多拦不可漏放）",
+       "字段指向未勾选对象 → 指名道姓的提示"])
+def _():
+    from pp6kit import webui
+    from pp6kit.validate import Issue
+
+    issues = [
+        Issue("error", "业务对象 alpha",
+              "业务对象 alpha: 父对象 beta 既不在本包内，也不在系统对象清单里，导入后关系会失效"),
+        Issue("error", "业务对象 alpha", "没有任何字段"),
+    ]
+    got = webui._downgrade_dropped_refs(issues, {"beta"})
+    assert got[0].level == "warn", got[0]
+    assert "未勾选" in got[0].message, got[0].message
+    assert got[1].level == "error", "无关的 error 被改动了"
+
+    # 不含「既不在本包内」或不含被切编码 → 一律不动
+    same = webui._downgrade_dropped_refs(
+        [Issue("error", "x", "父对象 gamma 既不在本包内，也不在系统对象清单里")], {"beta"})
+    assert same[0].level == "error", same[0]
+
+    # 提示文案：指名道姓
+    from pp6kit.model import Bo, BoField, Project
+    proj = Project()
+    a = Bo(code="alpha", name="甲对象", tbl_name="pp_alpha")
+    f = BoField(bo_code="alpha", code="refBeta", name="关联乙",
+                type_new="object", object_type="beta", sn=1)
+    a.fields.append(f)
+    b = Bo(code="beta", name="乙对象", tbl_name="pp_beta")
+    proj.bos = [a, b]
+    from pp6kit.builder import dangling_object_refs
+    notes = webui._dangling_notices(dangling_object_refs(proj, {"beta"}))
+    assert notes and "甲对象" in notes[0] and "关联乙" in notes[0], notes
+    assert "乙对象" in notes[0], notes
+
+
+@case("WEB69", "webui", "分析阶段撞库：带 keepOnConflict 拿回 payload，不带仍是 400", "P0",
+      ["不带该参数 → 老行为抛错（路由 400），逐字不变",
+       "带 keepOnConflict=1 → ok:false + conflict:true + 完整 payload",
+       "用户改编码后不必重跑模型即可重试"])
+def _():
+    from pp6kit import ai_sheet, objects, webui
+    from pp6kit.model import Bo, BoField
+
+    data = _itemlist_sample()
+    bo = Bo(code="taken", name="撞库对象", tbl_name="pp_taken")
+    bo.fields.append(BoField(bo_code="taken", code="name", name="名称",
+                             type_new="varchar", sn=1))
+
+    old_analyze = ai_sheet.analyze
+    old_taken = objects.code_taken
+    ai_sheet.analyze = lambda summary, cfg, known_objects=None, hint="", timeout=120: {
+        "ok": True, "bo": bo, "notices": [], "model": "fake", "seconds": 0.0,
+        "sourceColumns": {},
+    }
+    objects.code_taken = lambda code: ({"code": code, "name": "库里已有", "id": "1",
+                                        "source": "目标库"} if code == "taken" else None)
+    try:
+        try:
+            webui.ai_from_sheet(data, sheet="科技创新成果", with_form=False,
+                                with_list=False)
+            raise AssertionError("不带 keepOnConflict 时没有抛错")
+        except ValueError as exc:
+            assert "占用" in str(exc), str(exc)
+
+        got = webui.ai_from_sheet(data, sheet="科技创新成果", with_form=False,
+                                  with_list=False, keep_on_conflict=True)
+    finally:
+        ai_sheet.analyze = old_analyze
+        objects.code_taken = old_taken
+
+    assert got["ok"] is False and got["conflict"] is True, got
+    assert got["bo"]["code"] == "taken", got["bo"]
+    assert "占用" in got["error"], got["error"]
+
+
+@case("WEB70", "webui", "字典 key 撞车在批内跨对象共享 used，不会建出同一份字典", "P0",
+      ["对象 A 改名出来的 key 会被对象 B 看见",
+       "单张路径的 _avoid_dict_key_clash 一行未动"])
+def _():
+    from pp6kit import ai_sheet, objects
+    from pp6kit.model import Bo, BoField
+
+    a = Bo(code="alpha", name="甲", tbl_name="pp_alpha")
+    fa = BoField(bo_code="alpha", code="status", name="状态",
+                 type_new="dic", choices=["草稿"], sn=1)
+    a.fields.append(fa)
+    b = Bo(code="alpha_alpha", name="乙", tbl_name="pp_alpha_alpha")
+    fb = BoField(bo_code="alpha_alpha", code="status", name="状态",
+                 type_new="dic", choices=["进行中"], sn=1)
+    b.fields.append(fb)
+
+    old = objects.dics
+    objects.dics = lambda force=False: {"alpha_status": {}}
+    try:
+        notes = ai_sheet.avoid_dict_key_clash_batch([a, b])
+    finally:
+        objects.dics = old
+
+    assert fa.object_type == "alpha_alpha_status", fa.object_type
+    # B 的自然 key 正好是 A 改名出来的那个 → 必须再让一次
+    assert fb.object_type != "alpha_alpha_status", fb.object_type
+    assert len(notes) == 2, notes
+
+
+@case("WEB71", "webui", "对象级筛选前端：errorsInScope 全局错误永远计入、空选禁用、触碰语义发头", "P0",
+      ["boCode === \"\" 的全局错误永远计入（写成 i.boCode && 会把全局错误全放掉）",
+       "未动过不发 X-Objects；动过（含显式全选）必发，值可解回编码数组",
+       "空选（pickedObjects 为空）禁用主按钮"])
+def _():
+    """前端护栏 A / 触碰语义：node 探针真跑 app.js，没装 node 就 skip。"""
+    import subprocess
+    import shutil
+
+    node = shutil.which("node")
+    if not node:
+        skip("没装 node：对象筛选前端探针跳过")
+    app = Path(__file__).resolve().parent.parent / "pp6kit" / "static" / "app.js"
+    probe = Path(__file__).resolve().parent / "fe_object_scope_probe.js"
+    proc = subprocess.run([node, str(probe), str(app)], capture_output=True, text=True)
+    assert proc.returncode == 0, f"node 探针失败：\n{proc.stderr[-1200:]}"
+    import json as _json
+    d = _json.loads(proc.stdout.strip().splitlines()[-1])
+    # 11：全局错误永远计入
+    assert "全局读取错误" in d["scopeErrorsAll"], d["scopeErrorsAll"]
+    assert d["scopeErrorsOnlyC"] == ["全局读取错误"], d["scopeErrorsOnlyC"]
+    # 3：范围内有错禁用；无全局错误时勾 objC 可出包
+    assert d["blockedWhenScopeHasErr"] is True
+    assert d["blockedWhenGlobalErr"] is True
+    assert d["scopeErrorsOnlyC_noGlobal"] == 0
+    # 触碰语义
+    assert d["noTouchNoHeader"] is True
+    assert d["touchHasHeader"] is True
+    assert d["headerDecoded"] == ["objA", "objB", "objC"], d["headerDecoded"]
+    # 护栏 C 统计由 issues[].boCode 现算
+    assert d["droppedStats"] == {"objects": 2, "errors": 3}, d["droppedStats"]
+    assert d["emptyBlocked"] is True
+
+
+@case("WEB72", "webui", "对象筛选提示：独立容器 #scopeNotices，不碰既有 renderPreflight", "P0",
+      ["新面板用独立函数名 renderScopeNotices + 独立容器 #scopeNotices",
+       "既有 preflight.js 的 renderPreflight 没被塞进对象筛选概念",
+       "index.html 里 #objPick 在 #modList 上方"])
+def _():
+    root = Path(__file__).resolve().parent.parent
+    app = (root / "pp6kit" / "static" / "app.js").read_text(encoding="utf-8")
+    pf = (root / "pp6kit" / "static" / "preflight.js").read_text(encoding="utf-8")
+    html = (root / "pp6kit" / "static" / "index.html").read_text(encoding="utf-8")
+    assert "function renderScopeNotices(" in app
+    assert 'id="objPick"' in html and 'id="modList"' in html
+    assert html.index('id="objPick"') < html.index('id="modList"'), "#objPick 必须在 #modList 上方"
+    # #scopeNotices 必须是独立容器，且与 #objPick 同级（不能在 #objPick 里——
+    # renderObjectPick() 每次重写 #objPick.innerHTML 会把提示一起冲掉）
+    assert 'id="scopeNotices"' in html
+    assert html.index('id="objPick"') < html.index('id="scopeNotices"')
+    assert html.index('id="scopeNotices"') < html.index('id="modList"')
+    # 既有 renderPreflight 仍然存在且没被改名
+    assert "function renderPreflight(" in pf
+    # 对象筛选提示（对象级）不得塞进 renderPreflight 的实现里
+    assert "scopeNotices" not in pf.split("function renderPreflight", 1)[1][:2000]
+
+
+@case("WEB73", "webui", "预检失败要可见地说明「预检未完成」，不能静默当成没有悬空引用", "P0",
+      ["/api/build/preflight 超时 / 500 → #scopeNotices 渲染降级说明",
+       "主通道有 notices 时渲染到同一个 #scopeNotices",
+       "不阻断出包（canBuild 不参与按钮禁用）"])
+def _():
+    root = Path(__file__).resolve().parent.parent
+    app = (root / "pp6kit" / "static" / "app.js").read_text(encoding="utf-8")
+    # 降级文案必须存在且是可见文本
+    assert "预检未完成，悬空引用未核对" in app
+    # 预检失败不阻断主按钮：btn.disabled 只看 scopeErrors / picked / pickedObjects，不看 canBuild
+    seg = app.split("const blocked = scopeErrors.length > 0")[1][:80]
+    assert "canBuild" not in seg and "!state.pickedObjects.size" in seg
+
+
+@case("WEB74", "webui", "批量合并：X-Apply-Notices / X-Apply-Skipped 必须解码并在界面渲染", "P0",
+      ["ai_batch.js 用 decodeHeaderJson 解两条头",
+       "有渲染函数 renderApplyHeads 且有容器 #aiApplyHeads",
+       "X-Objects 与 /api/build 同一拼装点 buildHeaders"])
+def _():
+    root = Path(__file__).resolve().parent.parent
+    batch = (root / "pp6kit" / "static" / "ai_batch.js").read_text(encoding="utf-8")
+    app = (root / "pp6kit" / "static" / "app.js").read_text(encoding="utf-8")
+    html = (root / "pp6kit" / "static" / "index.html").read_text(encoding="utf-8")
+    assert 'decodeHeaderJson(res.headers.get("X-Apply-Notices"))' in batch
+    assert 'decodeHeaderJson(res.headers.get("X-Apply-Skipped"))' in batch
+    assert "function renderApplyHeads(" in batch
+    assert 'id="aiApplyHeads"' in html
+    # X-Objects 只在 buildHeaders 里拼一次；预检和出包共用
+    assert app.count('headers["X-Objects"]') == 1
+    assert 'X-Objects' in app.split("function buildHeaders", 1)[1].split("function buildZip", 1)[0]
+
+
+@case("WEB75", "webui", "门禁1：/api/build/preflight 上线，护栏 B 提示出包前可见且不写文件", "P0",
+      ["POST /api/build/preflight 返回 JSON：selected/total/dropped/dangling/notices/canBuild",
+       "悬空引用指名道姓（对象 + 字段 + 目标对象），并给出可操作建议",
+       "预检不写文件、不出包（纯只读）"])
+def _():
+    from pp6kit import spec as S, webui
+    from tests._harness import xlsx, field, _bo
+
+    data = xlsx({
+        S.S_BO: [
+            _bo(**{"对象名称": "甲对象", "对象编码": "alpha", "物理表名": "pp_alpha"}),
+            _bo(**{"对象名称": "乙对象", "对象编码": "beta", "物理表名": "pp_beta"}),
+        ],
+        S.S_FIELD: [
+            field("alpha", "名称", "字符串", 长度=200),
+            field("beta", "名称", "字符串", 长度=200),
+            field("alpha", "关联乙", "对象", **{"关联对象/字典": "beta"}),
+        ],
+    })
+    rep = webui.build_preflight(data, objects_header=json.dumps(["alpha"]))
+    assert rep["ok"] is True, rep
+    assert rep["selected"] == 1 and rep["total"] == 2, rep
+    assert rep["dropped"] == ["beta"], rep["dropped"]
+    assert rep["filterLine"] == "对象筛选: 1 / 2", rep["filterLine"]
+    assert rep["dangling"] and rep["dangling"][0]["kind"] == "field", rep["dangling"]
+    assert rep["dangling"][0]["target"] == "beta"
+    assert rep["canBuild"] is True, rep
+    # 提示必须指名道姓 + 给出两条可操作建议
+    assert rep["notices"] and "甲对象" in rep["notices"][0], rep["notices"]
+    assert "乙对象" in rep["notices"][0] and "beta" in rep["notices"][0], rep["notices"]
+    assert "勾上" in rep["notices"][0], rep["notices"]
+    # 全选时没有悬空提示（判据与 /api/build 同一处）
+    all_rep = webui.build_preflight(data, objects_header=json.dumps(["alpha", "beta"]))
+    assert all_rep["dangling"] == [] and all_rep["notices"] == [], all_rep
+    # 预检是纯只读：不落 history、不出包
+    assert webui.build_preflight.__doc__ and "不写文件" in webui.build_preflight.__doc__
+
+
+@case("WEB76", "webui", "门禁2：X-Scope-Notices 响应头随出包返回，兜底通道不受 512 截断", "P0",
+      ["build_zip(result=...) 必填 scopeOut，无论是否筛选",
+       "_header_json 可解码且与 notices/filterLine 同源",
+       "超长时分级降级（truncated / summaryOnly），绝不整条丢"])
+def _():
+    import base64
+    from pp6kit import spec as S, webui
+    from tests._harness import xlsx, field, _bo
+
+    data = xlsx({
+        S.S_BO: [
+            _bo(**{"对象名称": "甲对象", "对象编码": "alpha", "物理表名": "pp_alpha"}),
+            _bo(**{"对象名称": "乙对象", "对象编码": "beta", "物理表名": "pp_beta"}),
+        ],
+        S.S_FIELD: [
+            field("alpha", "名称", "字符串", 长度=200),
+            field("beta", "名称", "字符串", 长度=200),
+            field("alpha", "关联乙", "对象", **{"关联对象/字典": "beta"}),
+        ],
+    })
+    scope = {}
+    webui.build_zip(data, objects_header=json.dumps(["alpha"]), result=scope)
+    # result 无条件填充（不在 if dropped_codes 里）
+    assert scope.get("notices") and "甲对象" in scope["notices"][0], scope
+    assert scope.get("filterLine") == "对象筛选: 1 / 2", scope
+    # 头编码口径与 X-Build-Report 同源：_header_json 能解
+    payload = {"notices": scope["notices"], "scopeNote": "",
+               "filterLine": scope["filterLine"]}
+    raw = webui._header_json(payload)
+    assert json.loads(base64.b64decode(raw).decode("utf-8")) == payload
+    # 全选时没有提示（与不发头逐字节一致的那条由 WEB66 钉）
+    scope_all = {}
+    webui.build_zip(data, objects_header=json.dumps(["alpha", "beta"]), result=scope_all)
+    assert not scope_all.get("notices"), scope_all
+
+
+@case("WEB77", "webui", "门禁10：点下载前若预检结果过期会强制刷新，不留过期提示", "P0",
+      ["buildZip 在请求前检查 scopeStale，过期就先 runScopeCheck 一次",
+       "勾选变化使旧结果立即失效（scopeReport=null, scopeStale=true）",
+       "失败不阻断出包：try/catch 吞掉预检异常"])
+def _():
+    root = Path(__file__).resolve().parent.parent
+    app = (root / "pp6kit" / "static" / "app.js").read_text(encoding="utf-8")
+    # objPickChanged 立即作废旧结果
+    seg = app.split("function objPickChanged", 1)[1][:300]
+    assert "state.scopeReport = null" in seg and "state.scopeStale = true" in seg
+    # buildZip 里点了下载但结果过期 → 强制刷新
+    bz = app.split("async function buildZip", 1)[1][:1600]
+    assert "state.scopeStale" in bz and "runScopeCheck()" in bz
+    assert "try { await runScopeCheck(); } catch" in bz

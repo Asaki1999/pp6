@@ -677,3 +677,91 @@ def _():
     assert first["name"] == "name_", "级联列没补到第一列"
     assert first["label"] == "名称" and first["objName"] == "pp_purchase"
     assert (first.get("cascade_configuration") or {}).get("formKey") == "purchase_details"
+
+
+@case("BLD27", "builder", "按对象勾选出包：连带条目跟着对象走，编码不存在直接报错", "P0",
+      ["slice_by_objects 只留勾选对象及其表单/列表/数据集/流程/表单脚本",
+       "编码不在本份 Excel 里 → 抛错，不静默丢",
+       "slice_by_mode 行为未变：普通侧一律不带流程定义"])
+def _():
+    from pp6kit.builder import slice_by_mode, slice_by_objects
+    from pp6kit.model import (Bo, BoField, DataSet, Form, FormField, ListDef,
+                              Project, Workflow)
+
+    proj = Project()
+    a = Bo(code="alpha", name="甲对象", tbl_name="pp_alpha")
+    a.fields.append(BoField(bo_code="alpha", code="name", name="名称",
+                            type_new="varchar", sn=1))
+    b = Bo(code="beta", name="乙对象", tbl_name="pp_beta", flow_driven=True)
+    b.fields.append(BoField(bo_code="beta", code="name", name="名称",
+                            type_new="varchar", sn=1))
+    proj.bos = [a, b]
+    fa = Form(key="create_alpha", name="新建甲", bo_code="alpha")
+    fa.fields.append(FormField(form_key="create_alpha", name="name",
+                                 label="名称", field_type="text"))
+    fb = Form(key="create_beta", name="新建乙", bo_code="beta")
+    proj.forms = [fa, fb]
+    proj.lists = [ListDef(key="alpha_list", name="甲列表", bo_code="alpha"),
+                  ListDef(key="beta_list", name="乙列表", bo_code="beta")]
+    # 一个按物理表名写、一个按对象编码写：两种写法都要跟着对象走
+    proj.datasets = [DataSet(key="alpha_value", name="甲值来源", from_table="pp_alpha"),
+                     DataSet(key="beta_value", name="乙值来源", from_table="beta")]
+    proj.workflows = [Workflow(name="乙流程", bo_code="beta")]
+    proj.form_scripts = {"create_alpha": "alert(1)", "create_beta": "alert(2)"}
+
+    got = slice_by_objects(proj, ["alpha"])
+    assert [x.code for x in got.bos] == ["alpha"]
+    assert [f.key for f in got.forms] == ["create_alpha"]
+    assert [x.key for x in got.lists] == ["alpha_list"]
+    assert [d.key for d in got.datasets] == ["alpha_value"], got.datasets
+    assert got.workflows == [], "普通对象不该带流程定义"
+    assert set(got.form_scripts) == {"create_alpha"}
+
+    # 编码不存在 → 抛错，绝不静默丢
+    try:
+        slice_by_objects(proj, ["alpha", "gamma"])
+        raise AssertionError("编码不存在时没有抛错")
+    except ValueError as exc:
+        assert "gamma" in str(exc), str(exc)
+
+    # slice_by_mode 对外行为不变：普通侧不带流程，流程侧带
+    plain = slice_by_mode(proj, False)
+    assert [x.code for x in plain.bos] == ["alpha"]
+    assert plain.workflows == [], "普通侧被公共函数带上了流程定义"
+    flow = slice_by_mode(proj, True)
+    assert [x.code for x in flow.bos] == ["beta"]
+    assert [w.name for w in flow.workflows] == ["乙流程"]
+
+
+@case("BLD28", "builder", "引用未勾选对象必须被扫出来（字段/父对象/控件/数据集/值来源）", "P0",
+      ["切片前扫，切片后数据集已被静默过滤就什么都看不见",
+       "五类引用各出一条，指名道姓",
+       "被切掉的对象自己的引用不算"])
+def _():
+    from pp6kit.builder import dangling_object_refs
+    from pp6kit.model import (Bo, BoField, DataSet, Form, FormField, Project)
+
+    proj = Project()
+    keep = Bo(code="alpha", name="甲对象", tbl_name="pp_alpha", parent_obj="beta")
+    keep.fields.append(BoField(bo_code="alpha", code="refBeta", name="关联乙",
+                               type_new="object", object_type="beta", sn=1))
+    drop = Bo(code="beta", name="乙对象", tbl_name="pp_beta")
+    drop.fields.append(BoField(bo_code="beta", code="refAlpha", name="关联甲",
+                               type_new="object", object_type="alpha", sn=1))
+    proj.bos = [keep, drop]
+    form = Form(key="create_alpha", name="新建甲", bo_code="alpha")
+    form.fields.append(FormField(form_key="create_alpha", name="refBeta",
+                                 label="关联乙", field_type="linkdata",
+                                 value_source="beta"))
+    proj.forms = [form]
+    proj.datasets = [DataSet(key="beta_value", name="乙值来源", from_table="pp_beta")]
+
+    got = dangling_object_refs(proj, {"beta"})
+    kinds = {e["kind"] for e in got}
+    assert {"field", "parent", "dataset", "valueSource"} <= kinds, kinds
+    assert all(e["target"] == "beta" for e in got), got
+    # 被切掉的对象自己的引用不算
+    assert not any(e["owner"] == "乙对象" for e in got), got
+    # 数据集那一类必须在切片前就扫到（切片会把它静默过滤掉）
+    assert any(e["kind"] == "dataset" and e["owner"] == "乙值来源" for e in got), got
+    assert dangling_object_refs(proj, set()) == []

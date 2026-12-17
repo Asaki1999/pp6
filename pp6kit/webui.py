@@ -132,6 +132,53 @@ def _object_scope(headers) -> str:
     return raw if raw in ("plain", "workflow", "all") else "plain"
 
 
+def _objects_header(headers) -> str | None:
+    """X-Objects：对象级筛选（对象编码数组，percent-encoded JSON）。
+
+    **绝不复用 X-Object-Scope**：那是「按选择模式分普通/流程」的三档枚举，
+    装不下「任意对象子集」；两个头都带时先按对象切、再按模式切。
+
+    缺省 = 不筛选（老行为逐字节不变）。头非法 → 抛 ValueError → 路由层统一 400，
+    **不静默当成没勾**（用户勾了 3 个却出了 26 个，比报错更难查）。
+    """
+    raw = (headers.get("X-Objects") or "").strip()
+    if not raw:
+        return None
+    if "%" in raw:
+        from urllib.parse import unquote
+        try:
+            raw = unquote(raw)
+        except Exception:
+            pass
+    return raw
+
+
+def _parse_objects_header(raw: str | None) -> list[str] | None:
+    """X-Objects 的原始串 → 对象编码列表；None = 不筛选。
+
+    只认「JSON 字符串数组」。不是数组 / 元素不是字符串 → ValueError（400）。
+    """
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        got = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"X-Objects 不是合法 JSON：{exc}") from None
+    if not isinstance(got, list):
+        raise ValueError("X-Objects 必须是对象编码的 JSON 数组")
+    out: list[str] = []
+    for item in got:
+        if not isinstance(item, str):
+            raise ValueError("X-Objects 只能是对象编码字符串的数组")
+        code = item.strip()
+        if code and code not in out:
+            out.append(code)
+    return out
+
+
 def _tmp_file(name: str) -> Path:
     """临时文件名带上 pid + 随机后缀，**不能用固定名**。
 
@@ -620,7 +667,12 @@ def parse_excel(data: bytes, projlink_header: str | None = None) -> dict:
             for ds in proj.datasets
         ],
         "issues": [
-            {"level": i.level, "where": i.where, "message": i.message} for i in issues
+            {"level": i.level, "where": i.where, "message": i.message,
+             # 归到哪个业务对象上（归不上 = 空串 = 全局问题）。前端「对象区」按
+             # **勾选范围**判断能不能出包（后端是先切后校验）：未勾选对象的错误
+             # 不该禁用主按钮，但必须仍然可见。判据只放后端这一处。
+             "boCode": code}
+            for i, code in zip(issues, _attribute_issues(proj, issues))
         ],
         "notes": notices,
         "relationships": relationships,
@@ -631,28 +683,119 @@ def parse_excel(data: bytes, projlink_header: str | None = None) -> dict:
     }
 
 
-def build_zip(data: bytes, codes: list[str] | None = None,
-              relations_header: str | None = None,
-              object_scope: str = "all",
-              projlink_header: str | None = None,
-              workflow_all: bool = False) -> tuple[bytes, str]:
-    """codes：要出包的模块；None/空 = 全部。
-    relations_header：X-Relations 请求头（稀疏决策）。None = 不覆盖，按 Excel 原样。
-    projlink_header：X-Project-Link 请求头（关联项目/对齐决策）。None = 只按自动判定。
-    object_scope：出哪一类业务对象（按「选择模式」分）：
-        all      全部，兼容旧调用（CLI / 回归）
-        plain    只出普通对象——同步包用这个
-        workflow 只出流程对象（连带它的表单/列表/数据集）——「流程模式」工作区用这个
+def _issue_bo_code(issue, proj) -> str:
+    """把一条校验问题归到某个业务对象编码上；归不出来返回空串（= 全局问题）。
 
-    流程对象在系统里是流程模式（bo XML ``mode="workflow"``），要和流程定义
-    配套导入，所以从同步包里分出去单独出一包。
+    前端第 3 步的「对象区」要按**勾选范围**判断能不能出包：后端是先切后校验，
+    未勾选对象的错误不该禁用主按钮（否则「先切后校验」在界面上根本不可达），
+    但也绝不能藏起来——预览页仍按整份 Excel 展示全部问题。
+
+    归不出来的（读取错误、流程、归不到具体对象的表单/数据集）一律给空串，
+    前端按「全局问题」处理：不管勾了哪些对象都算在范围内，宁可多拦不可漏放。
+    """
+    where = str(getattr(issue, "where", "") or "")
+    m = re.match(r"^(?:业务对象|字段)\s+([A-Za-z][A-Za-z0-9_]*)", where)
+    if m and proj.bo(m.group(1)) is not None:
+        return m.group(1)
+    m = re.match(r"^(?:表单|表单脚本|列表|数据集)\s+(\S+)", where)
+    if m:
+        key = m.group(1)
+        for form in proj.forms:
+            if form.key == key:
+                return form.bo_code
+        for lst in proj.lists:
+            if lst.key == key:
+                return lst.bo_code
+        for ds in proj.datasets:
+            if ds.key == key:
+                bo = proj.bo(ds.from_table) or next(
+                    (b for b in proj.bos if b.tbl_name == ds.from_table), None)
+                return bo.code if bo is not None else ""
+    return ""
+
+
+def _attribute_issues(proj, issues) -> list[str]:
+    """给每条校验问题归一个业务对象编码（与 ``issues`` 等长、同序）。
+
+    归不上 = 空串 = **全局问题**。前端在对象筛选下永远把全局错误计入
+    （保守方向，宁可多拦不可漏放：它可能影响每一个对象）。
+    """
+    return [_issue_bo_code(i, proj) for i in issues]
+
+
+def _dangling_notices(entries: list[dict]) -> list[str]:
+    """护栏 B 的提示文案：指名道姓，**绝不静默降级**。
+
+    对 object 字段要比对归一前后的 ``object_type``：
+    未变 → 导入后是空下拉框；变了 → 被系统对象吸走，必须说出来让用户核对。
+    """
+    out: list[str] = []
+    for e in entries:
+        field = e.get("field")
+        if field is None:
+            if e.get("text"):
+                out.append(e["text"])
+            continue
+        before = (e.get("before") or "").strip()
+        now = (getattr(field, "object_type", "") or "").strip()
+        target = f"「{e.get('targetName') or e.get('target')}」（{e.get('target')}）"
+        if now != before:
+            out.append(
+                f"对象「{e['owner']}」的字段「{e['label']}」原指向未勾选对象{target}，"
+                f"已按系统对象 {now} 归一（请确认这是你要的关联）")
+        else:
+            out.append(
+                f"对象「{e['owner']}」的字段「{e['label']}」指向未勾选对象{target}，"
+                f"导入后是空下拉框：把它一起勾上，或把字段改成别的对象")
+    return out
+
+
+_PARENT_TOKEN = re.compile(r"父对象\s+([A-Za-z][A-Za-z0-9_]*)")
+
+
+def _downgrade_dropped_refs(issues, dropped_codes):
+    """把「父对象 X 既不在本包内」这类 error 降级为 warn（护栏 B）。
+
+    ``relations.validate_explicit_relations`` 对 ``parent_obj ∉ 本包 ∧ ∉ 系统``
+    报 **error**；切片后被切掉的对象正好落进这个判据 → 整批中止，与「引用未勾选
+    对象只提示不阻断」直接冲突。
+
+    判据刻意收紧：message 里**同时**含「既不在本包内」和某个被切对象的编码，
+    且编码按 **token 边界精确匹配**（``父对象 {code}`` 后面不能紧跟标识符字符）。
+    子串匹配是漏放：被切对象编码若是短串（``bo`` / ``a`` / ``pp``），任何含该
+    子串的无关 error 都会被降级成 warn。
+    其余 error 一律不动——宁可多拦，不可漏放。
+    """
+    from .validate import Issue
+
+    out = []
+    for i in issues:
+        msg = str(getattr(i, "message", "") or "")
+        m = _PARENT_TOKEN.search(msg)
+        hit = bool(getattr(i, "level", "") == "error"
+                   and "既不在本包内" in msg
+                   and m and m.group(1) in dropped_codes)
+        if hit:
+            out.append(Issue("warn", i.where,
+                             msg + "（该对象本次未勾选，未随包生成）"))
+        else:
+            out.append(i)
+    return out
+
+
+def _load_and_align(data: bytes, relations_header: str | None = None,
+                    object_scope: str = "all",
+                    projlink_header: str | None = None,
+                    workflow_all: bool = False) -> dict:
+    """出包与预检**共用**的最前半段：读取 → 关系决策 → 关联项目对齐 → 流程标记。
+
+    抽出来是为了让「出包前预检」和「真出包」走同一条链路——两边各写一遍迟早
+    漂移（预检说能出、真出包却说不行，是最难查的那种不一致）。
     """
     tmp_xlsx = _tmp_file(".build.xlsx")
     tmp_xlsx.write_bytes(data)
-    work = work_dir() / f".run-{datetime.now().strftime('%H%M%S%f')}"
     try:
         proj, read_errors, stats = read_workbook(tmp_xlsx)
-        from .validate import Issue
 
         # 用户确认的关系：解析请求头 → 合并进 Project → 再校验、出包。
         # parse_decisions 非法会抛 ValueError（路由层转 400），不静默忽略。
@@ -687,7 +830,176 @@ def build_zip(data: bytes, codes: list[str] | None = None,
             for bo in proj.bos:
                 bo.flow_driven = True
 
-        issues = [Issue("error", "读取", e) for e in read_errors] + validate(proj)
+        return {"proj": proj, "read_errors": read_errors, "stats": stats,
+                "rel_notices": rel_notices, "align_report": align_report,
+                "target": target, "scope": scope}
+    finally:
+        tmp_xlsx.unlink(missing_ok=True)
+
+
+def _scope_report(proj, sel: list[str] | None) -> dict:
+    """对象级筛选的**唯一判据**：悬空引用扫描 → 切片 → 归一比对 → 报告文案。
+
+    ``build_zip()`` 用它写 zip comment 与 ``X-Scope-Notices``；
+    ``/api/build/preflight`` 用它直接回 JSON。**判据只有这一处**——
+    前端绝不在 JS 里重写悬空判据（两套判据早晚漂移）。
+
+    ``sel is None``（没带 X-Objects）→ 一行都不加，老行为逐字节不变。
+    ``k == N``（发头全选）→ 同样一行都不加：zip 必须与不发头逐字节一致。
+    """
+    from .builder import dangling_object_refs, slice_by_objects
+
+    total = len(proj.bos)
+    all_codes = [b.code for b in proj.bos]
+    base = {"proj": proj, "selected": total, "total": total, "dropped": [],
+            "droppedCodes": set(), "dangling": [], "notices": [],
+            "filterLine": "", "canBuild": total > 0}
+    if sel is None:
+        return base
+
+    missing = sorted(set(sel) - set(all_codes))
+    if missing:
+        # 不静默丢：用户勾的编码在这份 Excel 里不存在
+        raise ValueError("这份 Excel 里没有这些对象：" + "、".join(missing))
+    want = set(sel)
+    dropped = [b for b in proj.bos if b.code not in want]
+    base["selected"] = total - len(dropped)
+    base["dropped"] = [b.code for b in dropped]
+    base["droppedCodes"] = {b.code for b in dropped}
+    if not dropped:
+        return base                       # k == N：与不发头逐字节一致
+
+    # 护栏 B：引用检查必须在切片**之前**算（切片会把指向被切对象的数据集
+    # 静默过滤掉，切完就什么都看不见了）
+    dangling = dangling_object_refs(proj, base["droppedCodes"])
+    sliced = slice_by_objects(proj, sel)
+    if not sliced.bos:
+        raise ValueError("没有勾选任何对象：请在对象区至少勾一个对象")
+    # 切片后显式归一一次（build 内部会再调，幂等 memo 生效不会重复），
+    # 比对 dangling 字段归一前后的 object_type：不静默降级
+    from . import objects as _objects
+    _objects.resolve_object_fields(sliced)
+
+    structured = []
+    for e in dangling:
+        field = e.get("field")
+        rewritten = ""
+        if field is not None:
+            now = (getattr(field, "object_type", "") or "").strip()
+            if now != (e.get("before") or "").strip():
+                rewritten = now
+        structured.append({
+            "kind": e["kind"], "owner": e["owner"], "label": e["label"],
+            "target": e["target"], "targetName": e["targetName"],
+            "rewrittenTo": rewritten,
+        })
+    base.update({
+        "proj": sliced,
+        "dangling": structured,
+        "notices": _dangling_notices(dangling),
+        "filterLine": f"对象筛选: {len(sliced.bos)} / {total}",
+        "canBuild": True,
+    })
+    return base
+
+
+def build_preflight(data: bytes, relations_header: str | None = None,
+                    object_scope: str = "all",
+                    projlink_header: str | None = None,
+                    workflow_all: bool = False,
+                    objects_header: str | None = None) -> dict:
+    """出包前预检（护栏 B 的**主通道**）：只算不出包，JSON 返回。
+
+    为什么必须有这条通道：护栏 B 的提示如果只走 ``res.notices`` → zip comment，
+    会被 ``_ZIP_COMMENT_LIMIT = 512`` 截掉（26 个对象的报告光「【怎么导入】」
+    段就 300+ 字）——用户在界面上一个字都看不到，比原场景更隐蔽。
+
+    **刻意不跑 validate()**：护栏 C 的 n/m 由前端用 ``issues[].boCode`` 自己算
+    （零额外请求），这里只做「悬空扫描 + resolve 比对」这一件轻活。
+    不写文件、不出包、不落 history；400 与 /api/build 同口径。
+    """
+    got = _load_and_align(data, relations_header, object_scope,
+                          projlink_header, workflow_all)
+    rep = _scope_report(got["proj"], _parse_objects_header(objects_header))
+    return {
+        "ok": True,
+        "selected": rep["selected"],
+        "total": rep["total"],
+        "dropped": rep["dropped"],
+        "filterLine": rep["filterLine"],
+        "dangling": rep["dangling"],
+        "notices": rep["notices"],
+        "canBuild": rep["canBuild"],
+    }
+
+
+def build_zip(data: bytes, codes: list[str] | None = None,
+              relations_header: str | None = None,
+              object_scope: str = "all",
+              projlink_header: str | None = None,
+              workflow_all: bool = False,
+              objects_header: str | None = None,
+              result: dict | None = None) -> tuple[bytes, str]:
+    """codes：要出包的模块；None/空 = 全部。
+    relations_header：X-Relations 请求头（稀疏决策）。None = 不覆盖，按 Excel 原样。
+    projlink_header：X-Project-Link 请求头（关联项目/对齐决策）。None = 只按自动判定。
+    object_scope：出哪一类业务对象（按「选择模式」分）：
+        all      全部，兼容旧调用（CLI / 回归）
+        plain    只出普通对象——同步包用这个
+        workflow 只出流程对象（连带它的表单/列表/数据集）——「流程模式」工作区用这个
+    objects_header：X-Objects 请求头（对象编码的 JSON 数组，percent-encoded）。
+        None = 不筛选（**老行为逐字节不变**）；给了就在 validate 之前按对象切一刀。
+
+    流程对象在系统里是流程模式（bo XML ``mode="workflow"``），要和流程定义
+    配套导入，所以从同步包里分出去单独出一包。
+
+    result：出参（可选）。把护栏 B/C 的提示交给调用方走 ``X-Scope-Notices``
+    响应头——zip comment 会被 512 字符截断，不能当唯一通道。
+    """
+    work = work_dir() / f".run-{datetime.now().strftime('%H%M%S%f')}"
+    try:
+        got = _load_and_align(data, relations_header, object_scope,
+                              projlink_header, workflow_all)
+        full_proj = got["proj"]
+        stats = got["stats"]
+        rel_notices = got["rel_notices"]
+        align_report = got["align_report"]
+        target = got["target"]
+        scope = got["scope"]
+
+        # 对象级筛选：与 X-Object-Scope 正交，两者都带时先按对象切、再按模式切。
+        # **刻意在 validate 之前切**（判据见 _scope_report）。
+        rep = _scope_report(full_proj, _parse_objects_header(objects_header))
+        proj = rep["proj"]
+        obj_notices = rep["notices"]
+        obj_filter_line = rep["filterLine"]
+        dropped_codes = rep["droppedCodes"]
+
+        from .validate import Issue
+
+        issues = [Issue("error", "读取", e) for e in got["read_errors"]] + validate(proj)
+        if dropped_codes:
+            # 父对象被切掉 → relations 的 error 必须降级成提示，否则整批中止
+            issues = _downgrade_dropped_refs(issues, dropped_codes)
+        # 护栏 C：未勾选对象的错误如实写进报告（不阻断，但必须可见）。
+        # 只能对**整份** project 校验才有这些错误——切片后它们已经不在模型里。
+        scope_note_line = ""
+        if dropped_codes:
+            full_issues = validate(full_proj)
+            hit = [(c, i) for c, i in
+                   zip(_attribute_issues(full_proj, full_issues), full_issues)
+                   if i.level == "error" and c in dropped_codes]
+            if hit:
+                n_obj = len({c for c, _ in hit})
+                scope_note_line = (
+                    f"本次只出勾选的 {rep['selected']} 个对象；"
+                    f"另有 {n_obj} 个未勾选对象存在 {len(hit)} 个错误，未处理")
+        if result is not None:
+            result["notices"] = obj_notices
+            result["scopeNote"] = scope_note_line
+            result["filterLine"] = obj_filter_line
+            result["dangling"] = rep["dangling"]
+
         errors = [i for i in issues if i.level == "error"]
         if errors:
             raise ValueError("存在校验错误，已中止：\n" + "\n".join(str(e) for e in errors[:20]))
@@ -710,6 +1022,8 @@ def build_zip(data: bytes, codes: list[str] | None = None,
             # 快照不可用这类「降级说明」即使一条都没对齐也要让用户看到
             if line not in res.notices:
                 res.notices.append(line)
+        if obj_notices:
+            res.notices.extend(obj_notices)
         if not res.deliverables:
             raise ValueError("选中的模块没有可生成的内容")
 
@@ -735,6 +1049,15 @@ def build_zip(data: bytes, codes: list[str] | None = None,
             lines.insert(4, f"{_title}: 新增 {_s.get('linkFields', 0)} / "
                             f"引入 {_s.get('added', 0)} / "
                             f"对齐 {_s.get('aligned', 0)} / 跳过 {_s.get('skipped', 0)}")
+        if obj_filter_line:
+            # 只在真的发生筛选（k < N）时才写这一行：发头全选必须与不发头
+            # 逐字节一致（含 comment），否则「今天等价、以后加一处对象相关逻辑
+            # 就漂移」，而这种漂移在回归里最难抓。
+            lines.insert(4, obj_filter_line)
+        if scope_note_line:
+            # 护栏 C：写进 lines，**不混进 res.notices**（避免与护栏 B 的提示混）。
+            # 插在「对象筛选」那一行**下面**（三处都 insert(4) 会让后插的排到前面）。
+            lines.insert(5, scope_note_line)
         if scope == "workflow":
             # 这一包是从「流程模式」工作区导出的：只有流程模式的对象，
             # 普通对象在同步包里。两边导入入口不同，写清楚免得上错菜单。
@@ -781,6 +1104,7 @@ def build_zip(data: bytes, codes: list[str] | None = None,
             lines += ["", "提示:"] + [f"  - {n}" for n in dict.fromkeys(res.notices)]
         if align_report and not align_report.get("noop", True):
             # 独立小节：用户要能从报告里逐条看到「哪个字段对齐成了什么、哪些跳过了」
+            from . import projlink as _projlink
             lines += ["", ("项目对齐:" if target.is_project else f"{target.name}对齐:")] + [
                 f"  {x}" for x in _projlink.report_lines(align_report, target)[1:]]
         warns = [i for i in issues if i.level == "warn"]
@@ -832,7 +1156,7 @@ def build_zip(data: bytes, codes: list[str] | None = None,
                             "流程对象" if scope == "workflow" else "导入包", stamp)
         return buf.getvalue(), name
     finally:
-        tmp_xlsx.unlink(missing_ok=True)
+        # 临时 xlsx 由 _prepare_for_build 自己收；这里只清出包工作目录
         shutil.rmtree(work, ignore_errors=True)
 
 
@@ -2086,7 +2410,8 @@ def ai_workflow(data: bytes, instruction: str, focus: str = "") -> tuple[bytes, 
 
 def ai_from_sheet(data: bytes, hint: str = "", with_form: bool = True,
                   with_list: bool = True, sheet: str = "",
-                  projlink_header: str | None = None) -> dict:
+                  projlink_header: str | None = None,
+                  keep_on_conflict: bool = False) -> dict:
     """非标准 Excel → 标准「对象 + 表单 + 列表」。
 
     和 ai_generate_bo 的区别只在「需求从哪来」：
@@ -2096,6 +2421,11 @@ def ai_from_sheet(data: bytes, hint: str = "", with_form: bool = True,
     projlink_header：X-Project-Link 请求头。与 ai_generate_bo 同口径——两条 AI
     入口都是「生成预览」，用户不会因为这次是上传表格而不是说一句话，就少一个
     「项目选择」字段（少一处就是用户报的那个 bug）。
+
+    keep_on_conflict：批量调用带（``?keepOnConflict=1``）。撞库时**不抛异常**，
+    改为 200 + ``ok:false`` + ``conflict:true`` + 完整 payload —— 让用户改编码后
+    不必重跑模型（10~30 秒 + 3 次调用）就能单张重试。
+    **不带该参数 = 老行为 400 + code_conflict_message，逐字不变。**
     """
     if not data:
         raise ValueError("没收到文件")
@@ -2143,8 +2473,10 @@ def ai_from_sheet(data: bytes, hint: str = "", with_form: bool = True,
 
     # 与 ai_generate_bo 同一道闸：识别出的对象编码不许撞库（撞了就在这里报错，
     # 不等出包、更不等导入）。存量包修订不走这条链路。
+    # 批量（keep_on_conflict=True）不当场抛：payload 照样产出，最后以
+    # ok:false + conflict:true 返回，用户改编码后不必重跑模型。
     hit = objects.code_taken(bo.code)
-    if hit:
+    if hit and not keep_on_conflict:
         raise ValueError(objects.code_conflict_message(hit))
 
     # 链接字段插在表单/列表设计之前（理由见 ai_generate_bo 同名注释）
@@ -2205,6 +2537,8 @@ def ai_from_sheet(data: bytes, hint: str = "", with_form: bool = True,
         "formSheets": summary.get("inventory") or [],
         "sheetCount": summary.get("sheetCount", 1),
         "seconds": round(sum(s.get("seconds", 0) for s in steps), 2),
+        **({"ok": False, "conflict": True,
+            "error": objects.code_conflict_message(hit)} if hit else {}),
     }
 
 
@@ -2534,57 +2868,48 @@ def ai_value_sources(payload: dict, projlink_header: str | None = None) -> dict:
     return {"ok": True, "valueSources": items}
 
 
-def ai_apply_bo(payload: dict, relations_header: str | None = None,
-                notices: list[str] | None = None,
-                projlink_header: str | None = None,
-                probe: dict | None = None) -> tuple[bytes, str]:
-    """把 AI 生成的「对象 + 表单 + 列表」落成一份 Excel。
+class _ApplyCtx:
+    """一次合并请求里**所有表共用**的上下文。
 
-    前端会把 /api/ai/bo 的完整结果回传（含 form/list），
-    这样用户看到的预览和下载到的 Excel 是同一份东西。
-    没带 form/list 时（旧调用）退回默认布局，保证还能用。
-    relations_header：用户在确认区做的关系决定，写进这份 Excel 的父子三列。
-    projlink_header：X-Project-Link（与 /api/parse 同一套）。这份 Excel 必须自己
-    带上「关联项目 = 是」+ 链接字段，原因有两层：
-      ① 用户下载后可能**线下改完再拖回来**，那时前端还会带一次头，能补救；
-      ② 但用户也可能拿着它去出包/给实施，这份 Excel 就是唯一的底稿——里面若
-         没有该字段、「关联项目」写着「否」，builder.ensure_project_links 连门
-         都不会进，字段就永久丢了（而且重新上传也补不回来）。
-    没带头时兜底：预览回传的字段里带 isLink 的，照样保留并置「关联项目=是」
-    （用户勾过、前端漏带头时不能把字段吃掉）。
-    notices：出参（可选）。值来源配置的提示（例如「你把返回列全取消了，
-    已按只返回主键/名称生成」）需要有人能看见——本函数的返回是一份二进制
-    xlsx，HTTP 那条路没有提示通道；调用方传一个 list 进来就能拿到，
-    同时这些行也会写进 app 日志，方便实施事后核对。
+    - ``link_target`` / ``link_decisions``：决策头只解析一次（整批共用），
+      避免每张表重解一次头（解析失败的口径也只报一次）。
+    - ``notices``：这一批的提示出口。单张老路传进来的可能是 None（老行为：
+      提示只落 applog，不进返回值）；批量必须给 list，提示要进响应头。
+    - ``src_cfgs``：**当前这张表**的字段级值来源配置（表单段的联动映射要用）。
+    - ``applied``：每张表往 proj 里塞了哪些对象 / 表单 / 列表 / 数据集。
+      预检「剔除某一张」时靠它把连带条目一起摘干净——按 bo_code 反查会漏掉
+      值来源那种没有 bo_code 的数据集。
     """
-    data = payload.get("bo") or {}
-    if not data.get("code"):
-        raise ValueError("缺少对象信息")
 
-    # 导出前的最后一道闸（2026-11-26 用户要求）：生成/微调时没连库拦不住，
-    # 预览停留期间库里也可能被人建了同名对象。撞了就拒绝导出，别让一份
-    # 必撞库的 Excel 流出去。存量包修订不经过这条链路。
-    hit = objects.code_taken(str(data["code"]))
-    if hit:
-        raise ValueError(objects.code_conflict_message(hit))
+    def __init__(self, link_target, link_decisions, notices):
+        self.link_target = link_target
+        self.link_decisions = link_decisions
+        self.notices = notices
+        self.src_cfgs: dict[str, dict] = {}
+        self.applied: list[dict] = []
 
-    proj = Project()
-    demo = demo_project()
-    proj.tenant_id = demo.tenant_id
-    proj.file_prefix = demo.file_prefix
-    proj.module_id = demo.module_id
-    proj.type_id = demo.type_id
 
-    # 关联业务对象：目标先解析（解析不了就别生成半份 Excel）
-    link_target, link_decisions = _ai_link_target(projlink_header)
-    proj.link_target = link_target
+def _apply_ai_item(proj, item: dict, ctx: "_ApplyCtx"):
+    """把**一张表**分析出来的「对象 + 表单 + 列表」落进 proj，返回这个 Bo。
+
+    单张老路与批量合并**共用**这一个函数：老调用只是「items 里只有一项」。
+    ⚠ 函数体里每一条注释都是历史 bug 的修复点（范式链接字段按 sn=max+1 重注入、
+    dic 一律用 dict_key()、详情表单补张、valueSources 的 is not None 判据……），
+    抽取时一条都不能丢——丢了就等于把 bug 放回去。
+    """
+    data = item.get("bo") or {}
+    payload_fields = data.get("fields") or []
+    # 记下本张表往 proj 里新增的条目（预检剔除时要按身份摘干净）
+    n_forms, n_lists, n_datasets = len(proj.forms), len(proj.lists), len(proj.datasets)
+    link_target = ctx.link_target
+    link_decisions = ctx.link_decisions
+    notices = ctx.notices
     # 这次要不要**按目标**补链接字段（有目标 + 决策没说关）。
     # 只有这种情况才把预览回传的那条「XX选择」从循环里摘出去：
     # 它要按 sn = max+1 的口径重新注入，不能顺着数组顺序占掉 sn=1。
     inject_link = (link_target is not None
                    and _ai_should_link(link_decisions, data["code"]))
     # 预览回传的「XX选择」字段（可能没有）：显示名要保住（用户/AI 改过）
-    payload_fields = data.get("fields") or []
     link_payload = next(
         (f for f in payload_fields if f.get("isLink")), None)
     link_payload_code = str((link_payload or {}).get("code") or "")
@@ -2680,6 +3005,8 @@ def ai_apply_bo(payload: dict, relations_header: str | None = None,
         except Exception:            # noqa: BLE001 —— 日志坏了不许影响出 Excel
             pass
     src_cfgs = _source_configs(data.get("fields") or [])
+    # 这张表的字段级值来源配置挂到 ctx 上：表单段的联动映射从这里取
+    ctx.src_cfgs = src_cfgs
 
     # ---- 表单：优先用 AI 设计好的布局
     # 有效字段集合要在表单/列表两段之前算好：
@@ -2688,7 +3015,7 @@ def ai_apply_bo(payload: dict, relations_header: str | None = None,
     valid = {f.code for f in bo.fields}
     CONTAINERS = {"grid", "grid_layout", "tabs", "card", "tablelayout", "label", "attachment"}
 
-    form_data = payload.get("form")
+    form_data = item.get("form")
     if form_data and form_data.get("fields"):
         form = Form(
             key=form_data.get("key") or f"create_{bo.code}",
@@ -2809,7 +3136,7 @@ def ai_apply_bo(payload: dict, relations_header: str | None = None,
                 bo, FORM_DETAIL, _replace(_base, fields=[]), group_src=_base))
 
     # ---- 列表：优先用 AI 配的列和视图
-    list_data = payload.get("list")
+    list_data = item.get("list")
     if list_data and list_data.get("columns"):
         cols = [c.get("code") if isinstance(c, dict) else str(c)
                 for c in list_data["columns"]]
@@ -2843,6 +3170,277 @@ def ai_apply_bo(payload: dict, relations_header: str | None = None,
             columns=[f.code for f in bo.fields if f.type_new not in ("clob", "attachment")][:6],
         ))
 
+    ctx.applied.append({
+        "sheet": str(item.get("sheet") or ""),
+        "bo": bo,
+        "forms": list(proj.forms[n_forms:]),
+        "lists": list(proj.lists[n_lists:]),
+        "datasets": list(proj.datasets[n_datasets:]),
+    })
+    return bo
+
+
+def _rename_form_key(proj, form, new_key: str) -> None:
+    """改表单 key 时必须把**所有以它为外键的引用**一起改掉。
+
+    控件、隐藏规则、表单脚本都按 form_key 挂在表单上；只改 ``form.key`` 会让
+    这张表单在 Excel 里变成「控件找不到表单」，出包直接报错。
+    """
+    old = form.key
+    form.key = new_key
+    for ff in form.fields:
+        ff.form_key = new_key
+    for rule in form.hide_rules:
+        rule.form_key = new_key
+    if old in proj.form_scripts:
+        proj.form_scripts[new_key] = proj.form_scripts.pop(old)
+
+
+def _precheck_batch(proj, applied: list[dict]) -> tuple[list[dict], list[str]]:
+    """合并 N 个对象**之前**的预检，返回 ``(skipped, notices)``。
+
+    为什么必须预检：validate 里「表单key 重复 / 列表key 重复 / 数据集key 重复 /
+    对象编码重复」都是 error，builder._check_template_keys 直接 raise ValueError
+    ——不预检就是「整批出不来」，用户只看到一句报错，不知道该改哪张表。
+
+    处理口径（主理人拍板，决策 2）：
+      - 批内对象编码重复 → **剔除后者**、指明与哪一张撞，其余继续（不整批 400）；
+      - 对象 0 字段 → 剔除；
+      - 表单 / 列表 / 数据集 key 撞车 → 后者加 ``_{对象编码}`` 后缀并提示；
+      - 预检后仍无法消解 → 抛 ValueError，**绝不静默覆盖**。
+    """
+    skipped: list[dict] = []
+    notices: list[str] = []
+
+    # ① 先归一化派生 key：用户在前端改过对象编码后重新合并时，表单/列表 key
+    #    可能还带着旧编码，不归一就会在下面的冲突检查里被误判成撞车。
+    from .builder import normalize_derived_keys
+    notices.extend(normalize_derived_keys(proj))
+
+    def _label(entry) -> str:
+        if not entry:
+            return "另一张表"
+        return (entry.get("sheet") or getattr(entry.get("bo"), "name", "")
+                or "另一张表")
+
+    # ② 对象级：编码重复 / 缺编码 / 0 字段 → 剔除
+    keep: list[dict] = []
+    first_of: dict[str, dict] = {}
+    for entry in applied:
+        bo = entry["bo"]
+        code = (bo.code or "").strip()
+        if not code:
+            skipped.append({"sheet": _label(entry), "reason": "缺少对象编码"})
+            continue
+        if code in first_of:
+            other = first_of[code]
+            skipped.append({
+                "sheet": _label(entry),
+                "reason": f"对象编码 {code} 与「{_label(other)}」重复，已跳过这一张",
+            })
+            continue
+        if not bo.fields:
+            skipped.append({"sheet": _label(entry),
+                            "reason": f"对象 {code} 没有字段，已跳过这一张"})
+            continue
+        first_of[code] = entry
+        keep.append(entry)
+
+    if len(keep) != len(applied):
+        # 按**身份**摘干净：按 bo_code 反查会漏掉值来源那种没有 bo_code 的数据集
+        keep_bo = {id(e["bo"]) for e in keep}
+        keep_form = {id(f) for e in keep for f in e["forms"]}
+        keep_list = {id(x) for e in keep for x in e["lists"]}
+        keep_ds = {id(d) for e in keep for d in e["datasets"]}
+        proj.bos = [b for b in proj.bos if id(b) in keep_bo]
+        proj.forms = [f for f in proj.forms if id(f) in keep_form]
+        proj.lists = [x for x in proj.lists if id(x) in keep_list]
+        proj.datasets = [d for d in proj.datasets if id(d) in keep_ds]
+        alive = {f.key for f in proj.forms}
+        proj.form_scripts = {k: v for k, v in proj.form_scripts.items() if k in alive}
+
+    owner: dict[int, dict] = {}
+    for e in keep:
+        for f in e["forms"]:
+            owner[id(f)] = e
+        for x in e["lists"]:
+            owner[id(x)] = e
+        for d in e["datasets"]:
+            owner[id(d)] = e
+
+    def _suffixed(base: str, code: str, taken) -> str:
+        cand = f"{base}_{code}"
+        n = 2
+        while cand in taken:
+            cand = f"{base}_{code}_{n}"
+            n += 1
+        return cand
+
+    # ② 表单 key 撞车 → 后者加对象编码后缀
+    taken_form: dict[str, dict] = {}
+    for f in proj.forms:
+        key = f.key or ""
+        if key in taken_form:
+            e = owner.get(id(f))
+            code = (e["bo"].code if e else "x")
+            new_key = _suffixed(key, code, taken_form)
+            _rename_form_key(proj, f, new_key)
+            notices.append(f"表单 key「{key}」与「{_label(taken_form[key])}」撞车，"
+                           f"已改成 {new_key}")
+            key = new_key
+        taken_form[key] = owner.get(id(f))
+
+    # ③ 列表 key 撞车
+    taken_list: dict[str, dict] = {}
+    for x in proj.lists:
+        key = x.key or ""
+        if key in taken_list:
+            e = owner.get(id(x))
+            code = (e["bo"].code if e else "x")
+            new_key = _suffixed(key, code, taken_list)
+            x.key = new_key
+            notices.append(f"列表 key「{key}」与「{_label(taken_list[key])}」撞车，"
+                           f"已改成 {new_key}")
+            key = new_key
+        taken_list[key] = owner.get(id(x))
+
+    # ④ 数据集 / 值来源 key 撞车
+    taken_ds: dict[str, dict] = {}
+    for d in proj.datasets:
+        key = d.key or ""
+        if key in taken_ds:
+            e = owner.get(id(d))
+            code = (e["bo"].code if e else "x")
+            new_key = _suffixed(key, code, taken_ds)
+            d.key = new_key
+            notices.append(f"数据集 key「{key}」与「{_label(taken_ds[key])}」撞车，"
+                           f"已改成 {new_key}")
+            key = new_key
+        taken_ds[key] = owner.get(id(d))
+
+    # ⑤ 兜底：预检后仍重复 → 宁可 400 也不静默覆盖
+    for label, keys in (("对象编码", [b.code for b in proj.bos]),
+                        ("表单 key", [f.key for f in proj.forms]),
+                        ("列表 key", [x.key for x in proj.lists]),
+                        ("数据集 key", [d.key for d in proj.datasets])):
+        dupes = sorted({k for k in keys if keys.count(k) > 1})
+        if dupes:
+            raise ValueError(f"合并前预检没能消解{label}重复：" + "、".join(dupes))
+    return skipped, notices
+
+
+def ai_apply_bo(payload: dict, relations_header: str | None = None,
+                notices: list[str] | None = None,
+                projlink_header: str | None = None,
+                probe: dict | None = None,
+                result: dict | None = None) -> tuple[bytes, str]:
+    """把 AI 生成的「对象 + 表单 + 列表」落成一份 Excel。
+
+    前端会把 /api/ai/bo 的完整结果回传（含 form/list），
+    这样用户看到的预览和下载到的 Excel 是同一份东西。
+    没带 form/list 时（旧调用）退回默认布局，保证还能用。
+    relations_header：用户在确认区做的关系决定，写进这份 Excel 的父子三列。
+    projlink_header：X-Project-Link（与 /api/parse 同一套）。这份 Excel 必须自己
+    带上「关联项目 = 是」+ 链接字段，原因有两层：
+      ① 用户下载后可能**线下改完再拖回来**，那时前端还会带一次头，能补救；
+      ② 但用户也可能拿着它去出包/给实施，这份 Excel 就是唯一的底稿——里面若
+         没有该字段、「关联项目」写着「否」，builder.ensure_project_links 连门
+         都不会进，字段就永久丢了（而且重新上传也补不回来）。
+    没带头时兜底：预览回传的字段里带 isLink 的，照样保留并置「关联项目=是」
+    （用户勾过、前端漏带头时不能把字段吃掉）。
+    notices：出参（可选）。值来源配置的提示（例如「你把返回列全取消了，
+    已按只返回主键/名称生成」）需要有人能看见——本函数的返回是一份二进制
+    xlsx，HTTP 那条路没有提示通道；调用方传一个 list 进来就能拿到，
+    同时这些行也会写进 app 日志，方便实施事后核对。
+
+    批量：payload 带 ``items``（``[{sheet, bo, form, list, valueSources}]``）时
+    以它为准，顶层 bo/form/list 忽略；**不带 items → 走老形状，产物逐字节不变**。
+    result：出参（可选），批量时把 ``notices`` / ``skipped`` 交给调用方
+    （走 X-Apply-Notices / X-Apply-Skipped 响应头）；单张老路两个键都是空列表。
+    """
+    raw_items = payload.get("items")
+    batch = isinstance(raw_items, list)
+    if batch:
+        items = [it for it in raw_items if isinstance(it, dict)]
+    else:
+        items = [{"sheet": "", "bo": payload.get("bo"), "form": payload.get("form"),
+                  "list": payload.get("list")}]
+
+    if not batch:
+        data = payload.get("bo") or {}
+        if not data.get("code"):
+            raise ValueError("缺少对象信息")
+
+        # 导出前的最后一道闸（2026-11-26 用户要求）：生成/微调时没连库拦不住，
+        # 预览停留期间库里也可能被人建了同名对象。撞了就拒绝导出，别让一份
+        # 必撞库的 Excel 流出去。存量包修订不经过这条链路。
+        hit = objects.code_taken(str(data["code"]))
+        if hit:
+            raise ValueError(objects.code_conflict_message(hit))
+
+    proj = Project()
+    demo = demo_project()
+    proj.tenant_id = demo.tenant_id
+    proj.file_prefix = demo.file_prefix
+    proj.module_id = demo.module_id
+    proj.type_id = demo.type_id
+
+    # 关联业务对象：目标先解析（解析不了就别生成半份 Excel）
+    link_target, link_decisions = _ai_link_target(projlink_header)
+    proj.link_target = link_target
+
+    batch_notices: list[str] = []
+    ctx = _ApplyCtx(link_target, link_decisions,
+                    batch_notices if batch else notices)
+    skipped: list[dict] = []
+    for item in items:
+        data = item.get("bo") or {}
+        code = str(data.get("code") or "").strip()
+        if not code:
+            if not batch:
+                raise ValueError("缺少对象信息")
+            skipped.append({"sheet": str(item.get("sheet") or ""),
+                            "reason": "缺少对象编码，已跳过这一张"})
+            continue
+        if batch:
+            # 批量：撞库按**单张失败**处理（其余继续），不整批 400——
+            # 26 张表里有一张撞库，不该让另外 25 张白跑。
+            hit = objects.code_taken(code)
+            if hit:
+                skipped.append({"sheet": str(item.get("sheet") or ""),
+                                "reason": objects.code_conflict_message(hit)})
+                continue
+        _apply_ai_item(proj, item, ctx)
+
+    if batch:
+        if not proj.bos:
+            raise ValueError(skipped[0]["reason"] if skipped else "缺少对象信息")
+        more_skipped, pre_notices = _precheck_batch(proj, ctx.applied)
+        skipped.extend(more_skipped)
+        batch_notices.extend(pre_notices)
+        if not proj.bos:
+            raise ValueError(skipped[0]["reason"] if skipped else "没有可合并的对象")
+        # 字典 key 撞车：批内**跨对象共享** used（单张路径不动，老行为不变）
+        batch_notices.extend(ai_sheet.avoid_dict_key_clash_batch(proj.bos))
+        if notices is not None:
+            notices.extend(batch_notices)
+        # 提示与被跳过的表不能只活在响应头里：落日志，事后能对得上
+        try:
+            from . import applog
+            log = applog.get("pp6kit.ai")
+            for line in batch_notices:
+                log.info("%s", line)
+            for it in skipped:
+                log.info("跳过「%s」：%s", it.get("sheet", ""), it.get("reason", ""))
+        except Exception:            # noqa: BLE001 —— 日志坏了不许影响出 Excel
+            pass
+        if result is not None:
+            result["notices"] = batch_notices
+            result["skipped"] = skipped
+    elif result is not None:
+        result["notices"] = []
+        result["skipped"] = []
+
     # 用户在确认区做的关系决定，写进这份 Excel（不覆盖已有显式值之外的东西）
     if relations_header:
         from . import relations as _relations
@@ -2853,23 +3451,81 @@ def ai_apply_bo(payload: dict, relations_header: str | None = None,
     # 值来源清单（用户关掉的 / 自己加的）：只在这一层做，因为它必须看到**完整**
     # 的 proj（对象 + 表单控件 + 字段级值来源配置）才能算准 key 与引用关系。
     # 名单为空（老会话没打开过「值来源」页签）→ 一行都不碰，产物与改造前一致。
-    vs_items = payload.get("valueSources")
-    if vs_items is not None:
+    if batch:
+        vs_lists = [it.get("valueSources") for it in items
+                    if it.get("valueSources") is not None]
+    else:
+        vs_one = payload.get("valueSources")
+        vs_lists = [vs_one] if vs_one is not None else []
+    for vs_items in vs_lists:
         vs_notices = _apply_value_sources(proj, vs_items)
-        if notices is not None:
-            notices.extend(vs_notices)
+        if ctx.notices is not None:
+            ctx.notices.extend(vs_notices)
 
     if probe is not None:
         # 只给 /api/ai/values 用：把构造好的 proj 交出去，不落 Excel。
         # 返回空 bytes 而不是 None，是为了不破坏现有调用方对 tuple 的解包。
         probe["proj"] = proj
-        probe["bo"] = bo
+        probe["bo"] = ctx.applied[0]["bo"] if ctx.applied else None
         return b"", ""
 
     wb = build_workbook(proj)
     buf = io.BytesIO()
     wb.save(buf)
-    return buf.getvalue(), f"PP6-{bo.name}.xlsx"
+    if batch and len(proj.bos) >= 2:
+        # N≥2 才换名字：N=1 仍是 PP6-{对象名}.xlsx（逐字不变）
+        from .builder import safe_filename
+        # 只到日期：沿用项目既有「业务名-内容-日期」命名族，26 个对象名
+        # 拼成 200 字的文件名谁也认不出来。
+        stamp = datetime.now().strftime("%Y%m%d")
+        name = safe_filename(f"PP6-批量{len(proj.bos)}个对象-{stamp}") + ".xlsx"
+    else:
+        name = f"PP6-{proj.bos[0].name}.xlsx"
+    return buf.getvalue(), name
+
+
+def ai_sheet_list(data: bytes) -> dict:
+    """整本工作簿的表清单（**零模型调用**，只解析不出概要）。
+
+    批量分析的表清单面板一次拿全 26 张表；之后每张表的分析请求命中同一个
+    进程内解析缓存（ai_sheet._parse_workbook），不会 26×26 次重解析。
+
+    notices 这里返回**全部 sheet** 的读表提示（清单页要能标出哪张表被截断）；
+    单张分析（/api/ai/sheet）仍只返回被选中那张的提示（不变）。
+    """
+    import time as _time
+
+    if not data:
+        raise ValueError("没收到文件")
+    t0 = _time.time()
+    got = ai_sheet.inventory(data)
+    return {"ok": True, **got, "seconds": round(_time.time() - t0, 2)}
+
+
+def ai_relations_batch(payload: dict) -> dict:
+    """批量场景的关系识别（P1-4）。
+
+    复用**已存在**的 ``ai_apply_bo(probe=...)`` 拿完整 proj（不落 Excel），
+    再跑 ``relations.analyze`` —— proj 里有本批次全部对象，所以「对象 A 的字段
+    指向本批次对象 B」会被识别成关联对象，而不是「对象库中不存在」。
+    单张路径不变（ai_from_sheet 里仍是单 bo 的 _rel_proj）。
+    """
+    from . import relations as _relations
+
+    items = payload.get("items")
+    if not isinstance(items, list) or not items:
+        raise ValueError("缺少对象信息")
+    probe: dict = {}
+    ai_apply_bo({"items": items}, probe=probe)
+    proj = probe.get("proj")
+    if proj is None:
+        raise ValueError("缺少对象信息")
+    try:
+        relationships = _relations.analyze(proj)
+    except Exception:
+        relationships = {"status": "unavailable", "notice": "关系识别失败",
+                         "parentOptions": [], "items": []}
+    return {"ok": True, "relationships": relationships}
 
 
 def nlq_test() -> dict:
@@ -4112,14 +4768,27 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(self._safe_parse(pl_header))
             elif self.path.startswith("/api/environments/"):
                 self._json(environments.update(self.path.rsplit("/", 1)[-1], json.loads(self._body())))
+            elif self.path.split("?")[0] == "/api/build/preflight":
+                # 护栏 B 的**主通道**：出包前把悬空引用提示以 JSON 交给前端。
+                # 不出包、不落 history、**不跑 validate**（护栏 C 的 n/m 前端自己算）。
+                self._json(build_preflight(
+                    self._body(),
+                    _relations_header(self.headers),
+                    _object_scope(self.headers),
+                    _projlink_header(self.headers),
+                    _workflow_all(self.headers),
+                    _objects_header(self.headers)))
             elif self.path == "/api/build":
                 environment = environments.snapshot(self.headers.get("X-Environment-Id"))
                 source = self._body()
+                scope_out: dict = {}
                 body, name = build_zip(source, _codes(self.headers),
                                        _relations_header(self.headers),
                                        _object_scope(self.headers),
                                        _projlink_header(self.headers),
-                                       _workflow_all(self.headers))
+                                       _workflow_all(self.headers),
+                                       _objects_header(self.headers),
+                                       result=scope_out)
                 # X-Build-Report 的数据从「返回的 zip 字节」实测读取，不是推测；
                 # build_zip() 本身一行未动，blob / X-Filename / Content-* 全不变。
                 extra = None
@@ -4153,10 +4822,32 @@ class Handler(BaseHTTPRequestHandler):
                     extra = None                  # 头是纯附加，任何异常都不阻断下载
                 from . import history
                 extra = extra or {}
+                # 护栏 B/C 的**兜底通道**：zip comment 会被 512 字符截断，
+                # 所以同一份提示再走一个不受截断的响应头（_header_json base64，
+                # 前端用 decodeHeaderJson 解码）。逐级降级：先砍明细，再只留计数。
+                try:
+                    if scope_out.get("notices") or scope_out.get("scopeNote"):
+                        payload = {
+                            "notices": list(scope_out.get("notices") or []),
+                            "scopeNote": scope_out.get("scopeNote") or "",
+                            "filterLine": scope_out.get("filterLine") or "",
+                        }
+                        if len(_header_json(payload)) > _ZIP_HEADER_LIMIT:
+                            payload["notices"] = payload["notices"][:10]
+                            payload["truncated"] = True
+                            payload["noticeTotal"] = len(scope_out.get("notices") or [])
+                        if len(_header_json(payload)) > _ZIP_HEADER_LIMIT:
+                            payload = {"noticeTotal": len(scope_out.get("notices") or []),
+                                       "scopeNote": payload["scopeNote"],
+                                       "summaryOnly": True}
+                        extra["X-Scope-Notices"] = _header_json(payload)
+                except Exception:
+                    pass                      # 头是纯附加，任何异常都不阻断下载
                 try:
                     params = {k: self.headers.get(k) for k in (
                         "X-Modules", "X-Relations", "X-Object-Scope",
-                        "X-Project-Link", "X-Workflow-All") if self.headers.get(k) is not None}
+                        "X-Project-Link", "X-Workflow-All", "X-Objects")
+                        if self.headers.get(k) is not None}
                     extra["X-History-Id"] = history.save(source, body, name, params, _zip_report(body), environment)
                 except Exception as exc:
                     diagnostics.failure("history-save", exc)
@@ -4349,6 +5040,14 @@ class Handler(BaseHTTPRequestHandler):
                                                 link_decisions=link_decisions))
                 except Exception as exc:
                     self._json({"ok": False, "error": str(exc)}, 400)
+            elif self.path.split("?")[0] == "/api/ai/sheet/list":
+                # 必须**写在** startswith("/api/ai/sheet") 之前，否则被它吞掉。
+                # 零模型调用：只出整本工作簿的表清单（批量分析的表清单面板靠它）。
+                self._json(ai_sheet_list(self._body()))
+            elif self.path == "/api/ai/relations/batch":
+                # 批量关系识别（P1-4）：proj 里有本批次全部对象，同批互相引用
+                # 才会被识别成关联对象，而不是「对象库中不存在」。
+                self._json(ai_relations_batch(json.loads(self._body())))
             elif self.path.startswith("/api/ai/sheet"):
                 # 文件走二进制 body，补充说明放 query（文件名可能是中文，不用它）
                 from urllib.parse import parse_qs, urlparse
@@ -4357,9 +5056,14 @@ class Handler(BaseHTTPRequestHandler):
                 sheet = (qs.get("sheet") or [""])[0]
                 with_form = (qs.get("form") or ["1"])[0] != "0"
                 with_list = (qs.get("list") or ["1"])[0] != "0"
+                # 批量调用才带：撞库时返回 payload（200 + ok:false + conflict:true），
+                # 用户改编码后不必重跑模型。不带 = 老行为 400，逐字不变。
+                keep = (qs.get("keepOnConflict") or [""])[0].strip().lower() in (
+                    "1", "true", "yes", "on")
                 self._json(ai_from_sheet(self._body(), hint=hint, sheet=sheet,
                                          with_form=with_form, with_list=with_list,
-                                         projlink_header=_projlink_header(self.headers)))
+                                         projlink_header=_projlink_header(self.headers),
+                                         keep_on_conflict=keep))
             elif self.path == "/api/ai/patch-fields":
                 # 存量包修订的对话：只动「本次草稿」，包里已有字段由服务端强制拦住
                 from . import ai_patch
@@ -4371,11 +5075,25 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == "/api/ai/bo/apply":
                 # 这条以前只收 X-Relations：导出的 Excel 因此永远写着「关联项目=否」，
                 # 用户拿它回头出包时 ensure_project_links 不补字段（2026-11-21 报的坑）。
+                out: dict = {}
                 body, name = ai_apply_bo(json.loads(self._body()),
                                          _relations_header(self.headers),
-                                         projlink_header=_projlink_header(self.headers))
+                                         projlink_header=_projlink_header(self.headers),
+                                         result=out)
+                # 提示通道：响应是二进制 xlsx，HTTP 这条路没有提示位。
+                # 编码口径**必须**用既有的 _header_json()（base64 of UTF-8 JSON），
+                # 前端用既有的 decodeHeaderJson() 解码（_header_json 的原注释写死了
+                # 两条禁令：严禁 JSON.parse(atob(raw))、不得与 X-Filename 的
+                # quote()/decodeURIComponent() 混用）。自己发明 percent-encoding
+                # 会让前端解码失败、提示全部静默丢。
+                extra: dict = {}
+                if out.get("notices"):
+                    extra["X-Apply-Notices"] = _header_json(out["notices"])
+                if out.get("skipped"):
+                    extra["X-Apply-Skipped"] = _header_json(out["skipped"])
                 self._send(200, body,
-                           "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", name)
+                           "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                           name, extra=extra or None)
             elif self.path.startswith("/api/import/") and self.command == "POST":
                 code = self.path[len("/api/import/"):].split("?")[0]
                 # 与 build / confirmed-excel 同一个决策头：模块行上的「导入」

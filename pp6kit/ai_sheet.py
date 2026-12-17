@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import re
@@ -1342,23 +1343,27 @@ def _table_from_grid(grid: list[list[str]]) -> dict | None:
             "rowCount": max(0, len(grid) - best - 1)}
 
 
-def summarize(data: bytes, only: str | None = None) -> dict:
-    """把 Excel 压成概要。
+# 批量分析时同一个文件会被读 N 次（26 张表 → 26 次请求）。
+# 解析是纯函数（data 字节 → parsed / inventory / notices），缓存不改变任何输出，
+# 只是省掉 25 次整本重解析。上限 2 份：一份正在分析、一份刚换的新文件。
+_PARSE_CACHE: dict[str, dict] = {}
+_PARSE_CACHE_MAX = 2
 
-    两类表分开处理：
-    - 数据表：表头 + 样例值（原来的路）
-    - 表单规格：`标签 | 【控件类型】说明`，直接拆出字段（新增）
 
-    还有第三种：「字段 | 字段类型」的字段清单表（无【】标记，每行一个字段、
-    说明是自然语言），也按表单规格处理——见 _fieldlist_from_grid。
+def _parse_workbook(data: bytes) -> dict:
+    """把整本工作簿解析一遍，结果按 ``sha1(data)`` 缓存（最多留 2 份）。
 
-    第四种：「条目序号 | 待填写条目 | 功能设置 | 选项」的条目清单型规格表，
-    同样每行一个字段——见 _itemlist_from_grid。
-
-    传 only 只分析指定那张（26 张表单的表，一次只生成一个对象才合理）。
+    缓存的是**解析结果**（inventory / parsed / 每张表的读表提示 / 跨表重复字段），
+    不含任何与「选哪张表」有关的判断——那个判断留在 summarize() 里，
+    所以同一份 data 连续调两次 summarize()（第二次命中缓存）输出必须完全相同，
+    且 only=A 与 only=B 两次调用互不污染。
     """
+    key = hashlib.sha1(data).hexdigest()
+    hit = _PARSE_CACHE.get(key)
+    if hit is not None:
+        return hit
+
     wb = load_workbook(io.BytesIO(data), data_only=True, read_only=True)
-    pool = objects.catalog()
     inventory: list[dict] = []
     parsed: list[dict] = []
 
@@ -1415,6 +1420,44 @@ def summarize(data: bytes, only: str | None = None) -> dict:
             parsed.append({"name": ws.title, **got})
     wb.close()
 
+    got_all = {
+        "inventory": inventory,
+        "parsed": parsed,
+        "sheet_notices": sheet_notices,
+        # 跨 sheet 的疑似重复字段：本来就对**全部 parsed** 算，不受 only 影响，
+        # 放进缓存让清单接口与分析接口拿到同一份（纯函数，结果一致）。
+        "crossDupes": cross_sheet_dupes(parsed),
+    }
+    if len(_PARSE_CACHE) >= _PARSE_CACHE_MAX:
+        _PARSE_CACHE.pop(next(iter(_PARSE_CACHE)))
+    _PARSE_CACHE[key] = got_all
+    return got_all
+
+
+def summarize(data: bytes, only: str | None = None) -> dict:
+    """把 Excel 压成概要。
+
+    两类表分开处理：
+    - 数据表：表头 + 样例值（原来的路）
+    - 表单规格：`标签 | 【控件类型】说明`，直接拆出字段（新增）
+
+    还有第三种：「字段 | 字段类型」的字段清单表（无【】标记，每行一个字段、
+    说明是自然语言），也按表单规格处理——见 _fieldlist_from_grid。
+
+    第四种：「条目序号 | 待填写条目 | 功能设置 | 选项」的条目清单型规格表，
+    同样每行一个字段——见 _itemlist_from_grid。
+
+    传 only 只分析指定那张（26 张表单的表，一次只生成一个对象才合理）。
+
+    解析走 _parse_workbook() 的进程内缓存；本函数只做「选哪张 + 提示过滤」，
+    输出与改造前逐字一致。
+    """
+    pool = objects.catalog()
+    got = _parse_workbook(data)
+    inventory: list[dict] = got["inventory"]
+    parsed: list[dict] = got["parsed"]
+    sheet_notices: dict[str, list[str]] = got["sheet_notices"]
+
     if only:
         picked = [p for p in parsed if p["name"] == only] or parsed[:1]
     else:
@@ -1429,7 +1472,33 @@ def summarize(data: bytes, only: str | None = None) -> dict:
             # 读表阶段的提示（截断 / 混合表下半部分被忽略），绝不允许静默丢数据
             "notices": notices,
             # 跨 sheet 的疑似重复字段：一次只分析一张表时，靠这个提醒
-            "crossDupes": cross_sheet_dupes(parsed)}
+            "crossDupes": got["crossDupes"]}
+
+
+def inventory(data: bytes) -> dict:
+    """整本工作簿的表清单（**零模型调用**，只解析不出概要）。
+
+    批量分析的表清单面板靠它一次拿全：26 张表只解析一遍，
+    之后每张表的分析请求命中同一个解析缓存。
+
+    与 summarize() 的两处刻意差别：
+    - 不做 pick：没有「选哪张」的概念，inventory 就是全部表；
+    - notices 返回**全部 sheet** 的读表提示（清单页要能标出哪张表被截断），
+      单张分析仍只返回被选中那张的提示（不变）。
+    """
+    got = _parse_workbook(data)
+    inv: list[dict] = got["inventory"]
+    sheet_notices: dict[str, list[str]] = got["sheet_notices"]
+    # 按工作簿顺序收集，保证同一份文件两次调用顺序一致
+    all_notices = [n for it in inv for n in sheet_notices.get(it["name"], [])]
+    return {
+        "inventory": inv,
+        "sheetCount": len(inv),
+        # 空表不进清单（fieldCount = 0），但必须告诉用户「另有 k 张空表未列出」
+        "emptyCount": sum(1 for it in inv if not it.get("fieldCount")),
+        "crossDupes": got["crossDupes"],
+        "notices": all_notices,
+    }
 
 
 # 候选值里「疑似粘连」的提示：解析层不猜切分，只提示模型/用户核对。
@@ -1569,6 +1638,43 @@ def _avoid_dict_key_clash(bo) -> list[str]:
                 f"（避免和已有字典共用）")
             key = new_key
         used.add(key)
+    return notices
+
+
+def avoid_dict_key_clash_batch(bos) -> list[str]:
+    """合并 N 个对象时的字典 key 防撞：**跨对象共享**同一份 ``used``。
+
+    与单张路径的 ``_avoid_dict_key_clash`` 判据完全一致（库内已有字典 + 本批
+    已用过的 key 都算撞车），只是 ``used`` 不再每张表重置——对象 A 改名出来的
+    key 会被对象 B 看见，批内两个对象不会建出同一份字典。
+
+    单张路径**一行不动**：老行为逐字不变，合并阶段才对 ``proj.bos`` 调一次本函数。
+    """
+    from . import objects as _objects
+
+    existing = _objects.dics()
+    if not existing:
+        return []
+
+    notices: list[str] = []
+    used: set[str] = set()
+    for bo in bos:
+        for f in bo.fields:
+            if f.type_new != "dic" or not f.choices:
+                continue
+            key = f.dict_key()
+            if key in existing or key in used:
+                new_key = f"{bo.code}_{key}"
+                n = 2
+                while new_key in existing or new_key in used:
+                    new_key = f"{bo.code}_{key}{n}"
+                    n += 1
+                f.object_type = new_key
+                notices.append(
+                    f"字段「{f.name}」字典 key {key} 系统里已存在，改用 {new_key} 另建一份"
+                    f"（避免和已有字典共用）")
+                key = new_key
+            used.add(key)
     return notices
 
 

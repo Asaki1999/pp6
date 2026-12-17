@@ -756,23 +756,19 @@ def _deliver(res: BuildResult, out: Path, prefix: str, codes: list[str],
         ))
 
 
-def slice_by_mode(project: Project, flow: bool) -> Project:
-    """按对象「选择模式」切一刀：``flow=True`` 只留流程对象，``False`` 只留普通对象。
-
-    为什么要切：流程对象在系统里是流程模式（bo XML 的 ``mode="workflow"``），
-    要和流程定义配套导入，所以走独立的一包；同步包里只放普通对象。
-    切完两边各自跑同一套 ``build()``，比在 build 内部到处加分支干净。
+def _slice_project(project: Project, keep: list) -> Project:
+    """``slice_by_mode`` 与 ``slice_by_objects`` 共用的连带规则（纯提取，行为不变）。
 
     连带规则（少带一样导入端就会报「找不到对象」）：
       - 表单、列表按 ``bo_code`` 跟着对象走；
       - 数据集没有 bo_code，按 ``from_table`` 对对象的编码或物理表名；
-      - 流程定义只留在流程那一侧，普通对象不该带流程；
+      - 流程定义按 ``bo_code`` 跟着对象走（**注意**：``slice_by_mode`` 的
+        「普通侧不带流程」语义不在这里，见 slice_by_mode 里那一行覆盖）；
       - 表单脚本按表单 key 过滤。
 
     返回浅拷贝：Bo/Form 实例是共享的，build() 里对对象的修补（补 tbl_name、
     补 options）对原 Project 同样可见——同一份 Excel 连续出两个包时不用重读。
     """
-    keep = [b for b in project.bos if bool(b.flow_driven) is bool(flow)]
     codes = {b.code for b in keep}
     tables = {(b.tbl_name or "").lower() for b in keep if b.tbl_name}
 
@@ -786,8 +782,138 @@ def slice_by_mode(project: Project, flow: bool) -> Project:
         # from_table 在 Excel 里可能填编码、在原生包里是物理表名，两种都认
         if (d.from_table or "").lower() in tables or (d.from_table or "") in codes
     ]
-    out.workflows = [w for w in project.workflows if w.bo_code in codes] if flow else []
+    out.workflows = [w for w in project.workflows if w.bo_code in codes]
     out.form_scripts = {k: v for k, v in project.form_scripts.items() if k in form_keys}
+    return out
+
+
+def slice_by_mode(project: Project, flow: bool) -> Project:
+    """按对象「选择模式」切一刀：``flow=True`` 只留流程对象，``False`` 只留普通对象。
+
+    为什么要切：流程对象在系统里是流程模式（bo XML 的 ``mode="workflow"``），
+    要和流程定义配套导入，所以走独立的一包；同步包里只放普通对象。
+    切完两边各自跑同一套 ``build()``，比在 build 内部到处加分支干净。
+
+    连带规则与 ``slice_by_objects`` 共用（见 ``_slice_project``），**只有一处例外**：
+    普通侧（``flow=False``）一律不带流程定义——这一行必须留在本函数里覆盖，
+    不能被公共函数「按 codes 过滤」的口径吃掉（回归用例 BLD27 专门锁这一点）。
+    """
+    keep = [b for b in project.bos if bool(b.flow_driven) is bool(flow)]
+    out = _slice_project(project, keep)
+    codes = {b.code for b in keep}
+    out.workflows = [w for w in project.workflows if w.bo_code in codes] if flow else []
+    return out
+
+
+def slice_by_objects(project: Project, codes: list[str]) -> Project:
+    """按对象编码切一刀：只留这些对象及其表单/列表/数据集/流程/表单脚本。
+
+    与 ``slice_by_mode`` 的差别只有「keep 怎么算」；连带规则完全共用
+    （``_slice_project``），少带一样导入端就会报「找不到对象」。
+
+    编码不在本份 Excel 里 → 抛 ValueError（**不静默丢**：用户勾了 3 个却只出
+    2 个，界面和包里都看不出来是最难查的那种问题）。
+    保持 Excel 原始顺序：包内条目编号跟着对象顺序走，用户对得上。
+    """
+    want = {str(c).strip() for c in codes if str(c).strip()}
+    have = {b.code for b in project.bos}
+    missing = sorted(want - have)
+    if missing:
+        raise ValueError("这份 Excel 里没有这些对象：" + "、".join(missing))
+    keep = [b for b in project.bos if b.code in want]
+    return _slice_project(project, keep)
+
+
+def dangling_object_refs(project: Project, dropped_codes) -> list[dict]:
+    """切片**前**扫一遍：哪些引用指向了「本批次内存在但未勾选」的对象。
+
+    为什么必须在切片前扫：``_slice_project`` 会把 ``from_table`` 指向被切对象的
+    数据集**静默过滤掉**，切完就什么都看不见了（那才是真正的静默丢）。
+
+    返回的每一项是 ``{"kind","owner","label","target","targetName","field","before","text"}``。
+    ``field`` / ``before`` 只对 object 字段有值：调用方在切片 + 归一之后比对
+    ``field.object_type`` 与 ``before``——未变 = 导入后空下拉框；变了 = 被系统
+    对象吸走，**必须说出来**（``objects.resolve`` 第 3 步是包含匹配，
+    切片后 dropped 不在 pool，raw 可能被误吸到别的系统对象上）。
+
+    覆盖五类引用：
+      1. 字段 ``type_new == "object"`` 且 ``object_type`` ∈ dropped
+      2. ``bo.parent_obj`` ∈ dropped
+      3. 表单控件 ``value_source`` ∈ dropped
+      4. 数据集 ``from_table`` ∈ dropped（对象编码与物理表名两种写法都认）
+      5. 值来源 ``datasetKey`` 指向被切掉的数据集
+    """
+    dropped = {str(c).strip() for c in dropped_codes if str(c).strip()}
+    if not dropped:
+        return []
+    by_code = {b.code: b for b in project.bos if b.code in dropped}
+    by_table = {(b.tbl_name or "").lower(): b for b in project.bos
+                if b.code in dropped and b.tbl_name}
+    by_name = {(b.name or "").strip(): b for b in project.bos if b.code in dropped}
+
+    def _hit(raw):
+        raw = (raw or "").strip()
+        if not raw:
+            return None
+        return by_code.get(raw) or by_table.get(raw.lower()) or by_name.get(raw)
+
+    out: list[dict] = []
+
+    def _add(kind, owner, label, target, text, field=None, before=""):
+        out.append({
+            "kind": kind, "owner": owner, "label": label,
+            "target": (target.code if target is not None else ""),
+            "targetName": (target.name if target is not None else ""),
+            "field": field, "before": before, "text": text,
+        })
+
+    for bo in project.bos:
+        if bo.code in dropped:
+            continue                    # 被切掉的对象自己的引用不算
+        for f in bo.fields:
+            if f.type_new != "object":
+                continue
+            target = _hit(f.object_type)
+            if target is None:
+                continue
+            _add("field", bo.name, f.name, target, "",
+                 field=f, before=(f.object_type or "").strip())
+        parent = _hit(getattr(bo, "parent_obj", ""))
+        if parent is not None:
+            _add("parent", bo.name, "父对象", parent,
+                 f"对象「{bo.name}」的父对象指向未勾选的对象「{parent.name}」"
+                 f"（{parent.code}），已不随包生成：把它一起勾上，或改父对象")
+
+    dropped_ds: dict[str, object] = {}
+    for ds in project.datasets:
+        target = _hit(ds.from_table)
+        if target is None:
+            continue
+        dropped_ds[ds.key] = ds
+        _add("dataset", ds.name, "主表", target,
+             f"数据集「{ds.name}」的主表指向未勾选的对象「{target.name}」"
+             f"（{target.code}），已不随包生成：把它一起勾上，或改主表")
+
+    for form in project.forms:
+        if form.bo_code in dropped:
+            continue
+        for ff in form.fields:
+            vs = (ff.value_source or "").strip()
+            if not vs:
+                continue
+            label = ff.label or ff.name
+            target = _hit(vs)
+            if target is not None:
+                _add("valueSource", form.name, label, target,
+                     f"表单「{form.name}」的控件「{label}」取值来源指向未勾选的对象"
+                     f"「{target.name}」（{target.code}），导入后是空下拉框："
+                     f"把它一起勾上，或改取值来源")
+            elif vs in dropped_ds:
+                ds = dropped_ds[vs]
+                _add("valueSourceKey", form.name, label, None,
+                     f"表单「{form.name}」的控件「{label}」挂的值来源「{ds.name}」"
+                     f"因主表对象未勾选已不随包生成，导入后是空下拉框："
+                     f"把它一起勾上，或改值来源")
     return out
 
 

@@ -139,6 +139,13 @@ const state = {
   entryMode: "",               // 第 1 步先选入口："ai" / "excel"；空=还在选择页
   picked: new Set(), imported: new Set(), aiData: null, aiFile: null,
 
+  // 对象级筛选（批量导出）：默认全选、从未动过不发 X-Objects；
+  // 动过（含「全选」「全不选」）即 objPickTouched=true → 发头。
+  pickedObjects: new Set(), objPickTouched: false,
+  // 护栏 B 主通道（/api/build/preflight）的结果 {source:"preflight"|"zip", ...}
+  scopeReport: null,
+  scopeSeq: 0, scopeTimer: null, scopeStale: true,
+
   // ↓ P0-1 / P0-4 / P0-5：第 7 tab 两态 + 反解 / 出包状态机
   packageMode: "predict",      // "predict" | "actual"
   buildReport: null,           // X-Build-Report 解码对象 | null
@@ -854,14 +861,16 @@ function renderAll() {
       : "";
   }
 
-  const errCount = d.errorCount;
+  // 护栏 A：禁用 / 横幅 / 预检 / 右栏闸一律按**勾选范围**算错误。
+  // 判据只有这一处 errorsInScope()；整份 errorCount 仍在校验结果页签原样展示。
+  const errCount = errorsInScope().length;
   const warnCount = d.warnCount;
   const banner = $("#banner");
   if (errCount) {
     // P0-5：保留原结论，补「哪类错误 / 影响哪个模块 / 去哪个页签修」三要素。
     // 模块与页签一律从真实 issues[]（error 级第一条）推导，推不出就降级，
     // 绝不写死假模块名 / 假页签名。
-    const firstErr = (d.issues || []).find((i) => i.level === "error");
+    const firstErr = errorsInScope()[0];
     let where = "";
     let tab = "校验结果";
     if (firstErr) {
@@ -915,12 +924,171 @@ function renderAll() {
     (d.modules || []).filter((m) => m.count > 0 && m.code !== "workflow")
       .map((m) => m.code)
   );
+  // 对象区默认全选、从未动过（不发 X-Objects，老行为逐字节不变）
+  state.pickedObjects = new Set((d.objects || []).map((o) => o.code));
+  state.objPickTouched = false;
+  state.scopeReport = null;
+  state.scopeStale = true;
   renderModules();
+  renderObjectPick();
 
   updateBar();
   // P0-1：第 7 tab 两态同渲染；predict 用 state.data，actual 用 state.buildReport。
   // 放在 updateBar() 之后，不动 updateBar / #btnPack 文案与行为。
   renderPackage(state.data, state.packageMode);
+}
+
+/* 护栏 A 的唯一判据：整份 issues 里**勾选范围内**的 error。
+   `boCode` 为空串 = 归不到具体对象的全局问题（读取错误 / 纯表名），
+   永远计入——宁可多拦不可漏放。写成 `i.boCode && …` 会把全局错误全放掉（错）。 */
+function errorsInScope() {
+  const d = state.data;
+  const issues = (d && d.issues) || [];
+  const picked = state.pickedObjects || new Set();
+  return issues.filter((i) => i.level === "error"
+    && (!i.boCode || picked.has(i.boCode)));
+}
+
+/* 护栏 C 的统计：未勾选对象里还有多少错误没处理（由 issues[].boCode 现算，零请求）。
+   返回 {objects: 有 error 的未勾选对象数（去重）, errors: 这些对象的 error 条数} */
+function droppedErrorStats() {
+  const d = state.data;
+  const issues = (d && d.issues) || [];
+  const picked = state.pickedObjects || new Set();
+  const hit = issues.filter((i) => i.level === "error" && i.boCode && !picked.has(i.boCode));
+  return { objects: new Set(hit.map((i) => i.boCode)).size, errors: hit.length };
+}
+
+/* 对象区：按业务对象勾选要进包的对象（与模块勾选同级，在「导出模块」页签顶部）。
+   一个 26 张表的文件，用户只想出其中 3 个对象时，这里一勾就切；后端先切后校验。
+   「全选」「全不选」也算触碰（发 X-Objects）；「全不选」空选禁用主按钮。 */
+function renderObjectPick() {
+  const box = $("#objPick");
+  if (!box) return;
+  const d = state.data;
+  const objects = (d && d.objects) || [];
+  if (!objects.length) { box.innerHTML = ""; return; }
+  const picked = state.pickedObjects || new Set();
+  const n = objects.filter((o) => picked.has(o.code)).length;
+  const rows = objects.map((bo) => {
+    const on = picked.has(bo.code);
+    const errs = (d.issues || []).filter((i) => i.level === "error" && i.boCode === bo.code).length;
+    return `<label class="objpick-row${on ? " is-on" : ""}">
+      <input type="checkbox" data-obj="${esc(bo.code)}" ${on ? "checked" : ""}>
+      <span class="objpick-name">${esc(bo.name)}</span>
+      <span class="chip">${esc(bo.code)}</span>
+      <span class="muted">${bo.fields.length} 个字段</span>
+      ${bo.flowDriven ? '<span class="chip">新建流程配置</span>' : ""}
+      ${errs ? `<span class="chip warn" title="这个对象有 ${errs} 个错误，勾选时才会拦出包">${errs} 个错误</span>` : ""}
+    </label>`;
+  }).join("");
+  box.innerHTML = `
+    <div class="objpick-head">
+      <span class="objpick-title">导出对象</span>
+      <span class="hint" id="objPickCount">已选 ${n} / ${objects.length} 个对象</span>
+      <span class="grow"></span>
+      <button type="button" class="linkbtn" id="objPickAll">全选</button>
+      <button type="button" class="linkbtn" id="objPickNone">全不选</button>
+    </div>
+    <div class="objpick-list" role="group" aria-label="导出对象">${rows}</div>`;
+  $$("#objPick input[data-obj]").forEach((cb) => {
+    cb.onchange = () => {
+      if (cb.checked) state.pickedObjects.add(cb.dataset.obj);
+      else state.pickedObjects.delete(cb.dataset.obj);
+      objPickChanged();
+    };
+  });
+  const all = $("#objPickAll");
+  if (all) all.onclick = () => {
+    state.pickedObjects = new Set(objects.map((o) => o.code));
+    objPickChanged();
+  };
+  const none = $("#objPickNone");
+  if (none) none.onclick = () => {
+    state.pickedObjects = new Set();
+    objPickChanged();
+  };
+}
+
+/* 勾选一变：立刻作废旧结果（先清空再拉，不留过期内容）→ 重渲染 → 重新预检 */
+function objPickChanged() {
+  state.objPickTouched = true;
+  state.scopeReport = null;
+  state.scopeStale = true;
+  renderObjectPick();
+  updateBar();
+  scheduleScopeCheck();
+}
+
+/* 预检（护栏 B 主通道）：debounce 400ms 调一次 /api/build/preflight。
+   失败/超时**不阻断**，但必须可见地说明「预检未完成」（绝不静默当成没有悬空引用）。 */
+function scheduleScopeCheck(delay = 400) {
+  if (state.scopeTimer) clearTimeout(state.scopeTimer);
+  if (state.objPickTouched) { renderScopeNotices(); }
+  state.scopeTimer = setTimeout(() => { runScopeCheck(); }, delay);
+}
+
+async function runScopeCheck() {
+  if (state.scopeTimer) { clearTimeout(state.scopeTimer); state.scopeTimer = null; }
+  state.scopeStale = false;
+  if (!state.file || !state.data || !state.objPickTouched) { renderScopeNotices(); return; }
+  const seq = ++state.scopeSeq;
+  try {
+    const buf = await state.file.arrayBuffer();
+    const res = await fetch("/api/build/preflight", {
+      method: "POST", body: buf, headers: buildHeaders(Array.from(state.picked)),
+    });
+    const d = await res.json().catch(() => ({}));
+    if (seq !== state.scopeSeq) return;           // 勾选又变了，这次结果已过期
+    if (!res.ok || d.ok === false) {
+      state.scopeReport = { source: "preflight", failed: true,
+                            error: d.error || `预检未完成 ${res.status}` };
+    } else {
+      state.scopeReport = { source: "preflight", ...d };
+    }
+  } catch (err) {
+    if (seq !== state.scopeSeq) return;
+    state.scopeReport = { source: "preflight", failed: true, error: String(err.message || err) };
+  }
+  renderScopeNotices();
+}
+
+/* 对象筛选提示（独立容器 #scopeNotices，**不与既有的 renderPreflight 混**）：
+   ① 护栏 B 悬空引用提示（/api/build/preflight 主通道，或 X-Scope-Notices 兜底）
+   ② 护栏 C 未勾选对象的错误统计
+   ③ 预检失败降级说明（可见，不阻断） */
+function renderScopeNotices(report) {
+  const box = $("#scopeNotices");
+  if (!box) return;
+  const rep = report || state.scopeReport;
+  const d = state.data || {};
+  const total = (d.objects || []).length;
+  const picked = state.pickedObjects || new Set();
+  const n = picked.size;
+  const stat = droppedErrorStats();
+  const lines = [];
+
+  if (state.objPickTouched && n < total && stat.errors) {
+    lines.push({ level: "warn",
+      text: `本次只出勾选的 ${n} 个对象；另有 ${stat.objects} 个未勾选对象存在 ${stat.errors} 个错误，未处理` });
+  }
+  if (rep && rep.failed) {
+    lines.push({ level: "warn",
+      text: `预检未完成，悬空引用未核对：${rep.error || "请检查网络或服务"}` });
+  } else if (rep && (rep.notices || []).length) {
+    (rep.notices || []).forEach((t) => lines.push({ level: "warn", text: t }));
+    if (rep.truncated) lines.push({ level: "warn", text: `另有 ${rep.noticeTotal - (rep.notices || []).length} 条提示未展开` });
+  } else if (rep && rep.source === "zip") {
+    // X-Scope-Notices 只带 scopeNote（无 notices）时，不重复渲染统计行
+    if (rep.scopeNote && !lines.some((l) => l.text.indexOf("未勾选对象") >= 0)) {
+      lines.push({ level: "warn", text: rep.scopeNote });
+    }
+  }
+  if (!lines.length) { box.innerHTML = ""; return; }
+  box.innerHTML = `<div class="scope-notices">
+    <div class="scope-notices-title">对象筛选提示</div>
+    <ul>${lines.map((l) => `<li class="scope-line ${l.level}">${esc(l.text)}</li>`).join("")}</ul>
+  </div>`;
 }
 
 /* 底部按钮与提示随勾选变化 */
@@ -939,8 +1107,12 @@ function updateBar() {
   const picked = mods.filter((m) => state.picked.has(m.code));
   renderPreflight(d, picked);
   renderCheckRail();
+  renderScopeNotices();
+  const scopeErrors = errorsInScope();
+  // 护栏 A：未勾选对象的错误不拦出包；勾选范围内有错、或空选才禁
+  const blocked = scopeErrors.length > 0 || !picked.length || !state.pickedObjects.size;
   const btn = $("#btnPack") || $("#btnBuild");
-  if (btn) btn.disabled = d.errorCount > 0 || !picked.length;
+  if (btn) btn.disabled = blocked;
   const summary = $("#barSummary");
   if (summary) {
     summary.textContent =
@@ -948,11 +1120,13 @@ function updateBar() {
   }
   const hint = $("#barHint");
   if (hint) {
-    hint.textContent = d.errorCount
+    hint.textContent = scopeErrors.length
       ? "存在错误，已禁用生成"
-      : picked.length
-        ? `已选 ${picked.length} 个模块（${picked.map((m) => m.label).join(" / ")}）；也可单独导出某一模块。`
-        : "未选择模块";
+      : !state.pickedObjects.size
+        ? "未选择对象或模块"
+        : picked.length
+          ? `已选 ${state.pickedObjects.size} 个对象 · ${picked.length} 个模块；也可单独导出某一模块。`
+          : "未选择模块";
   }
   btn.textContent = "下载导入包";
   // 页头那个下载按钮跟着勾选状态走：禁用态与提示文案保持一致
@@ -965,7 +1139,7 @@ function updateBar() {
   }
   if (xmlBtn) {
     xmlBtn.hidden = !state.flowMode;
-    xmlBtn.disabled = !state.file || d.errorCount > 0 || !picked.length;
+    xmlBtn.disabled = !state.file || scopeErrors.length > 0 || !picked.length || !state.pickedObjects.size;
   }
 }
 
@@ -2138,6 +2312,33 @@ async function pickFile(kind) {
   return b64ToFile(picked.data, picked.name, mime);
 }
 
+/* /api/build 与 /api/build/preflight 必须发同一套头（判据只有一处）：
+   两边各写一份迟早漂移——预检通过了、出包却没按同一份决策切，用户看到的是
+   「说只有一个错误，点了却说没有悬空引用」。这里收口成唯一拼装点。
+
+   X-Objects 的口径（PM §9.1）：只有「动过对象勾选」才发头，且**显式全选也发**。
+   从未动过 = 不发头，老行为逐字节不变（与后端「缺省 = 不筛选」对齐）。 */
+function buildHeaders(list) {
+  const headers = { "X-Modules": JSON.stringify(list) };
+  if (window.PP6Environment?.id) headers["X-Environment-Id"] = PP6Environment.id;
+  // 新建流程配置：对象按新建流程配置出（全部对象），zip 里不含 XML；
+  // XML 由结果页单独的「下载流程 XML」按钮给，两个文件一起交付。
+  if (state.flowMode) {
+    headers["X-Object-Scope"] = "all";
+    headers["X-Workflow-All"] = "1";
+  }
+  if (state.restoredObjectScope !== null) headers["X-Object-Scope"] = state.restoredObjectScope;
+  const relHeader = window.Relations ? window.Relations.decisionsHeader("parse") : null;
+  if (relHeader) headers["X-Relations"] = relHeader;
+  const plHeader = projLinkHeader();
+  if (plHeader) headers["X-Project-Link"] = plHeader;
+  if (state.objPickTouched) {
+    // percent-encoded JSON 数组（后端 _objects_header 先 unquote 再 json.loads）
+    headers["X-Objects"] = encodeURIComponent(JSON.stringify(Array.from(state.pickedObjects || [])));
+  }
+  return headers;
+}
+
 async function buildZip(codes, trigger) {
   if (!state.file) return;
   const list = codes || Array.from(state.picked);
@@ -2151,21 +2352,15 @@ async function buildZip(codes, trigger) {
   const label = btn ? btn.textContent : "";
   if (btn) { btn.disabled = true; btn.textContent = "正在生成…"; }
   setZipPhase("build", "busy");
+  /* 门禁 10：勾选变化后旧 preflight 结果立即失效；点「下载导入包」前若结果
+     还没拿到（debounce 未到点 / 在途），先就地强制拉一次，别让面板停在
+     过期内容上。预检失败不阻断出包（§11.3-3：降级说明仍在 #scopeNotices 可见）。 */
+  if (state.objPickTouched && state.scopeStale) {
+    try { await runScopeCheck(); } catch (_) { /* 预检失败由 renderScopeNotices 说明 */ }
+  }
   try {
     const buf = await state.file.arrayBuffer();
-    const headers = { "X-Modules": JSON.stringify(list) };
-    if (window.PP6Environment?.id) headers["X-Environment-Id"] = PP6Environment.id;
-    // 新建流程配置：对象按新建流程配置出（全部对象），zip 里不含 XML；
-    // XML 由结果页单独的「下载流程 XML」按钮给，两个文件一起交付。
-    if (state.flowMode) {
-      headers["X-Object-Scope"] = "all";
-      headers["X-Workflow-All"] = "1";
-    }
-    if (state.restoredObjectScope !== null) headers["X-Object-Scope"] = state.restoredObjectScope;
-    const relHeader = window.Relations ? window.Relations.decisionsHeader("parse") : null;
-    if (relHeader) headers["X-Relations"] = relHeader;
-    const plHeader = projLinkHeader();
-    if (plHeader) headers["X-Project-Link"] = plHeader;
+    const headers = buildHeaders(list);
     const res = await fetch("/api/build", {
       method: "POST",
       body: buf,
@@ -2176,6 +2371,14 @@ async function buildZip(codes, trigger) {
       throw new Error(err.error || "生成失败");
     }
     const blob = await res.blob();
+    // 护栏 B/C 的兜底通道：X-Scope-Notices 与 zip comment 是同一份内容，
+    // 但 zip comment 会被 512 字符截断；头里有、界面没有 = 静默丢（P0-7）。
+    // 解完立刻渲染，#scopeNotices 同容器，与 preflight 主通道共用 renderScopeNotices()。
+    const scopeNotices = decodeHeaderJson(res.headers.get("X-Scope-Notices"));
+    if (scopeNotices) {
+      state.scopeReport = { source: "zip", ...scopeNotices };
+      renderScopeNotices();
+    }
     if (res.headers.get("X-History-Status") === "failed")
       { const warning = document.querySelector("#historyWarning"); warning.hidden=false; warning.textContent="导入包已生成，但任务记录保存失败；请保存输入与输出文件。"; }
     else if (res.headers.get("X-History-Id")) refreshHistory();
@@ -2774,6 +2977,10 @@ function renderAiActions(d) {
   bindAiFormStyle(d);
   bindAiEdit();
   renderAiRelations(d);
+  // 批量结果页脚（成功/失败/未跑 + 合并为底稿）；单张时 aiBatch 为空 → 隐藏
+  if (typeof renderBatchFoot === "function") renderBatchFoot();
+  // 批量时在预览里给一个表切换条（换了只换指针，不重拉）
+  if (typeof renderBatchSwitcher === "function") renderBatchSwitcher();
 }
 
 /* ---------------- 值来源配置面板 ----------------
@@ -3525,11 +3732,33 @@ const setTileBusy = (on, text) => {
 };
 
 /* 第 1 步的文件入口：Excel 走「读表 → AI 映射」；PDF/Word 只抽文字，
- * 填进输入框让用户确认/删改后再生成。两条路都不直接出包。 */
+ * 填进输入框让用户确认/删改后再生成。两条路都不直接出包。
+ *
+ * 2026-12-17 起，Excel 有多张表时先拿表清单（/api/ai/sheet/list，零模型调用），
+ * 让用户勾选要分析的表（默认第一张，可全选/全不选）；只有一张表时仍走原单张路。 */
 async function handleAiSource(file) {
   const ext = (file.name.split(".").pop() || "").toLowerCase();
   if (ext === "pdf" || ext === "docx" || ext === "doc") {
     await extractDocText(file);
+    return;
+  }
+  state.aiFile = file;
+  goStep(2);
+  setTileBusy(true, "读表中…");
+  // 先读表清单：多张表先给勾选面板，一张表直接按老路分析
+  const box = $("#aiResult");
+  if (box) {
+    box.hidden = false;
+    box.classList.remove("is-error");
+    box.innerHTML = `<div class="ai-loading"><div class="spinner"></div>
+      <span>正在读取「${esc(file.name)}」的工作表清单…</span></div>`;
+  }
+  const list = await aiBatchLoadList(file);
+  setTileBusy(false);
+  if (list.length >= 2) {
+    // 多张表：先给清单面板，用户勾完再开始（见 ai_batch.js 的 renderSheetPanel）
+    renderSheetPanel();
+    if (box) box.innerHTML = "";
     return;
   }
   await analyzeSheet(file);
@@ -3567,6 +3796,32 @@ async function extractDocText(file) {
   }
 }
 
+/* 单张分析的请求体：/api/ai/sheet?sheet=… 一次只分析一张表。
+   老路（analyzeSheet）不带 keepOnConflict，行为逐字不变。
+   批量路径带 keepOnConflict=1（撞库时后端返回 200 + ok:false + conflict:true +
+   完整 payload），用户改编码后不必重跑模型即可单张重试。 */
+async function analyzeOnce(file, sheet, hint, signal, { keepOnConflict = false } = {}) {
+  const q = `hint=${encodeURIComponent(hint || "")}` +
+    (sheet ? `&sheet=${encodeURIComponent(sheet)}` : "") +
+    (keepOnConflict ? "&keepOnConflict=1" : "");
+  const res = await fetch(`/api/ai/sheet?${q}`, {
+    method: "POST",
+    // 与 /api/parse 同一套决策头：这条也是「生成预览」，用户不会因为这次是
+    // 上传表格而不是说一句话，就少一个「项目选择」字段
+    headers: aiHeaders(),
+    body: await file.arrayBuffer(),
+    ...(signal ? { signal } : {}),
+  });
+  const d = await res.json().catch(() => ({}));
+  if (keepOnConflict && d && d.conflict === true) {
+    // 撞库但模型已经产出结果：保留 payload，这一行标 failed + conflict，
+    // 行内展开「编码 [____] [改好重试]」——改完不重跑模型，直接重新合并。
+    return { conflict: true, error: d.error || "", data: d };
+  }
+  if (!res.ok || d.ok === false) throw new Error(d.error || `分析失败 ${res.status}`);
+  return d;
+}
+
 /* 把项目经理自己整理的 Excel 交给 AI，映射成标准对象再预览 */
 async function analyzeSheet(file, sheet) {
   const box = $("#aiResult");
@@ -3581,19 +3836,10 @@ async function analyzeSheet(file, sheet) {
   box.innerHTML = `<div class="ai-loading"><div class="spinner"></div>
     <span>正在读${which}并让 AI 映射字段…（表单多时约半分钟）</span></div>`;
   try {
-    const q = `hint=${encodeURIComponent(hint)}` +
-      (sheet ? `&sheet=${encodeURIComponent(sheet)}` : "");
-    const res = await fetch(`/api/ai/sheet?${q}`, {
-      method: "POST",
-      // 与 /api/parse 同一套决策头：这条也是「生成预览」，用户不会因为这次是
-      // 上传表格而不是说一句话，就少一个「项目选择」字段
-      headers: aiHeaders(),
-      body: await file.arrayBuffer(),
-    });
-    const d = await res.json().catch(() => ({}));
-    if (!res.ok || d.ok === false) throw new Error(d.error || `分析失败 ${res.status}`);
+    const d = await analyzeOnce(file, sheet, hint);   // 老路：不带 keepOnConflict
     box.innerHTML = renderAiBo(d);
     bindAiSheetPick(d);
+    renderSheetPanel();                 // 批量清单面板（多张表时）
     renderAiActions(d);
     toast(`已按「${d.sheets && d.sheets[0] ? d.sheets[0] : "所选工作表"}」生成字段清单`);
   } catch (err) {
@@ -3607,12 +3853,19 @@ async function analyzeSheet(file, sheet) {
   }
 }
 
-/* 一张 Excel 里可能塞了二三十张表单——只生成第一张多半不是他要的，给个下拉换 */
+/* 一张 Excel 里可能塞了二三十张表单——只生成第一张多半不是他要的，给个下拉换。
+  2026-12-17 起：多张表时改由批量清单面板（ai_batch.js: renderSheetPanel）接管，
+  这里只在「清单还没加载 / 只有一张表」时保留老的下拉（N=1 界面与今天一致）。 */
 function bindAiSheetPick(d) {
   const box = $("#aiSheetPick");
   if (!box) return;
   const list = (d.formSheets || []).filter((x) => x.fieldCount > 0);
   if (list.length < 2) { box.hidden = true; return; }
+  if (typeof renderSheetPanel === "function" && aiBatch.loaded && aiBatch.inventory.length >= 2) {
+    // 批量面板接管：不让老下拉覆盖它
+    renderSheetPanel();
+    return;
+  }
 
   const cur = (d.sheets && d.sheets[0]) || "";
   const forms = list.filter((x) => x.kind === "form").length;
@@ -3638,8 +3891,14 @@ function bindAiSheetPick(d) {
 }
 
 /* 把 AI 生成的对象写进一份完整模板 Excel，交给用户继续填表单/列表。
-   thenBuild=true 时不下载，而是直接把这份 Excel 交给第 3 步出包。 */
+   thenBuild=true 时不下载，而是直接把这份 Excel 交给第 3 步出包。
+   批量：aiBatch 有 ≥2 张成功项时走 applyAiBoBatch（items 合并）。 */
 async function applyAiBo(d, { thenBuild = false, workflow = false } = {}) {
+  // 批量优先：多张表的分析结果已经就绪（items 有 ≥2 张 ok）就合并，而不是只套用当前一张
+  if (typeof applyAiBoBatch === "function" && typeof aiBatch !== "undefined"
+      && aiBatchSummary().ok >= 2) {
+    return applyAiBoBatch({ thenBuild });
+  }
   const btns = ["#aiApply", "#btnExportXlsx2", "#btnToPack"]
     .map((sel) => $(sel)).filter(Boolean);
   const label0 = thenBuild
@@ -4065,14 +4324,17 @@ function showResultTab(name) {
 function renderCheckRail() {
   const d = state.data;
   if (!d) return;
+  // 护栏 A：右栏的计数 / 闸按**勾选范围**算 error；明细行仍整份展示（护栏 C 不隐藏）。
+  // 未勾选对象的错误不拦出包，但也不能看不见 → 行里保留，只不改闸。
   const issues = (d.issues || []).filter((i) => i.level === "error" || i.level === "warn");
-  const errors = issues.filter((i) => i.level === "error");
+  const errors = errorsInScope();          // ← Issue[]（范围口径）
+  const nErrors = errors.length;           // 只在这里取一次，后面都用数字
   const warns = issues.filter((i) => i.level === "warn");
 
   const tag = $("#railCheckTag");
   if (tag) {
-    tag.className = "tag" + (errors.length ? " error" : warns.length ? " warn" : " ok");
-    tag.textContent = errors.length ? `${errors.length} 个错误`
+    tag.className = "tag" + (nErrors ? " error" : warns.length ? " warn" : " ok");
+    tag.textContent = nErrors ? `${nErrors} 个错误`
       : warns.length ? `${warns.length} 个警告` : "全部通过";
   }
 
@@ -4112,13 +4374,13 @@ function renderCheckRail() {
   if (gate) {
     const picked = (d.modules || []).filter(
       (m) => m.count > 0 && m.code !== "workflow" && state.picked.has(m.code)).length;
-    const kind = errors.length ? "error" : (!picked || warns.length) ? "warn" : "ok";
-    const text = errors.length
-      ? `${errors.length} 个错误，修正后才能下载`
+    const kind = nErrors ? "error" : (!picked || warns.length) ? "warn" : "ok";
+    const text = nErrors
+      ? `${nErrors} 个错误，修正后才能下载`
       : !picked ? "还没有选择导出模块"
       : warns.length ? "没有错误，可以下载导入包" : "校验通过，可以下载导入包";
     gate.className = "gate " + kind;
-    gate.innerHTML = `<svg class="i"><use href="#${errors.length ? "i-alert" : "i-checkc"}"/></svg>${text}`;
+    gate.innerHTML = `<svg class="i"><use href="#${nErrors ? "i-alert" : "i-checkc"}"/></svg>${text}`;
   }
 }
 

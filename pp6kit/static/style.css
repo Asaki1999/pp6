@@ -7907,3 +7907,154 @@ body.v3 [data-set-panel="db"].db-off .db-switch-row .db-switch-copy b { color: v
   body.v3 .db-switch-track,
   body.v3 .db-switch-knob { transition: none; }
 }
+
+/* ==========================================================================
+   v15 设计补丁 · 对象级筛选 + 批量分析（2026-12-17）
+   --------------------------------------------------------------------------
+   两块：
+     ① #objPick / #scopeNotices —— 第 3 步「导出模块」顶部的对象勾选区与
+        「对象筛选提示」（独立容器，不与 #preflightReport 混用）；
+     ② .ai-sheetlist / .ai-batch-* / .apply-heads / .ai-batch-switch —— 第 2 步
+        多张表的批量分析面板与结果页脚。
+   口径：主色一律 var(--accent) / var(--accent-2)（继承 v3 层，不重复声明旧主色）；
+        字号只用 12 / 14 / 16；自带 @media 断点与 prefers-reduced-motion；
+        一屏只一个实心主按钮（批量里的「合并为底稿」是它自己那一屏的主角）。
+   ========================================================================== */
+
+/* ---------- ① 对象勾选区 ---------- */
+body.v3 #objPick:empty { display: none; }
+body.v3 .objpick {
+  margin: 0; padding: 0;
+}
+body.v3 .objpick-head {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 12px 22px 8px; font-size: 12px;
+}
+body.v3 .objpick-title { font-size: 14px; font-weight: 600; color: var(--text); }
+body.v3 .objpick-head .hint { font-size: 12px; color: var(--muted); }
+body.v3 .objpick-head .grow { flex: 1; }
+body.v3 .objpick-head .linkbtn { margin: 0; font-size: 12px; }
+body.v3 .objpick-list {
+  display: flex; flex-wrap: wrap; gap: 6px;
+  padding: 0 22px 12px;
+}
+body.v3 .objpick-row {
+  display: inline-flex; align-items: center; gap: 6px;
+  height: 30px; padding: 0 10px;
+  border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface); color: var(--text-2);
+  font-size: 12px; cursor: pointer; user-select: none;
+  transition: border-color var(--v13-dur) var(--v13-ease),
+              background var(--v13-dur) var(--v13-ease);
+}
+body.v3 .objpick-row:hover { border-color: var(--border-strong); background: var(--surface-2); }
+body.v3 .objpick-row.is-on {
+  border-color: var(--accent); background: var(--accent-soft); color: var(--text);
+}
+body.v3 .objpick-row input { margin: 0; }
+body.v3 .objpick-row .objpick-name { font-size: 12px; font-weight: 600; color: var(--text); }
+body.v3 .objpick-row .chip { height: 18px; padding: 0 6px; font-size: 12px; }
+
+/* 对象筛选提示（护栏 B / C）：默认空，占位不显示 */
+body.v3 #scopeNotices { padding: 0 22px; }
+body.v3 #scopeNotices:empty { display: none; }
+body.v3 .scope-notices {
+  margin-bottom: 12px; padding: 10px 12px;
+  border: 1px solid #f0c78a; border-radius: 8px;
+  background: var(--warn-soft);
+}
+body.v3 .scope-notices-title {
+  font-size: 12px; font-weight: 600; color: var(--warn); margin-bottom: 4px;
+}
+body.v3 .scope-notices ul { margin: 0; padding-left: 18px; }
+body.v3 .scope-line { font-size: 12px; line-height: 1.6; color: var(--text-2); }
+body.v3 .scope-line.warn { color: var(--warn); }
+
+/* ---------- ② 批量分析：表清单面板 ---------- */
+body.v3 .ai-sheetlist-head {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  font-size: 12px;
+}
+body.v3 .ai-sheetlist-title { font-size: 12px; color: var(--text); }
+body.v3 .ai-sheetlist-head .grow { flex: 1; }
+body.v3 .ai-sheetlist-head .linkbtn { margin: 0; font-size: 12px; }
+body.v3 .ai-sheet-search { margin: 6px 0; }
+body.v3 .ai-sheet-search input {
+  width: 240px; max-width: 100%; height: 28px;
+  border: 1px solid var(--border); border-radius: 6px;
+  padding: 0 8px; font-size: 12px; font-family: inherit;
+  background: var(--surface); color: var(--text);
+}
+body.v3 .ai-sheetlist {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 6px; max-height: 300px; overflow: auto;
+}
+body.v3 .ai-sheet-row {
+  display: flex; align-items: center; gap: 6px;
+  padding: 6px 8px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface); cursor: pointer; font-size: 12px;
+  min-width: 0;
+}
+body.v3 .ai-sheet-row.is-on { border-color: var(--accent); background: var(--accent-soft); }
+body.v3 .ai-sheet-row .ai-sheet-name {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-weight: 600; color: var(--text); font-size: 12px;
+}
+body.v3 .ai-sheet-row .muted { font-size: 12px; color: var(--muted); white-space: nowrap; }
+body.v3 .ai-sheet-row .chip { height: 18px; padding: 0 6px; font-size: 12px; white-space: nowrap; }
+body.v3 .ai-sheet-empty { margin-top: 6px; }
+body.v3 .ai-batch-notices { margin-top: 4px; font-size: 12px; color: var(--warn); line-height: 1.6; }
+
+body.v3 .ai-batch-bar {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--border);
+}
+body.v3 .ai-batch-progress { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-2); }
+body.v3 .ai-batch-progress .spinner { width: 14px; height: 14px; border-width: 2px; }
+body.v3 .ai-batch-failed { margin-top: 8px; }
+body.v3 .ai-batch-fail-row {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 4px 0; font-size: 12px; color: var(--danger);
+}
+body.v3 .ai-batch-fix { display: inline-flex; align-items: center; gap: 6px; }
+body.v3 .ai-batch-fix input {
+  width: 140px; height: 26px; border: 1px solid var(--border-strong); border-radius: 6px;
+  padding: 0 8px; font-size: 12px; font-family: inherit;
+}
+
+/* 批量结果页脚（#aiBatchFoot）与合并提示（#aiApplyHeads） */
+body.v3 .ai-batch-foot {
+  margin-top: 14px; padding: 12px 16px;
+  border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--surface);
+}
+body.v3 .ai-batch-sum { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+body.v3 .ai-batch-sum b { font-size: 14px; color: var(--text); }
+body.v3 .ai-batch-sum .hint { font-size: 12px; color: var(--muted); }
+body.v3 .ai-batch-fail-list { margin: 6px 0 0; padding-left: 18px; font-size: 12px; color: var(--danger); line-height: 1.6; }
+body.v3 .ai-batch-act { margin-top: 10px; }
+
+body.v3 .apply-heads {
+  margin-top: 14px; padding: 10px 12px;
+  border: 1px solid #f0c78a; border-radius: 8px; background: var(--warn-soft);
+}
+body.v3 .apply-heads-title { font-size: 12px; font-weight: 600; color: var(--warn); margin-bottom: 4px; }
+body.v3 .apply-heads ul { margin: 0; padding-left: 18px; }
+body.v3 .apply-heads li { font-size: 12px; line-height: 1.6; color: var(--text-2); }
+
+/* 预览顶部的表切换条（仅 ≥2 张成功项时出现） */
+body.v3 .ai-batch-switch { margin-bottom: 10px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+body.v3 .ai-batch-switch .chip-btn { font-size: 12px; }
+body.v3 .ai-batch-switch .chip-btn.on { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+
+@media (max-width: 720px) {
+  body.v3 .objpick-head { padding: 10px 14px 6px; }
+  body.v3 .objpick-list { padding: 0 14px 10px; }
+  body.v3 #scopeNotices { padding: 0 14px; }
+  body.v3 .ai-sheetlist { grid-template-columns: 1fr; }
+  body.v3 .ai-sheet-search input { width: 100%; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  body.v3 .objpick-row { transition: none; }
+}

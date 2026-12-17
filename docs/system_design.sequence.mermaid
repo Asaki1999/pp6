@@ -1,0 +1,94 @@
+sequenceDiagram
+    autonumber
+    actor U as 用户
+    participant A as app.js / BatchRunner
+    participant LS as localStorage (pp6.aiBatch.v1)
+    participant H as webui.Handler (路由)
+    participant S as ai_sheet
+    participant O as objects (只读)
+    participant R as relations
+    participant B as builder (build/_pack_all 不改)
+    participant T as template
+
+    Note over U,T: ① 读表清单（零模型调用，一次解析）
+    U->>A: 选文件（26 张表的 xlsx）
+    A->>H: POST /api/ai/sheet/list (body = xlsx 字节)
+    H->>S: inventory(data)
+    S->>S: _parse_workbook(data) → 写 ParseCache(sha1)
+    S-->>H: {inventory, crossDupes, notices, sheetCount}
+    H-->>A: 200 JSON
+    A->>A: SheetPickPanel.render()（默认只勾第一张；空表不入清单）
+    A->>LS: persist({fingerprint, items=[{sheet,status:"pending"}]})
+
+    Note over U,T: ② 批量分析（前端逐张串行，可中断 / 可续跑 / 失败隔离）
+    U->>A: 「全选」→「开始分析」
+    A->>A: N>=2 → 内联确认「已选 26 张表，约需 8 分钟」
+    loop 按勾选顺序逐张
+        A->>A: item.status = "running"；renderBatchPanel()
+        A->>H: POST /api/ai/sheet?sheet=名称&keepOnConflict=1 (AbortSignal)
+        H->>S: summarize(data, only=名称)（命中 ParseCache，不再解析整本）
+        H->>S: analyze(summary, cfg, pool, hint)
+        H->>O: code_taken(bo.code)
+        alt 撞库（keepOnConflict=1 → 不抛异常）
+            O-->>H: hit
+            H-->>A: 200 {ok:false, conflict:true, error:撞库文案, bo, form, list}
+            A->>A: item.status="failed"；item.conflict=true；**保留 payload**
+            A->>A: 行内展开「编码 [____] [改好重试]」（不重跑模型）
+        else 正常
+            H->>H: ai_form.generate / ai_list.generate
+            H-->>A: 200 {bo, form, list, notices, sourceColumns, relationships}
+            A->>A: item.status = "ok"；item.data = d
+        end
+        A->>LS: persist()
+        A->>A: 顶部汇总「已完成 x/N · 预计还需 m 分钟」
+    end
+    U->>A: 「停止」
+    A->>A: aborted = true；不再发起新调用；未跑的标 "skipped"（已完成结果不丢）
+    U->>A: 「继续未完成的表」/ 单行「重试」/「改好重试」
+    A->>A: 只跑 status ∈ {failed, skipped, pending}
+
+    Note over U,T: ③ 关系识别（P1-4，基于全部成功对象跑一次）
+    A->>H: POST /api/ai/relations/batch {items:[成功项]}
+    H->>H: ai_apply_bo({items}, probe={}) → proj（不落 Excel）
+    H->>R: analyze(proj)
+    R-->>H: relationships（对象 A 指向本批次对象 B → 识别为关联对象）
+    H-->>A: 200 {ok, relationships}
+
+    Note over U,T: ④ 合并成一份含 N 个对象的底稿 Excel
+    U->>A: 「合并并进入出包」
+    A->>A: 内联确认「将替换当前工作区」+「将跳过 2 张未成功的表」
+    A->>H: POST /api/ai/bo/apply {items:[{sheet,bo,form,list,valueSources}]}
+    H->>O: 逐个 code_taken（命中 → **该张剔除，不整批 400**）
+    H->>H: _apply_ai_item × N → proj.bos / forms / lists
+    H->>B: normalize_derived_keys(proj)（用户改过编码后先归一）
+    H->>H: _precheck_batch(proj)：对象编码 / 表单 key / 列表 key / 数据集 key
+    H->>S: avoid_dict_key_clash_batch(proj.bos)
+    H->>T: build_workbook(proj)（N 个对象各占 1_/2_/3_/4_/5_ 的行）
+    T-->>H: Workbook
+    H-->>A: 200 xlsx + X-Filename + X-Apply-Notices + X-Apply-Skipped（**base64**）
+    A->>A: **decodeHeaderJson() 解码并在界面渲染**（头里有界面没有 = 静默丢）
+    A->>A: 顶部「成功 24 · 失败 1 · 未跑 1」；撞码项「因与「X」撞编码被跳过」
+    A->>H: POST /api/parse (合并底稿) → 第 3 步
+    H->>H: _attribute_issues(proj, issues) → issues[].boCode
+    H-->>A: 200 {objects, issues[{level,where,message,boCode}], ...}
+
+    Note over U,T: ⑤ 第 3 步对象级勾选 → 一个 zip
+    A->>A: ObjectPickPanel.render()（#modList 上方，默认全选，touched=false）
+    A->>A: errorsInScope() = error 且 (boCode==="" 或已勾选) ← **护栏 A**
+    U->>A: 只勾 3 个对象
+    A->>H: POST /api/build/preflight (X-Objects=[3 个编码]) ← **护栏 B/C 主通道**
+    H->>B: _scope_report(proj, sel)：切片前扫 dangling_object_refs
+    H->>B: slice_by_objects + resolve_object_fields 比对
+    H-->>A: 200 {selected,total,dropped,dangling,notices,filterLine,canBuild}
+    A->>A: **出包前**在对象区下方渲染护栏 B/C 提示（不依赖 zip comment）
+    A->>A: 护栏 C：「本次只出勾选的 3 个对象；另有 2 个未勾选对象存在 5 个错误，未处理」
+    U->>A: 「下载导入包」
+    A->>H: POST /api/build (X-Modules, X-Objects=[3 个编码])
+    H->>B: _scope_report(proj, sel)（与 preflight 同一处判据）
+    H->>H: validate(切片后的 proj) + _downgrade_dropped_refs（父对象 error → warn，**精确 token 匹配**）
+    H->>B: slice_by_mode(proj, scope)（X-Object-Scope 语义不变）
+    H->>B: build(proj, ...) → _pack_all（未改，bo/001→form/004→data_template/005）
+    B-->>H: zip
+    H-->>A: 200 zip + X-Build-Report + **X-Scope-Notices**（base64，不受 512 截断）
+    A->>A: decodeHeaderJson(X-Scope-Notices) → **必须渲染**（头里有界面没有 = 静默丢）
+    A->>A: 下载 + 交付报告（zip comment 保留原文，仅作实施事后核对）

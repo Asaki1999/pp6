@@ -3234,3 +3234,65 @@ def _():
     got = A._itemlist_from_grid(grid, "新增专有技术")
     f = {x["label"]: x for x in got["fields"]}["专有技术类型"]
     assert len(f["values"]) == 3, f["values"]
+
+
+@case("BO90", "bo", "只勾选的对象才进包：未勾选对象不留任何残留条目", "P0",
+      ["bo/ 下对象数 = 勾选数（不多不少）",
+       "未勾选对象的表单 / 列表 / 数据集一并消失，不留残条",
+       "不带 X-Objects 时产物与改动前逐字节一致"])
+def _():
+    import json
+
+    from tests._harness import _bo
+
+    codes = ["alpha", "beta", "gamma", "delta"]
+    sheets = {
+        S.S_BO: [_bo(**{"对象名称": f"对象{c}", "对象编码": c,
+                        "物理表名": f"pp_{c}"}) for c in codes],
+        S.S_FIELD: [field(c, "名称", "字符串") for c in codes],
+        S.S_FORM: [{"表单key": f"create_{c}", "表单名称": f"新建{c}",
+                    "对象编码": c, "表单类型": "新建表单"} for c in codes],
+        S.S_FORMFIELD: [{"表单key": f"create_{c}", "字段编码": "mingCheng",
+                         "显示标签": "名称", "控件类型": "text"} for c in codes],
+        S.S_LIST: [{"列表key": f"{c}_list", "列表名称": f"{c}列表",
+                    "对象编码": c, "视图类型": "grid"} for c in codes],
+    }
+    data = xlsx(sheets)
+
+    body, _ = webui.build_zip(data)
+    got_all = texts(body)
+    assert sum(1 for n in got_all if n.startswith("bo/")) == 4, sorted(got_all)
+
+    # 只勾 3 个 → 包里只有这 3 个对象及其表单/列表
+    keep = ["alpha", "beta", "gamma"]
+    body3, _ = webui.build_zip(data, objects_header=json.dumps(keep))
+    got = texts(body3)
+    bos = [n for n in got if n.startswith("bo/")]
+    assert len(bos) == 3, bos
+    for code in keep:
+        assert any(code in t for t in (got[n] for n in bos)), f"{code} 没进包"
+    # 未勾选对象不留任何残留：表单 / 列表 / 数据集里都不能出现 delta
+    for name, text in got.items():
+        assert "delta" not in text, f"{name} 里还有未勾选对象的残留"
+    assert not any("delta" in n for n in got), sorted(got)
+
+    # 不带 X-Objects / 发头全选（= 全部对象）：产物必须与不发头完全一致
+    # （除每次新生成的 id 与报告里的生成时间外），含 zip comment。
+    from tests._harness import norm_zip
+
+    base, _ = webui.build_zip(data)
+    again, _ = webui.build_zip(data, objects_header=None)
+    assert norm_zip(base) == norm_zip(again), "不带 X-Objects 的产物变了"
+
+    full, _ = webui.build_zip(data, objects_header=json.dumps(codes))
+    names, xmls, comment = norm_zip(full)
+    assert (names, xmls, comment) == norm_zip(base), \
+        "发头全选的 zip 与不发头不一致（报告多写了一行或条目变了）"
+    assert "对象筛选" not in comment, "k == N 时不该写「对象筛选」行"
+
+    # 编码不存在 → 400 级报错，不静默丢
+    try:
+        webui.build_zip(data, objects_header=json.dumps(["alpha", "nope"]))
+        raise AssertionError("编码不存在时没有报错")
+    except ValueError as exc:
+        assert "nope" in str(exc), str(exc)

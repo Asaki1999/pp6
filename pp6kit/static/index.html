@@ -496,7 +496,10 @@
 
     <div class="review">
       <div class="stack">
+        <div class="ai-batch-switch" id="aiBatchSwitch" hidden></div>
         <div class="ai-result" id="aiResult"></div>
+        <div class="ai-batch-foot" id="aiBatchFoot" hidden></div>
+        <div class="apply-heads" id="aiApplyHeads" hidden></div>
         <div class="panel" id="aiRelPanel" hidden>
           <div class="rel-toolbar"><span class="sub">新对象与已有对象的关联；勾选「建立」后生成父子或平行关系。</span></div>
           <div id="aiRelBox"></div>
@@ -594,6 +597,8 @@
           </nav>
 
           <div class="panel" data-panel="mods">
+            <div id="objPick"></div>
+            <div id="scopeNotices" role="status"></div>
             <div class="mods" id="modList"></div>
             <div class="mods-foot">
               <span class="hint" id="barSummary"></span>
@@ -1220,6 +1225,7 @@
 <script src="/static/projlink.js"></script>
 <script src="/static/pa-layer.js"></script>
 <script src="/static/preflight.js"></script>
+<script src="/static/ai_batch.js"></script>
 <script src="/static/app.js"></script>
 <script src="/static/clone.js"></script>
 <script src="/static/tasks.js"></script>

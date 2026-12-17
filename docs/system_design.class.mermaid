@@ -1,0 +1,249 @@
+classDiagram
+    %% PP6 Studio · 多对象批量导出 zip —— 数据结构与接口
+    %% 约定：标 <<new>> 的是本次新增；标 <<changed>> 的是本次改动；其余保持原样。
+
+    class AiSheet {
+        <<module pp6kit/ai_sheet.py · changed>>
+        +MAX_SHEETS int
+        +summarize(data:bytes, only:str) dict
+        +inventory(data:bytes) dict
+        +_parse_workbook(data:bytes) dict
+        +analyze(summary:dict, cfg:dict, known_objects:list, hint:str, timeout:int) dict
+        +cross_sheet_dupes(parsed:list) list
+        +_avoid_dict_key_clash(bo:Bo) list
+        +avoid_dict_key_clash_batch(bos:list) list
+    }
+
+    class ParseCache {
+        <<new · 进程内>>
+        +key str
+        +parsed list
+        +inventory list
+        +sheet_notices dict
+        +crossDupes list
+        +MAX_ENTRIES int
+    }
+
+    class Webui {
+        <<module pp6kit/webui.py · changed>>
+        +ai_from_sheet(data:bytes, hint:str, with_form:bool, with_list:bool, sheet:str, projlink_header:str, keep_on_conflict:bool) dict
+        +ai_sheet_list(data:bytes) dict
+        +ai_apply_bo(payload:dict, relations_header:str, notices:list, projlink_header:str, probe:dict) tuple
+        +_apply_ai_item(proj:Project, item:dict, ctx:ApplyCtx) Bo
+        +_precheck_batch(proj:Project, items:list) PrecheckResult
+        +ai_relations_batch(payload:dict) dict
+        +build_zip(data:bytes, codes:list, relations_header:str, object_scope:str, projlink_header:str, workflow_all:bool, objects_header:str) tuple
+        +_objects_header(headers) str
+        +_parse_objects_header(raw:str) list
+        +_attribute_issues(proj:Project, issues:list) list
+        +_downgrade_dropped_refs(issues:list, dropped:set) list
+        +_scope_report(proj:Project, sel:list) ScopeReport
+        +build_preflight(data:bytes, objects_header:str, object_scope:str, projlink_header:str, relations_header:str) dict
+        +_header_json(obj:dict) str
+    }
+
+    class ScopeReport {
+        <<new · v3 · 判据只有一处>>
+        +selected int
+        +total int
+        +dropped list
+        +dangling list
+        +notices list
+        +filterLine str
+        +scopeNote str
+        +canBuild bool
+    }
+
+    class ApplyCtx {
+        <<new>>
+        +link_target LinkTarget
+        +link_decisions dict
+        +notices list
+        +src_cfgs dict
+    }
+
+    class PrecheckResult {
+        <<new>>
+        +proj Project
+        +notices list
+        +skipped list
+    }
+
+    class Builder {
+        <<module pp6kit/builder.py · changed>>
+        +build(project:Project, snippets:dict, out_dir:Path, codes:list, db_align:bool, demote_unavailable_links:bool) BuildResult
+        +_pack_all(out:Path, res:BuildResult, prefix:str, name:str) Path
+        +slice_by_mode(project:Project, flow:bool) Project
+        +slice_by_objects(project:Project, codes:list) Project
+        +_slice_project(project:Project, keep:list) Project
+        +normalize_derived_keys(project:Project) list
+        +dangling_object_refs(project:Project, dropped_codes:set) list
+    }
+
+    class DanglingRef {
+        <<new · 护栏 B>>
+        +kind str
+        +owner str
+        +field str
+        +target str
+        +rewritten_to str
+    }
+
+    class Issue {
+        <<validate.py · 不改；parse 侧补一个字段>>
+        +level str
+        +where str
+        +message str
+        +boCode str
+    }
+
+    class Template {
+        <<module pp6kit/template.py · 不改>>
+        +sheet_data(proj:Project) dict
+        +build_workbook(proj:Project, data:dict) Workbook
+    }
+
+    class Project {
+        <<model.py · 不改>>
+        +bos list
+        +forms list
+        +lists list
+        +datasets list
+        +workflows list
+        +form_scripts dict
+        +bo(code:str) Bo
+    }
+
+    class Bo {
+        <<model.py · 不改>>
+        +code str
+        +name str
+        +tbl_name str
+        +fields list
+        +flow_driven bool
+        +project_link bool
+        +field_by_code(code:str) BoField
+    }
+
+    class BoField {
+        <<model.py · 不改>>
+        +code str
+        +name str
+        +type_new str
+        +object_type str
+        +choices list
+        +dict_key() str
+    }
+
+    class BatchItem {
+        <<new · 前端 state.aiBatch.items[]>>
+        +sheet str
+        +kind str
+        +fieldCount int
+        +title str
+        +status str
+        +data dict
+        +error str
+        +conflict bool
+        +seconds float
+        +startedAt int
+        +finishedAt int
+    }
+
+    class AiBatch {
+        <<new · 前端 state.aiBatch>>
+        +v int
+        +batchId str
+        +fingerprint str
+        +fileName str
+        +createdAt int
+        +hint str
+        +running bool
+        +aborted bool
+        +items list
+    }
+
+    class BatchRunner {
+        <<new · app.js>>
+        +loadInventory(file:File) Promise
+        +start() Promise
+        +stop() void
+        +retry(sheet:str) Promise
+        +resume() Promise
+        +analyzeOnce(file:File, sheet:str, hint:str, signal:AbortSignal) Promise
+        +persist() void
+        +restore(fingerprint:str) bool
+        +summary() BatchSummary
+    }
+
+    class SheetPickPanel {
+        <<new · app.js · 复用 #aiSheetPick 位置>>
+        +render(batch:AiBatch) void
+        +selectAll() void
+        +selectNone() void
+        +filter(keyword:str) void
+    }
+
+    class ObjectPickPanel {
+        <<new · app.js · #objPick，在 #modList 上方>>
+        +render(objects:list) void
+        +selectAll() void
+        +selectNone() void
+        +touched bool
+        +errorsInScope() list
+        +refreshPreflight() Promise
+    }
+
+    class ScopeNoticeChannel {
+        <<new · v3 · 三条通道>>
+        +preflight() Promise
+        +renderScopeNotices(report:ScopeReport) void
+        +renderAfterBuild(header:str) void
+        +invalidate() void
+    }
+
+    class PreflightCard {
+        <<既有 · preflight.js · test0.04 起>>
+        +renderPreflight(d:dict, picked:list) void
+    }
+
+    class Objects {
+        <<module pp6kit/objects.py · 不改>>
+        +ensure() list
+        +catalog(force:bool) list
+        +dics(force:bool) dict
+        +code_taken(code:str) dict
+        +code_conflict_message(hit:dict) str
+    }
+
+    class Relations {
+        <<module pp6kit/relations.py · 不改>>
+        +analyze(project:Project, catalog:RelationCatalog) dict
+        +parse_decisions(raw:str) dict
+        +apply_confirmations(project:Project, decisions:dict) list
+    }
+
+    AiSheet --> ParseCache : 命中则跳过 openpyxl 解析
+    Webui --> AiSheet : summarize / inventory / analyze
+    Webui --> Builder : slice_by_objects / dangling_object_refs / slice_by_mode / build
+    Webui --> Template : build_workbook
+    Webui --> Objects : code_taken / ensure / resolve_object_fields
+    Webui --> Relations : analyze
+    Webui ..> ApplyCtx : 构造
+    Webui ..> PrecheckResult : 返回
+    Webui ..> Issue : _attribute_issues 补 boCode
+    Webui ..> ScopeReport : _scope_report（build 与 preflight 共用）
+    Builder --> Project : 浅拷贝切片
+    Builder ..> DanglingRef : 护栏 B 产出
+    Project "1" o-- "many" Bo
+    Bo "1" o-- "many" BoField
+    AiBatch "1" o-- "many" BatchItem
+    BatchRunner --> AiBatch : 驱动状态机
+    BatchRunner --> SheetPickPanel : 渲染
+    BatchRunner ..> Webui : POST /api/ai/sheet?sheet=&keepOnConflict=1
+    ObjectPickPanel ..> Issue : errorsInScope 按 boCode 过滤
+    ObjectPickPanel ..> Webui : POST /api/build (X-Objects)
+    ScopeNoticeChannel ..> Webui : POST /api/build/preflight
+    ScopeNoticeChannel ..> Webui : 读 X-Scope-Notices 响应头
+    ScopeNoticeChannel ..> ScopeReport : 渲染到 #scopeNotices（独立容器）
+    PreflightCard ..> Issue : status/chip 改 errorsInScope，明细仍整份

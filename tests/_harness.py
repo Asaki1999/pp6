@@ -93,6 +93,40 @@ def xlsx(sheets: dict[str, list[dict]]) -> bytes:
     return buf.getvalue()
 
 
+# ---------------------------------------------------------------- 条目清单型样本
+# 「条目序号｜待填写条目｜功能设置｜选项」——批量用例的公共样本。
+# 每张表的行写成 [字段名, 功能设置, 选项]（选项可省），序号列由 helper 自动补。
+
+ITEMLIST_HEADER = ["条目序号", "待填写条目", "功能设置", "选项"]
+
+
+def itemlist_xlsx(sheets: dict) -> bytes:
+    """造一份「条目清单型规格表」多表工作簿（批量用例的公共样本）。
+
+    ``sheets = {"科技创新成果": [["成果名称", "手动输入文本", ""], ...], "空表": []}``
+    - 值为 ``[]`` 或 ``None`` → 一格都不写，造出**空表**（清单页要能说「另有 k 张空表未列出」）；
+    - 每一行至少要有「字段名 + 功能设置」，功能设置里带强控件词（下拉/手动输入/
+      上传附件…）才会被 ``ai_sheet._itemlist_from_grid`` 认成条目清单。
+    """
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    wb.remove(wb.active)
+    for name, rows in sheets.items():
+        ws = wb.create_sheet(name)
+        if not rows:
+            continue                      # 空表：一个格子都不写
+        ws.append(ITEMLIST_HEADER)
+        for i, row in enumerate(rows, start=1):
+            cells = [str(c) if c is not None else "" for c in row]
+            while len(cells) < 3:
+                cells.append("")
+            ws.append([i, cells[0], cells[1], cells[2]])
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
 def read_xlsx_rows(data: bytes, sheet: str) -> list[dict]:
     """把产出的 xlsx 读回成 [{表头: 值}]，用于断言反解结果。"""
     from openpyxl import load_workbook
@@ -229,6 +263,47 @@ def native_zip(name: str = "项目.zip") -> bytes:
 
 
 # ---------------------------------------------------------------- 解析断言工具
+
+# 雪花 id（属性里是 id="…"，嵌在 JSON 里是裸数字）每次出包都新生成
+_ID_RE = re.compile(r"\d{15,}")
+# 表单容器名带 7 位短 id（pp6kit.ids.short_id，每次出包都新生成）
+_SHORT_RE = re.compile(
+    r'\b(fieldset|gridLayout|card|grid|tabs|tablelayout|label)_[a-z0-9]{7}\b')
+# 嵌在 fieldOptions JSON 里的 7 位短 id（"id":"4da9tg2" / "parentId":"1qh966n"，
+# XML 里被转义成 &quot;）。两侧同样归一，误伤也只是降低灵敏度，不会误报。
+_SHORT_JSON_RE = re.compile(
+    r'((?:&quot;|"))([a-z0-9]{7})((?:&quot;|"))')
+# 出包时写进 XML 属性里的生成时间（createTime / updateTime，ISO 秒级）。
+# docstring 说「除 id 与时间戳外一致」，但之前没归一化它们：两次出包恰好跨秒
+# 时 BO90 / WEB66 会随机报「产物不一致」——是秒边界竞态，不是产品回归。
+_TS_ATTR_RE = re.compile(
+    r'\b(createTime|updateTime)="[^"]*"')
+
+
+def norm_zip(data: bytes) -> tuple[list[str], dict[str, str], str]:
+    """把一个出包结果归一成可比对的形式：条目名 + XML 文本 + zip 注释。
+
+    两次出包**必然**不同（每次新生成 snowflake id、报告里带生成时间），所以
+    「逐字节一致」在本项目里只能断言到「除生成 id 与时间戳外完全一致」——
+    这已经足够抓住「多写一行报告 / 少带一个条目 / 多一个提示」这种漂移。
+
+    返回 ``(条目名列表, {条目名: 归一后的 XML}, 归一后的注释)``。
+    """
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        names = sorted(z.namelist())
+        texts = {}
+        for n in names:
+            if not n.endswith(".xml"):
+                continue
+            text = _ID_RE.sub("X", z.read(n).decode("utf-8"))
+            text = _SHORT_RE.sub(r"\1_RAND", text)
+            text = _TS_ATTR_RE.sub(r'\1="TS"', text)
+            texts[n] = _SHORT_JSON_RE.sub(r"\1RAND\3", text)
+        comment = z.comment.decode("utf-8")
+    comment = "\n".join(line for line in comment.splitlines()
+                        if not line.startswith("生成时间:"))
+    return names, texts, comment
+
 
 def unzip(data: bytes) -> dict[str, bytes]:
     with zipfile.ZipFile(io.BytesIO(data)) as z:
