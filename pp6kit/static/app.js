@@ -168,6 +168,11 @@ const state = {
   // 只发勾上的（true）——没勾的就是「保留我方」，服务端不需要知道它们。
   // 换文件时清空（字段编码换了一批），拨开关重解析时保留。
   plAlign: {},
+  // 「从{目标}引入字段」选择器里确认过的字段：{ 对象编码: [目标字段编码, ...] }。
+  // 只放**目标侧**的字段编码（定义一律由服务端从字段快照取，不信任前端给的）。
+  // 只在非空时进决策头 —— 空数组不发，保证「没引入」的请求形态与老版本逐字节相同。
+  // 换文件 / 换关联目标 / 取消关联时清掉：编码属于上一个目标对象，留着会静默引错字段。
+  plAdd: {},
   // 用户上传的目标对象 zip 快照 token（没连库、或库里查不到时用它代替字段池）。
   // 每次 parse/build 都随 X-Project-Link.snapshot 发回服务端。
   plSnapshotToken: "",
@@ -364,6 +369,8 @@ async function handleFile(file, { fromAi = false, quiet = false } = {}) {
     // 换文件 → 上一份的「按项目覆盖」勾选也作废：字段编码换了一批，
     // 留着会给新文件里同名编码的字段套上旧勾选（服务端还会当成有效决策）
     state.plAlign = {};
+    // 换文件 → 上一份「引入的字段」同样作废（目标字段编码也是上一批的）
+    state.plAdd = {};
     // 分析完先弹「相近字段确认」，用户选完/保留后才渲染预览（结果页）。
     // 只在普通导入 / AI 套用走这条；流程页的 quiet 上传仍直接出结果（不抢页面）。
     state.plDeferred = false;
@@ -596,6 +603,7 @@ function applyPlTarget(t, token = "") {
   }
   state.plSnapshotToken = token || "";
   state.plSnapshotStatus = null;
+  plAddClear();                 // 换了目标对象：上一份「引入的字段」编码不属于它了
   syncPlTargetUI();
 }
 
@@ -609,6 +617,7 @@ async function resolvePlTarget({ silent = false } = {}) {
     state.plTargetError = "";
     state.plSnapshotToken = "";
     state.plSnapshotStatus = null;
+    plAddClear();
     syncPlTargetUI();
     return true;
   }
@@ -673,6 +682,7 @@ async function reparseForTarget() {
   if (!Object.keys(state.plLinked || {}).length) {
     state.plLinked = plPreDecisions(state.data.objects) || {};
   }
+  plAddClear();                 // 目标对象换了：引入的编码是上一个目标的，全部作废
   const header = projLinkHeader();
   if (!header) return;
   setLoading(true, `正在按「${plTargetLabel()}」重新分析…`);
@@ -710,6 +720,7 @@ function bindPlTarget() {
       state.plTargetError = "";
       state.plSnapshotToken = "";
       state.plSnapshotStatus = null;
+      plAddClear();             // 目标类型换了：上一份「引入的字段」全部作废
       syncPlTargetUI();
       if (state.plTargetKind === "other") {
         if (input) input.focus();
@@ -1293,6 +1304,8 @@ function projLinkHeader() {
   const objects = {};
   const codes = new Set(Object.keys(state.plLinked || {}));
   Object.keys(state.plAlign || {}).forEach((code) => codes.add(code));
+  // 「引入」只记目标字段编码数组（state.plAdd）——定义一律服务端从快照取
+  Object.keys(state.plAdd || {}).forEach((code) => codes.add(code));
   codes.forEach((code) => {
     const entry = {};
     if (Object.prototype.hasOwnProperty.call(state.plLinked, code)) {
@@ -1308,6 +1321,9 @@ function projLinkHeader() {
       else if (typeof val === "string" && val) picked[field] = val;
     });
     if (Object.keys(picked).length) entry.align = picked;
+    // 空数组不发：add 缺省 = 不引入，产物与改动前逐字节相同（G3）
+    const adds = (state.plAdd && state.plAdd[code]) || [];
+    if (adds.length) entry.add = adds.slice();
     if (Object.keys(entry).length) objects[code] = entry;
   });
   if (!Object.keys(objects).length) return null;
@@ -1413,6 +1429,94 @@ async function applyProjectPicks() {
   }
 }
 
+/* 手动引入的字段决策清理：不传 code 清全部、传 code 只清那个对象。
+ * 目标对象 / 关联开关 / Excel 文件一变，上一份目标字段编码就不再属于当前目标，
+ * 留着会带着过期编码重新解析（服务端只能忽略，用户却看不出为什么）。 */
+function plAddClear(code) {
+  const all = state.plAdd || {};
+  if (!code) { state.plAdd = {}; return; }
+  if (Object.prototype.hasOwnProperty.call(all, code)) {
+    const next = Object.assign({}, all);
+    delete next[code];
+    state.plAdd = next;
+  }
+}
+
+/* 带当前决策头（linked / align / add）重新解析，写回 state.data 并重画。
+ * 预览与 zip 读同一份决策（projLinkHeader），所以预览一定等于产物。
+ * 失败向上抛 —— 调用方自己决定怎么收尾（弹窗保持打开 / 勾选保留）。 */
+async function parseWithPlDecision() {
+  if (!state.file) throw new Error("示例数据没有源文件：请先上传 Excel 再引入字段");
+  const buf = await state.file.arrayBuffer();
+  const headers = { "Content-Type": "application/octet-stream" };
+  const plHeader = projLinkHeader();
+  if (plHeader) headers["X-Project-Link"] = plHeader;
+  const res = await fetch("/api/parse", { method: "POST", body: buf, headers });
+  const data = await res.json();
+  if (!data.ok) throw new Error(data.error || "解析失败");
+  state.data = data;
+  resetParseArtifacts();
+  state.plModalShown = true;        // 引入后别再自动弹「相近字段确认」
+  renderAll();
+  return data;
+}
+
+/* 选择器里点「引入 N 个字段」：把勾选并进 state.plAdd → 带决议重新解析。
+ * 成功才关弹窗；失败弹窗保持打开、勾选保留（keepPicked + keepCodes 重开），
+ * toast 放服务端原文 —— 「物理列 grade_id_ 已被本对象字段占用」这种话用户得自己看。
+ * 只发目标字段编码：定义一律由服务端从字段快照取（前端给了也不认）。 */
+async function applyAddedPicks() {
+  const P = window.ProjLinkAdd;
+  if (!P || !window.ProjLink || !window.ProjLink.openAddPicker) return;
+  const got = P.collect() || {};
+  const code = Object.keys(got)[0];
+  if (!code) return;
+  const picked = (got[code] || []).slice();
+  const prev = state.plAdd || {};
+  const merged = Object.assign({}, prev);
+  if (picked.length) merged[code] = picked;
+  else delete merged[code];          // 一个都没勾：不留空键（空数组不进决策头）
+  state.plAdd = merged;
+  const btn = $("#plAddGo");
+  if (btn) btn.disabled = true;
+  setLoading(true, "正在按引入的字段重新分析…");
+  try {
+    await parseWithPlDecision();
+    P.closePicker();
+    toast(`已引入 ${picked.length} 个字段`, 5000);
+  } catch (err) {
+    state.plAdd = prev;              // 服务端没接受 → 回滚，不留一份假勾选
+    window.ProjLink.openAddPicker(code, {
+      keepPicked: true, keepCodes: picked, error: err.message || "引入失败",
+    });
+    toast("引入字段失败：" + (err.message || "未知错误"), 6000);
+  } finally {
+    if (btn) btn.disabled = false;
+    setLoading(false);
+  }
+}
+
+/* 「已引入」区块每行的「移除」：从 state.plAdd 去掉这个编码再重新解析 ——
+ * 字段与三张表单的控件一起消失（决策驱动，无残留）。 */
+async function removeAddedField(objectCode, fieldCode) {
+  const prev = state.plAdd || {};
+  const list = (prev[objectCode] || []).filter((c) => c !== fieldCode);
+  const merged = Object.assign({}, prev);
+  if (list.length) merged[objectCode] = list;
+  else delete merged[objectCode];
+  state.plAdd = merged;
+  setLoading(true, "正在移除引入的字段…");
+  try {
+    await parseWithPlDecision();
+    toast(`已移除引入的字段 ${fieldCode}`, 5000);
+  } catch (err) {
+    state.plAdd = prev;
+    toast("移除引入的字段失败：" + (err.message || "未知错误"), 6000);
+  } finally {
+    setLoading(false);
+  }
+}
+
 /* 对象卡片上的「关联项目」开关：拨一下就带决策头重新解析（预览即时生效）。
  * 只改 bo.project_link，不动字段定义；字段对齐仍由后端 apply 负责。 */
 async function toggleProjLink(code, checked, input) {
@@ -1429,11 +1533,15 @@ async function toggleProjLink(code, checked, input) {
   }
   const had = Object.prototype.hasOwnProperty.call(state.plLinked, code);
   const prev = state.plLinked[code];
+  // 取消关联时这个对象的「引入字段」决策一并作废（没关联就不会引入，
+  // 留着就是一份永远不会生效、却会跟着决策头走的脏数据）
+  const prevAdd = (state.plAdd || {})[code] || null;
   // 提示里用中文对象名：卡片上写的是「采购申请」+ 编码 chip，只回报编码
   // （demo_purchase）用户得自己对一遍才知道是哪个对象
   const found = ((state.data && state.data.objects) || []).find((o) => o.code === code);
   const label = found ? `${found.name}（${code}）` : code;
   state.plLinked[code] = !!checked;
+  if (!checked) plAddClear(code);
   if (input) input.disabled = true;
   setLoading(true, `正在按「关联${plTargetLabel()}」重新分析…`);
   try {
@@ -1460,6 +1568,9 @@ async function toggleProjLink(code, checked, input) {
     // 回滚到拨之前的那一次决策（不是无条件 true/false：之前可能压根没决策）
     if (had) state.plLinked[code] = prev;
     else delete state.plLinked[code];
+    if (!checked && prevAdd) {          // 被清掉的引入决策也要还回去
+      state.plAdd = Object.assign({}, state.plAdd, { [code]: prevAdd });
+    }
     if (input) { input.checked = !checked; input.disabled = false; }
     toast(`按「关联${plTargetLabel()}」重新分析失败：` + err.message, 6000);
   } finally {
@@ -4507,6 +4618,34 @@ function bind() {
       if (e.key === "Escape" && !plModal.hidden) dismiss();
     });
   }
+  /* 「从{目标}引入字段」的四个动作：入口 / 确认 / 移除 / 跳第 1 步。
+   * 一律 document 委托 —— 对齐页签每次 render() 都整块重画，绑在元素上的处理器会
+   * 被换掉；选择器弹窗内部（勾选 / 搜索 / 全选 / 关闭）由 pa-layer.js 自己委托。 */
+  document.addEventListener("click", (e) => {
+    const t = e.target;
+    if (!t || !t.closest) return;
+    const openBtn = t.closest("[data-pa-open]");
+    if (openBtn) {
+      if (window.ProjLink && window.ProjLink.openAddPicker) {
+        window.ProjLink.openAddPicker(openBtn.getAttribute("data-pa-open") || "");
+      }
+      return;
+    }
+    if (t.closest("#plAddGo")) { applyAddedPicks(); return; }
+    const rm = t.closest("[data-pa-remove]");
+    if (rm) {
+      removeAddedField(rm.getAttribute("data-pa-object") || "",
+                       rm.getAttribute("data-pa-remove") || "");
+      return;
+    }
+    if (t.closest('[data-pa-goto="1"]')) {
+      // 「去核对或上传{目标}包」：目标快照在**第 1 步**的关联目标区里配
+      if (window.ProjLinkAdd) window.ProjLinkAdd.closePicker();
+      goStep(1);
+      toast(`请先在第 1 步核对或上传${plTargetLabel()}包`, 6000);
+    }
+  });
+
   const plOpen = $("#btnPlModal");
   if (plOpen) {
     plOpen.onclick = () => {
@@ -4622,8 +4761,8 @@ window.PP6TaskBridge = {restore: async (record, file) => {
   state.file=file;state.data=data;
   switchMode(headers['X-Workflow-All']==='1' ? 'workflow' : 'import');
   state.restoredObjectScope=headers['X-Object-Scope'] ?? null;
-  state.plLinked={};state.plAlign={};state.plSnapshotToken='';
-  Object.entries(link.objects||{}).forEach(([code,value])=>{if ('linked' in value) state.plLinked[code]=value.linked;state.plAlign[code]=value.align||{};});
+  state.plLinked={};state.plAlign={};state.plSnapshotToken='';state.plAdd={};
+  Object.entries(link.objects||{}).forEach(([code,value])=>{if ('linked' in value) state.plLinked[code]=value.linked;state.plAlign[code]=value.align||{};if (Array.isArray(value.add) && value.add.length) state.plAdd[code]=value.add.slice();});
   state.plTargetKind=link.target?'other':'project';state.plTarget=link.target||null;
   state.buildReport=null;state.packageMode='predict';
   renderAll();

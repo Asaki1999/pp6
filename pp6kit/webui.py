@@ -27,7 +27,8 @@ from pathlib import Path
 
 from . import ai_bo, ai_form, ai_list, ai_sheet, ai_wf, blueprint, fieldtypes, naming, objects
 from . import patch as bo_patch
-from .builder import build, ensure_default_workflow, ensure_project_links, package_name
+from .builder import (build, ensure_added_controls, ensure_default_workflow,
+                      ensure_project_links, package_name)
 from .model import (
     FORM_BUNDLE,
     FORM_CREATE,
@@ -445,6 +446,12 @@ def parse_excel(data: bytes, projlink_header: str | None = None) -> dict:
 
     try:
         project_align = _projlink.analyze(proj, decisions=decisions, target=target)
+    except _projlink.AddConflictError:
+        # 引入字段撞编码 / 物理列：这是**决策**不合法，不是「分析失败」。
+        # 不能降级成「项目对齐分析失败」的面板——那样预览里什么都看不到，
+        # 用户还会以为只是分析坏了；这里直接把原话交给路由层（400），
+        # 与 /api/build 同一个失败、同一句话（预览 ≠ 产物是 FR-03 的红线）。
+        raise
     except Exception as exc:                     # noqa: BLE001
         project_align = {"status": "unavailable", "notice": f"项目对齐分析失败：{exc}",
                          "snapshotSource": "unavailable", "snapshotSourceLabel": "无",
@@ -497,6 +504,9 @@ def parse_excel(data: bytes, projlink_header: str | None = None) -> dict:
     # 预览不补的话用户看不到它会多出一个字段。
     try:
         notices.extend(ensure_project_links(proj))
+        # 手动引入的字段（决策头里的 add）：链接字段补完再补它们自己的控件。
+        # 预览必须与出包一致——不补的话字段有了、表单里却选不到它。
+        notices.extend(ensure_added_controls(proj))
     except ValueError as exc:
         # 链接字段补不出来（自关联 / project_id_ 被占）同样降级成校验错误，
         # 页面照常给出其余结果，用户改完表再上传
@@ -723,6 +733,7 @@ def build_zip(data: bytes, codes: list[str] | None = None,
             # 一行汇总（PRD P1-2 要求 zip comment 里能一眼看到做过对齐）
             _title = "项目对齐" if target.is_project else f"{target.name}对齐"
             lines.insert(4, f"{_title}: 新增 {_s.get('linkFields', 0)} / "
+                            f"引入 {_s.get('added', 0)} / "
                             f"对齐 {_s.get('aligned', 0)} / 跳过 {_s.get('skipped', 0)}")
         if scope == "workflow":
             # 这一包是从「流程模式」工作区导出的：只有流程模式的对象，
@@ -859,6 +870,11 @@ def confirmed_excel(data: bytes, relations_header: str | None = None,
             proj.link_target = target
             _projlink.apply(proj, align_decisions, target=target)
         for note in ensure_project_links(proj):
+            if note not in rel_notices:
+                rel_notices.append(note)
+        # 手动引入的字段也要落进确认版 Excel（2_字段 / 2.1_表格列 / 4_表单控件 三张
+        # 表都由 template.sheet_data 从模型写回，字段与控件补齐即自动带上）
+        for note in ensure_added_controls(proj):
             if note not in rel_notices:
                 rel_notices.append(note)
         # 确认版 Excel 是用户的下一份底稿：每个对象的「自身的值来源」也要
@@ -1149,6 +1165,8 @@ def _llm_conf() -> dict:
 
 def _connect():
     cfg = _db_conf()
+    if not nlq_store.db_enabled(cfg):
+        raise ValueError("数据库连接已关闭，在「系统设置 → 数据库连接」里开启")
     if not cfg.get("host"):
         raise ValueError("还没有配置数据库连接")
     return nlq_introspect.connect(
@@ -1189,7 +1207,7 @@ def nlq_actions() -> dict:
         "ok": True,
         "ready": {
             "llm": bool(nlq_llm.active_channels(_llm_conf())),
-            "db": bool(db.get("database")),
+            "db": bool(db.get("database")) and nlq_store.db_enabled(db),
         },
     })
     return out
@@ -1199,6 +1217,8 @@ def nlq_config() -> dict:
     db = dict(_db_conf())
     llm = _llm_conf()
 
+    # 开关：老配置没有这个键 → 回传 True，前端按「开」渲染
+    db["enabled"] = nlq_store.db_enabled(db)
     db["password_set"] = bool(db.get("password"))
     db.pop("password", None)          # 不回传密码
 
@@ -1602,6 +1622,7 @@ def project_snapshot_status() -> dict:
         str(cfg.get("host") or "").strip()
         and str(cfg.get("user") or "").strip()
         and str(cfg.get("database") or "").strip()
+        and nlq_store.db_enabled(cfg)
     )
     try:
         snap = _pl.load_snapshot()
@@ -1654,6 +1675,19 @@ def nlq_save_config(payload: dict) -> dict:
                     "你现在这个只有 32 位，可能只复制了前半段")
     _SCHEMA_CACHE.clear()
     return {"ok": True, "warnings": warnings}
+
+
+def nlq_set_db_enabled(payload: dict) -> dict:
+    """数据库连接总开关：只改开关，不动已填的连接信息。
+
+    关了之后：_connect() 直接拒绝、各处的「数据库就绪」判断一律为假，
+    界面按「未连接数据库」行事（读库功能改走导入 zip 等回退）；
+    连接字段留着，下次打开开关就恢复。
+    """
+    if "enabled" not in payload:
+        raise ValueError("缺少 enabled 参数")
+    nlq_store.set_db_enabled(bool(payload.get("enabled")))
+    return {"ok": True, "enabled": nlq_store.db_enabled()}
 
 
 def nlq_test_llm(payload: dict) -> dict:
@@ -4139,6 +4173,9 @@ class Handler(BaseHTTPRequestHandler):
                            name)
             elif self.path == "/api/nlq/save-config":
                 self._json(nlq_save_config(json.loads(self._body())))
+            elif self.path == "/api/nlq/db-enabled":
+                # 连接总开关：只改开关，不动已填的连接信息
+                self._json(nlq_set_db_enabled(json.loads(self._body())))
             elif self.path == "/api/nlq/test-llm":
                 self._json(nlq_test_llm(json.loads(self._body())))
             elif self.path == "/api/nlq/ask":
@@ -4360,9 +4397,16 @@ class Handler(BaseHTTPRequestHandler):
         决策头本身非法（不是 JSON / version≠1）在路由层就已经抛出来了，
         不会走到这里——那是**请求**的问题，与 /api/build 的 WEB25 用例同口径回 400。
         """
+        from .projlink import AddConflictError
+
         try:
             data = self._body()
             return parse_excel(data, projlink_header)
+        except AddConflictError:
+            # 引入字段撞编码 / 物理列：与「决策头非法」同一档（**决策**的问题），
+            # 回 400 把原话交给前端 —— 不能按「坏文件」兜成 200 + ok:false，
+            # 否则 /api/parse 与 /api/build 对同一份决策的说法就不一样了（QA 抓到）。
+            raise
         except Exception as exc:
             traceback.print_exc()
             return {"ok": False, "error": str(exc)}

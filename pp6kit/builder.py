@@ -453,6 +453,65 @@ def ensure_project_links(project: Project,
     return notices
 
 
+def ensure_added_controls(project: Project) -> list[str]:
+    """给「手动引入的字段」补表单控件：已展开的 create / detail / condition 都要有。
+
+    为什么必须单独一步（设计 §4.5 / F6）：``blueprint.expand`` 只展开
+    ``kind=bundle`` 的表单；用户手写过 3_表单 / 4_表单控件 的对象，那些表单**不会**
+    再按字段重生成控件。引入的字段是对齐之后才多出来的（``projlink._apply_adds``），
+    不补的话：字段有了、表单里却选不到它（界面等于没生效）。
+
+    三条口径：
+      · 只补 ``added_from_target=True`` 且 ``is_link=False`` 的字段——链接字段走
+        ``_ensure_link_control``（那个还要置顶，两者不能混）；
+      · 幂等：按控件 ``name == 字段编码`` 去重，预览 + 出包连跑两次不会长出第二个；
+      · 位置**追加到表单末尾**（只有链接字段置顶），用户原有的控件顺序一个不动。
+
+    控件类型走 ``blueprint.control_for(field, form.kind)``：新建表单的关联字段是
+    ``linkdata``、详情/条件表单是 ``selectObject``，不能一种类型铺到底（F7 的坑）。
+    """
+    notices: list[str] = []
+    touched: list[str] = []
+    for form in project.forms:
+        bo = project.bo(form.bo_code)
+        if bo is None:
+            continue
+        names = {x.name for x in form.fields}
+        for f in sorted(bo.fields, key=lambda x: x.sn):
+            if not getattr(f, "added_from_target", False) or f.is_link:
+                continue
+            if f.code in names:
+                continue                      # 幂等：这张表单已经有它的控件了
+            ctrl = blueprint.control_for(f, form.kind)
+            form.fields.append(FormField(
+                form_key=form.key,
+                name=f.code,
+                label=f.name,
+                field_type=ctrl,
+                # 子表 / 大文本横向铺满：与 blueprint.fields_from_bo 同口径
+                full_row=f.type_new in ("clob", "table"),
+                # 编辑态的关联控件要挂值来源（下面 _ensure_value_sources 会指到真正的
+                # 数据集 key）；详情/条件态（selectObject）不能挂——线上详情表单就是
+                # 「selectObject + boCode + 没有 value_source」的形态
+                value_source=("" if ctrl == "selectObject" else f.value_source()),
+                table_columns=list(f.table_columns or []),
+            ))
+            names.add(f.code)
+            if f.code not in touched:
+                touched.append(f.code)
+    if not touched:
+        return notices
+    notices.append(
+        "已给引入的字段补表单控件：" + "、".join(touched)
+        + "（追加在表单末尾；「XX选择」链接字段仍置顶）")
+    # 值来源接线：新控件的 value_source 现在是「对象编码」（blueprint 的默认填法），
+    # 得由 _ensure_value_sources 指到真正的数据集 key。这里必须**再跑一次**——
+    # 上面那批控件是它上一次跑完之后才加进来的（ensure_project_links 末尾那次）。
+    # announce=False：值来源建没建好前面已经报过，不再重复一句。
+    notices.extend(blueprint._ensure_value_sources(project, announce=False))
+    return notices
+
+
 def _write_zip(out_dir: Path, folder: str, entry_name: str, content: str) -> tuple[Path, str]:
     out_dir.mkdir(parents=True, exist_ok=True)
     entry = f"{folder}/{entry_name}"
@@ -1143,6 +1202,12 @@ def build(project: Project, snippets: dict, out_dir: Path | None = None,
         # 在详情表单与 gen_bo 之前 → 字段与控件都会被生成。
         for line in ensure_project_links(project,
                                          announce_value_sources=plan.has("value")):
+            res.notices.append(line)
+
+        # 手动引入的字段：补表单控件（**必须在 ensure_project_links 之后**，理由同
+        # 架构 D3——四个入口共用、控件要跟着已展开的表单走；也必须在
+        # ensure_system_fields 之后，那时 sn 才排定）。幂等，没有引入字段时零动作。
+        for line in ensure_added_controls(project):
             res.notices.append(line)
 
         # 更新导入：目标库已有字段的类型/长度锁回去（平台不支持 ALTER COLUMN）

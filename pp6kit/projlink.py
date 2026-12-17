@@ -34,7 +34,7 @@ from pathlib import Path
 
 from . import fieldtypes as _ft
 from . import naming
-from .model import Bo, BoField, camel_to_snake
+from .model import Bo, BoField, TableColumn, camel_to_snake
 from .resources import resource_root, work_dir
 
 # ---------------------------------------------------------------- 常量
@@ -1353,10 +1353,15 @@ def db_config() -> dict:
 
 
 def db_is_configured(cfg: dict | None = None) -> bool:
+    """目标库能不能用：连接信息填齐 且 连接总开关是开的。
+
+    开关关了就等于「没连数据库」——界面据此回退到导入 zip / 随包快照。
+    """
     cfg = cfg if cfg is not None else db_config()
     return bool(str(cfg.get("host") or "").strip()
                 and str(cfg.get("user") or "").strip()
-                and str(cfg.get("database") or "").strip())
+                and str(cfg.get("database") or "").strip()
+                and cfg.get("enabled", True))
 
 
 def _db_connect(cfg: dict | None = None):
@@ -2413,6 +2418,11 @@ def analyze(project, snap: Snapshot | None = None,
 
     2026-11-15 口径：只有直接对应（E0 同族唯一）自动覆盖；其余进 ``pending``，
     等用户在弹窗里逐条勾。``pendingCount`` = 需要用户看一眼的条数。
+
+    2026-12-16 追加（手动引入）：``items[].addable`` 是「目标有、本对象没有」的
+    可引入清单（每项带 ``status`` / ``reason``，七个状态由服务端算好）；
+    ``items[].added`` 是本次决策**已引入**的字段。两者一律只读——analyze 绝不改
+    Project（红线 1），``_apply_adds`` 在这里走 dry_run。
     """
     # 快照 token：用户上传目标对象包后，preview（analyze）和 build（apply）必须用同一份，
     # 否则页面上看到的是「随包快照」的对齐结果，出包却按上传包改字段——两边对不上。
@@ -2426,21 +2436,26 @@ def analyze(project, snap: Snapshot | None = None,
     added_links: list[dict] = []
     new_fields: list[dict] = []
     summary = {"linkedObjects": 0, "exact": 0, "similar": 0, "skipped": 0,
-               "linkFields": 0, "diffs": 0, "addedLinks": 0, "newFields": 0}
+               "linkFields": 0, "diffs": 0, "addedLinks": 0, "newFields": 0,
+               "addable": 0, "added": 0}
     warnings = list(snap.warnings)
     notices: list[str] = []
 
     for bo in project.bos:
         if not getattr(bo, "project_link", False):
+            # 没勾「关联」的对象：引入入口不出现（§4.6 档位），两个键照样给空数组，
+            # 前端不用判 undefined
             items.append({"objectCode": bo.code, "objectName": bo.name, "linked": False,
                           "updateMode": bool(getattr(bo, "exist_id", "") or ""),
                           "linkField": None, "exact": [], "similar": [],
                           "pending": [], "relations": [], "relationSummary": {},
                           "pendingCount": 0,
-                          "conflicts": [], "skipped": [], "diffCount": 0})
+                          "conflicts": [], "skipped": [], "diffCount": 0,
+                          "addable": [], "addableCount": 0,
+                          "added": [], "addedCount": 0})
             continue
-        plan = _plan_object(bo, pool, ((decisions or {}).get("objects") or {}).get(bo.code),
-                            "excel", project, target)
+        d = ((decisions or {}).get("objects") or {}).get(bo.code) or {}
+        plan = _plan_object(bo, pool, d, "excel", project, target)
         summary["linkedObjects"] += 1
         # summary 里的 exact / similar 仍然按**证据强度**分（E0 vs 相近规则），
         # 但只统计**这次真的要应用**的那些（auto + 已确认）
@@ -2475,6 +2490,21 @@ def analyze(project, snap: Snapshot | None = None,
             "fieldName": s.get("fieldName") or s.get("fieldCode", ""),
         } for s in plan.skipped if s.get("kind") == "no_match")
 
+        # 手动引入（只读）：可引入清单 + 本次决策会引入的字段。判定按「对齐改名后的
+        # 终态」算（own_maps），因为 apply 里引入排在改名之后——不这么算会出现
+        # 「预览说没有可引入的、出包却真加了字段」，预览就不等于产物了（G2）。
+        taken = _taken_of(plan)
+        own_maps = _own_maps(bo, plan.aligned)
+        addable = addable_fields(bo, pool, taken, target, own_maps=own_maps)
+        added_rows, add_warnings = _apply_adds(
+            bo, d.get("add"), pool, taken, target,
+            dry_run=True, strict=False, own_maps=own_maps)
+        if add_warnings:
+            plan.warnings.extend(add_warnings)
+        obj_added = [_added_payload(r) for r in added_rows]
+        summary["addable"] += sum(1 for x in addable if x["status"] == ADD_AVAILABLE)
+        summary["added"] += len(obj_added)
+
         items.append({
             "objectCode": bo.code,
             "objectName": bo.name,
@@ -2503,6 +2533,12 @@ def analyze(project, snap: Snapshot | None = None,
             "warnings": plan.warnings,
             "diffs": obj_diffs,
             "diffCount": len(obj_diffs),
+            # 「从目标对象引入字段」：可引入清单（含不可引入的，带 status/reason）
+            # 与本次已引入的字段。前端零业务规则，只渲染
+            "addable": addable,
+            "addableCount": sum(1 for x in addable if x["status"] == ADD_AVAILABLE),
+            "added": obj_added,
+            "addedCount": len(obj_added),
         })
 
     rel_sum = relation_summary(relations)
@@ -2572,6 +2608,11 @@ def parse_decisions(raw: str | None, project=None) -> dict | None:
       "targetCode"    按**指定的**项目字段覆盖（多候选时用户在弹窗下拉里挑的那个；
                       服务端会校验它是不是本字段的候选，不是就忽略并记一条 note）
       false / 缺省     保留我方
+
+    ``objects[code].add`` 是**目标对象的字段编码数组**（手动引入，2026-12-16）：
+    缺省 = 不引入（产物与改动前逐字节相同）；形状不对 / 超上限直接 ValueError
+    → HTTP 400。编码本身不在本包或不在快照池**不算错误**（快照可能换了、Excel
+    可能改过），由 ``analyze`` / ``apply`` 忽略并记一条可读的 warning。
     """
     if raw is None or not str(raw).strip():
         return None
@@ -2594,6 +2635,9 @@ def parse_decisions(raw: str | None, project=None) -> dict | None:
     if not isinstance(objects, dict):
         raise ValueError("X-Project-Link.objects 必须是对象")
     pkg_codes = {b.code for b in getattr(project, "bos", []) or []}
+    # 一次请求最多引入多少字段：header 体积保护（§4.1 / RK-06）。单对象 50、
+    # 全包 200 —— 超过这个量说明用户点错了「全选」，硬扛只会把 header 拼爆。
+    total = 0
     for bo_code, d in objects.items():
         if not isinstance(d, dict):
             raise ValueError(f"决策 {bo_code} 必须是对象")
@@ -2614,6 +2658,23 @@ def parse_decisions(raw: str | None, project=None) -> dict | None:
                     continue
                 raise ValueError(
                     f"决策 {bo_code}.align[{key}] 必须是 true/false 或项目字段编码")
+        # 手动引入（§4.1）：只收**目标字段编码数组**。定义一律服务端从快照取，
+        # 前端给的 type/length/字典一概不认——旧快照算出来的定义一旦过期，
+        # 就是一次写进客户系统的静默错误配置。
+        add = d.get("add")
+        if add is not None:
+            if not isinstance(add, list):
+                raise ValueError(f"决策 {bo_code}.add 必须是目标字段编码数组")
+            for item in add:
+                if not isinstance(item, str) or not item.strip():
+                    raise ValueError(f"决策 {bo_code}.add 必须是目标字段编码数组")
+            if len(add) > ADD_MAX_PER_OBJECT:
+                raise ValueError(
+                    f"一次最多引入 {ADD_MAX_PER_OBJECT} 个字段，请分批")
+            total += len(add)
+            if total > ADD_MAX_TOTAL:
+                raise ValueError(
+                    f"一次最多引入 {ADD_MAX_TOTAL} 个字段，请分批")
     token = str(data.get("snapshot") or "").strip()
     if token and not _TOKEN_RE.match(token):
         raise ValueError("字段快照标识无效，请重新上传业务对象 zip")
@@ -2980,6 +3041,427 @@ def _rewrite_refs(project, bo_code: str, mapping: dict[str, str],
     return hits, sorted(set(script_keys)), notes
 
 
+# ---------------------------------------------------------------- 手动引入字段
+#
+# 用户勾了「关联 XX」之后，只能对齐**他写在 Excel 里**的字段（docs/架构-项目关联
+# 字段-20261114.md）。可现实是他想要「合同上直接带上项目的项目状态 / 汇报类型 /
+# 项目经理」，而那些字段他既没写在 Excel 里，也不想去库里查编码、类型、长度、
+# 全局字典 typeKey 再手填一行——手填必错（没有 dictRef 的「选项」字段会被
+# 生成器当成自定义字典，导入端报「引用的字典不存在」）。
+#
+# 所以给决策头加一个 `add`（目标字段编码数组），服务端**不信任前端给的定义**、
+# 一律从快照池取（与 align 完全同构的选择通道，docs/设计-手动引入关联对象字段
+# -20261216.md §3 方案 A）。三条硬约束：
+#   1. 只传编码、定义服务端取 —— 前端拿旧快照算的 type/length 一旦过期，就是一次
+#      写进客户系统的静默错误配置；
+#   2. `code` / `field_name` 必须与目标侧一致（跨对象数据才互通），撞车就早失败
+#      或忽略并说清楚，绝不悄悄改名；
+#   3. `add` 缺省 = 不引入 —— 不带 add 的请求产物必须与改动前逐字节相同。
+ADD_AVAILABLE = "available"
+ADD_ALREADY = "already"
+ADD_OCCUPIED = "occupied"
+ADD_CONFLICT = "conflict"
+ADD_SYSTEM = "system"
+ADD_SELF = "self"
+ADD_INCOMPLETE = "incomplete"
+
+# 一次请求最多引入多少字段：单对象 50、全包 200（header 体积保护，§4.1 / RK-06）
+ADD_MAX_PER_OBJECT = 50
+ADD_MAX_TOTAL = 200
+
+
+class AddConflictError(ValueError):
+    """手动引入的字段与本对象冲突（编码 / 物理列重复）——整次请求失败。
+
+    为什么单开一个类（虽然继承 ValueError）
+    --------------------------------------
+    这条冲突是**决策不合法**，不是「分析撞到别的异常」。预览（``analyze`` 的
+    dry_run）与出包（``apply``）必须给出**同一句话、同一个失败**：否则会出现
+    「预览里 ``items[].added`` 显示已引入 2 个，点出包却报冲突 400」——
+    预览 ≠ 产物（FR-03 / G2），而且用户在弹窗里看不到任何错。
+    单独成类，调用方（webui 的解析/出包两条链）就能把这一条从「一概兜成
+    ok:false / 降级面板」里挑出来，回 400 把原话交给前端。
+    继承 ValueError：既有的「决策头不合法 → 400」那条链不用改一个字。
+    """
+
+
+def _target_field_column(t: ProjectField) -> str:
+    """目标字段的物理列名：快照没给就按编码推，再过 ``naming.field_column`` 收口。
+
+    补尾 ``_`` 这一步不能省（项目铁律：物理列一律 ``_`` 结尾）。手写快照 / 老快照
+    里 ``field_name`` 可能是缺尾下划线的，落进我们对象就成了「同列两名」。
+    """
+    return naming.field_column(t.field_name or t.code)
+
+
+def _own_maps(bo: Bo, actions: list[AlignAction] | None = None
+              ) -> tuple[dict[str, str], dict[str, str]]:
+    """本对象的 ``{字段编码: 显示名}`` 与 ``{物理列: 显示名}``（可按对齐终态算）。
+
+    为什么要能按「改名后的终态」算：``apply`` 里引入字段排在 ``_apply_renames``
+    之后（§4.2），冲突判定按终态；而 ``analyze`` 在 ``apply`` 之前跑，若按改名前
+    算，就会出现「预览说本对象已有同编码字段、出包却真的引入了」——预览就不等于
+    产物了（G2）。传 ``actions`` 即按对齐后的终码/终列算。
+    """
+    rename_code = {a.field_code: (a.rename_code or a.field_code)
+                   for a in (actions or [])}
+    rename_col = {a.field_code: a.rename_field for a in (actions or []) if a.rename_field}
+    codes: dict[str, str] = {}
+    cols: dict[str, str] = {}
+    for f in bo.fields:
+        code = rename_code.get(f.code, f.code)
+        col = rename_col.get(f.code) or f.resolved_field_name()
+        codes.setdefault(code, f.name or code)
+        cols.setdefault(col, f.name or code)
+    return codes, cols
+
+
+def _add_status(bo: Bo, t: ProjectField, taken: dict[str, str],
+                target: TargetObject, own_codes: dict[str, str] | None = None,
+                own_cols: dict[str, str] | None = None) -> tuple[str, str]:
+    """一个目标字段在本对象上的「可引入性」：返回 ``(status, reason)``。
+
+    状态取值是闭合的 7 个（§4.2），服务端算好、前端零业务规则。判定的先后顺序
+    就是这里的书写顺序：系统字段 → 自关联/链接字段 → 已被对齐认领 → 本对象已有
+    → 物理列被占 → 表格缺列 → 可引入。前面的是「这个字段根本不该出现」，后面的
+    是「能出现但现在不行」；先给更强的理由，用户不用猜。
+    """
+    if t.code in SYSTEM_CODES:
+        return ADD_SYSTEM, "系统字段"
+    if t.code in _EXTRA_NON_BUSINESS:
+        return ADD_SYSTEM, "平台生成的列"
+    if bo.code == target.code:
+        # 自关联（§5 E12）：引入自己的字段等于原地再建一份同编码字段
+        return ADD_SELF, f"本对象就是「{target.name}」自己，无法引入"
+    if t.type_new == "object" and (t.object_type or "") == target.code:
+        # 指向目标对象自己的关联字段 = 链接字段，由 plan_link_field / builder 负责；
+        # 再引入一次就会造出第二个 projectId（§4.4）
+        return ADD_SELF, "链接字段，由「关联」自动补"
+    if own_codes is None or own_cols is None:
+        own_codes, own_cols = _own_maps(bo)
+    if t.code in taken:
+        # 「对齐优先」（§4.4 / E11）：这个目标字段已经被本对象某个字段挂上了
+        # （已对齐或待确认）。**先判它、再判同编码**——预览时本对象那个字段还没
+        # 改名成目标编码，说「已有同编码字段」用户根本对不上号；说「已被 XX 认领」
+        # 他能立刻去改那条字段。
+        return ADD_OCCUPIED, f"已被本对象「{taken[t.code]}」对齐认领"
+    if t.code in own_codes:
+        return ADD_ALREADY, f"本对象已有同编码字段「{own_codes[t.code]}」"
+    col = _target_field_column(t)
+    if col in own_cols:
+        return ADD_CONFLICT, f"物理列 {col} 已被本对象字段「{own_cols[col]}」占用"
+    if t.type_new == "table" and not (t.table_columns or []):
+        # 空表格导入后是个废控件（用户在系统里得自己再配一列一列），不引入
+        return ADD_INCOMPLETE, "表格字段缺列定义"
+    return ADD_AVAILABLE, ""
+
+
+def _taken_of(plan: ObjectPlan) -> dict[str, str]:
+    """已被本对象认领的目标字段：``{目标字段编码: 本对象字段名}``。
+
+    对齐（aligned）与待确认（pending）**都算**：pending 是「这个目标字段已经挂上
+    了、只等用户点头」，引入是加新字段，撞同编码只会造重复列，先不让选。
+    """
+    out: dict[str, str] = {}
+    for a in list(plan.aligned) + list(plan.pending):
+        out.setdefault(a.target.code, a.field_name or a.field_code)
+    return out
+
+
+def addable_fields(bo: Bo, pool: list[ProjectField], taken: dict[str, str],
+                   target: TargetObject | None = None, *,
+                   own_maps: tuple[dict[str, str], dict[str, str]] | None = None
+                   ) -> list[dict]:
+    """只读：本对象还能从目标对象引入哪些字段、每个字段为什么不能引入。
+
+    ``pool``：目标对象的字段快照（``Snapshot.pool()``，已按 sn 排序）。
+    ``taken``：已被本对象对齐/待确认认领的目标字段（见 ``_taken_of``）。
+    ``own_maps``：按「对齐改名后的终态」算好的 {编码: 名} / {物理列: 名}。``apply``
+    里引入排在改名之后，预览按同一份终态算，两边的 status 才不会各说一套（G2）。
+
+    返回**整个池**而不是只返回能用的：弹窗里要同时列出「可引入」与「不可引入
+    （9）」，过滤掉的话用户会以为目标对象没有这个字段。每项 12 个键与落库用的
+    ``BoField`` 一一对应；``objectType`` **只在 typeNew == "object" 时给**
+    ——「没给」和「空串」要能区分，前端据 typeNew 判、不猜 typeLabel 的中文。
+    """
+    target = target or project_target()
+    own_codes, own_cols = own_maps or _own_maps(bo)
+    out: list[dict] = []
+    for t in pool:
+        status, reason = _add_status(bo, t, taken, target, own_codes, own_cols)
+        item: dict = {
+            "code": t.code,
+            "name": t.name,
+            "typeNew": t.type_new,
+            "typeLabel": _type_label(t.type_new),
+            "fieldName": _target_field_column(t),
+            "length": t.length,
+            "dictRef": (t.dict.ref if t.dict is not None else ""),
+            "dictItemCount": (len(t.dict.items) if t.dict is not None else 0),
+            "tableColumnCount": len(t.table_columns or []),
+            "status": status,
+            "reason": reason,
+        }
+        if t.type_new == "object":
+            item["objectType"] = t.object_type or ""
+        out.append(item)
+    return out
+
+
+def _table_columns_from_target(t: ProjectField) -> list[TableColumn]:
+    """快照里的子表列（dict 形态）→ ``TableColumn``（§4.3 逐键照抄）。"""
+    out: list[TableColumn] = []
+    for i, raw in enumerate(t.table_columns or [], start=1):
+        if not isinstance(raw, dict):
+            continue
+        name = str(raw.get("name") or "").strip()
+        if not name:
+            continue
+        width = raw.get("widthPercent", raw.get("width_percent"))
+        try:
+            width = float(width) if width not in (None, "") else None
+        except (TypeError, ValueError):
+            width = None
+        values = raw.get("values", raw.get("choices")) or []
+        out.append(TableColumn(
+            name=name,
+            input_type=str(raw.get("type") or raw.get("input_type") or "varchar"),
+            choices=[str(x) for x in values],
+            dict_ref=str(raw.get("dictRef") or raw.get("dict_ref") or ""),
+            width_percent=width,
+            align=str(raw.get("align") or ""),
+            required=bool(raw.get("required")),
+            precision=_as_int(raw.get("precision")),
+            multiple=bool(raw.get("multiple")),
+            sn=_as_int(raw.get("sn")) or i,
+        ))
+    return out
+
+
+def _bo_field_from_target(t: ProjectField, bo_code: str, sn: int) -> BoField:
+    """目标侧字段定义 → 我方 ``BoField``（快照是唯一真相，不做任何推断）。
+
+    逐键规则（设计 §4.3）：
+      · ``code`` / ``field_name`` / ``name`` 原样照搬 —— v1 不允许改显示名（待拍板
+        Q2），编码与物理列名必须与目标侧一致，跨对象数据才互通；
+      · ``field_name`` 过 ``naming.field_column`` 收口（补尾 ``_``，项目铁律）；
+      · ``datatype`` 留空：交给 ``resolved()`` 按 ``type_new`` 推，与对齐链路一致；
+      · ``object_type``：``dic`` → 字典 ref，``object`` → ``object_type``，其余清空
+        （与 ``_apply_definitions`` 同一口径，别开第二套）；
+      · ``options`` **深拷贝**目标侧，禁止合成 ``optionSource``（架构 R4）；
+      · GLOBAL 字典四个键整体照抄：typeKey 与候选值 key 都是**固定业务码**，
+        按 md5 重算等于换了一套字典，导入端直接不认；
+      · ``is_link=False``：引入字段不置顶，也不走「返回全部业务字段」那条口径；
+      · ``added_from_target=True``：builder 靠它给这批字段补表单控件。
+    """
+    meta = t.dict
+    if t.type_new == "dic":
+        object_type = meta.ref if meta is not None else ""
+    elif t.type_new == "object":
+        object_type = t.object_type or ""
+    else:
+        object_type = ""
+    if meta is not None:
+        # 与 _apply_definitions 一致：全局字典的候选值就是字典项的名字，顺序即字典项
+        choices = [i.name for i in meta.items]
+        choice_groups: dict[str, list[str]] = {}
+    else:
+        choices = [str(x) for x in (t.choices or [])]
+        choice_groups = {k: [str(x) for x in (v or [])]
+                         for k, v in (t.choice_groups or {}).items()}
+    return BoField(
+        bo_code=bo_code,
+        code=t.code,
+        name=t.name or t.code,
+        type_new=t.type_new or "varchar",
+        datatype="",
+        object_type=object_type,
+        length=t.length,
+        precision=t.precision,
+        is_null=t.is_null,
+        is_index=t.is_index,
+        default_value=t.default_value or "",
+        options=copy.deepcopy(dict(t.options or {})),
+        desc=t.desc or "",
+        field_name=_target_field_column(t),
+        sn=sn,
+        is_link=False,
+        added_from_target=True,
+        choices=choices,
+        cascade_parent=t.cascade_parent or "",
+        choice_groups=choice_groups,
+        dict_ref=(meta.ref if meta is not None else ""),
+        dict_name=((meta.name or meta.ref) if meta is not None else ""),
+        dict_stru=((meta.stru_type or "1") if meta is not None else ""),
+        dict_items=([{"key": i.key, "name": i.name, "sn": i.sn} for i in meta.items]
+                    if meta is not None else []),
+        table_columns=_table_columns_from_target(t),
+    )
+
+
+def _added_row(bo: Bo, f: BoField, warnings: list[str]) -> dict:
+    """一条「已引入字段」的报告行；``analyze`` 与 ``apply`` 共用同一个形状。"""
+    return {
+        "objectCode": bo.code,
+        "objectName": bo.name,
+        "code": f.code,
+        "name": f.name,
+        "fieldName": f.resolved_field_name(),
+        # type 是中文标签（对齐链路的历史口径，前端已有渲染）；typeNew/typeLabel 是
+        # 给「已引入」区块与选择器共用一份 metaText() 的结构化版本
+        "type": _type_label(f.type_new),
+        "typeNew": f.type_new,
+        "typeLabel": _type_label(f.type_new),
+        "objectType": f.object_type or "",
+        "dictRef": f.dict_ref or "",
+        "dictItemCount": len(f.dict_items or []),
+        "length": f.length,
+        "tableColumnCount": len(f.table_columns or []),
+        # 更新模式（对象在系统里已存在）会在 apply 里填上「将新增物理列」；
+        # 其它情况为空串——键恒定，前端不用判 undefined
+        "note": "",
+        "warnings": list(warnings),
+    }
+
+
+def _added_payload(row: dict) -> dict:
+    """报告行 → ``analyze.items[].added`` 的一项（与 ``addable`` 同套键）。"""
+    out = {k: v for k, v in row.items()
+           if k not in ("objectCode", "objectName", "warnings", "note")}
+    if out.get("typeNew") != "object":
+        out.pop("objectType", None)      # 非对象类型不给这个键（与 addable 同口径）
+    return out
+
+
+def _apply_adds(bo: Bo, adds, pool: list[ProjectField], taken: dict[str, str],
+                target: TargetObject | None = None, *,
+                dry_run: bool = False, strict: bool = True,
+                own_maps: tuple[dict[str, str], dict[str, str]] | None = None
+                ) -> tuple[list[dict], list[str]]:
+    """把 ``add`` 决策落成字段；冲突早失败，不留半成品。
+
+    ``adds``：决策头里的目标字段编码数组（形状已由 ``parse_decisions`` 校验）。
+    ``taken``：已被对齐/待确认认领的目标字段（**align 优先**，§4.4）。
+    ``dry_run``：只算不写模型 —— ``analyze`` 必须只读（红线 1）。
+    ``strict``：表格字段缺列定义时，``apply`` 直接抛（整次失败）；预览不抛，只记
+    一条 warning（一个字段不该把整个对齐面板打成「分析失败」）。
+    ``own_maps``：按「对齐终态」算好的 {编码: 名} / {物理列: 名}（analyze 用）。
+
+    返回 ``(rows, warnings)``：rows 供 ``report["added"]`` 与 ``items[].added``；
+    warnings 是「被忽略的那些**为什么**」——与 align 的决策提示同口径，落在
+    ``entry["warnings"]`` 里（不是致命错误）。
+
+    ⚠ 编码 / 物理列重复是**致命**的，dry_run 也抛 ``AddConflictError``（不记 warning
+    继续算）：预览与出包必须给出同一个失败，否则 items[].added 会说「已引入 N」
+    而点出包 400（FR-03 / G2）。
+    """
+    target = target or project_target()
+    rows: list[dict] = []
+    warnings: list[str] = []
+    if not adds:
+        return rows, warnings
+    if isinstance(adds, str) or not isinstance(adds, (list, tuple)):
+        # 形状本该在 parse_decisions 就拦住（400）；这里是给直接调 apply 的路径兜底：
+        # 一个字符串按字符遍历会引入一堆不存在的编码，宁可整条忽略并说清楚
+        warnings.append("决策 add 必须是目标字段编码数组，已忽略")
+        return rows, warnings
+    # 去重保序：前端可能把同一个编码勾两次（或从旧决策里带回来），算一次就够
+    codes = [c for c in dict.fromkeys(str(x or "").strip() for x in adds) if c]
+    if not codes:
+        return rows, warnings
+    if not pool:
+        # E1：快照不可用 → 全部忽略，只给**一条** warning（逐个列会把报告刷满）
+        label = "项目" if target.is_project else target.name
+        warnings.append(
+            f"{label}字段快照不可用，本次不引入任何字段（{'、'.join(codes)}）")
+        return rows, warnings
+    own_codes, own_cols = own_maps or _own_maps(bo)
+    by_code = {t.code: t for t in pool}
+    sn = max([f.sn for f in bo.fields], default=0)
+    pending: list[tuple[BoField, list[str]]] = []
+    for code in codes:
+        t = by_code.get(code)
+        if t is None:
+            warnings.append(f"目标对象里没有字段 {code}，可能快照已更新，已忽略")
+            continue
+        status, reason = _add_status(bo, t, taken, target, own_codes, own_cols)
+        if status == ADD_AVAILABLE:
+            pass
+        elif status == ADD_INCOMPLETE:
+            msg = f"字段 {code} 是表格类型但快照里没有列定义，无法引入"
+            if strict:
+                raise ValueError(f"{msg}（{bo.code}），已中止")
+            warnings.append(msg)
+            continue
+        elif status == ADD_OCCUPIED:
+            warnings.append(f"字段 {code} {reason}，已忽略（对齐优先）")
+            continue
+        elif status == ADD_ALREADY:
+            warnings.append(f"字段 {code}：{reason}，已忽略")
+            continue
+        elif status == ADD_CONFLICT:
+            warnings.append(f"字段 {code}：{reason}，已忽略"
+                            f"（不阻断出包；需要的话先改本对象那条字段）")
+            continue
+        elif status == ADD_SYSTEM:
+            warnings.append(f"字段 {code} 是{reason}，不能引入，已忽略")
+            continue
+        else:                                   # ADD_SELF
+            warnings.append(f"字段 {code} 不可引入：{reason}，已忽略")
+            continue
+        sn += 1
+        f = _bo_field_from_target(t, bo.code, sn)
+        own_row: list[str] = []
+        # 显示名与本对象已有字段重名：允许（照搬是 v1 口径），但要提醒（§4.4）
+        if any(x.name == f.name for x in bo.fields):
+            own_row.append(f"本对象已有字段也叫「{f.name}」，显示名会重复"
+                           f"（不阻断，建议手动改名）")
+        pending.append((f, own_row))
+
+    if not pending:
+        return rows, warnings
+
+    added_fields = [f for f, _w in pending]
+    # 级联父字段不在本对象 → 置空 + warning（§4.3 / E8）。**不连带引入父字段**：
+    # 那会把「加一个字段」变成「加一串字段」，范围失控（§1.4 明确不做）。
+    # 判据用「对齐终态的编码 + 本批引入的编码」，两批字段互为父子的顺序也就无所谓。
+    have_codes = set(own_codes) | {f.code for f in added_fields}
+    for f, own_row in pending:
+        if f.cascade_parent and f.cascade_parent not in have_codes:
+            own_row.append(f"级联父字段 {f.cascade_parent} 不在本对象，已取消级联")
+            f.cascade_parent = ""
+
+    # 早失败自检（**写模型之前**就定论）：改完后本对象内 code / field_name 必须唯一，
+    # 否则整次中止（与 _apply_renames 的自检同款：宁可整次失败，不留半成品——所以
+    # 先查、再往 bo.fields 里落，报错时模型一个字段都没多）。只查「至少一方是本次
+    # 引入的」，Excel 里本来就重复的字段不归这里管。
+    marks = {id(f) for f in added_fields}
+    all_fields = list(bo.fields) + added_fields
+    for key in (lambda f: f.code, lambda f: f.resolved_field_name()):
+        seen: dict[str, BoField] = {}
+        for f in all_fields:
+            k = key(f)
+            prev = seen.get(k)
+            if prev is None:
+                seen[k] = f
+                continue
+            if id(f) not in marks and id(prev) not in marks:
+                continue
+            mine = f if id(f) in marks else prev
+            other = prev if id(f) in marks else f
+            msg = (f"引入字段 {mine.code} 与本对象字段 {other.code} 冲突"
+                   f"（编码/物理列重复），已中止")
+            # 预览（dry_run）与出包抛**同一个**错、同一句话：以前 dry_run 只记一条
+            # warning 就继续往 rows 里塞，于是 items[].added 会说「已引入 2」，
+            # 而同一决策出包抛 400 —— 预览就不等于产物了（FR-03 / G2，QA 抓到）。
+            raise AddConflictError(msg)
+    if not dry_run:
+        bo.fields.extend(added_fields)
+    for f, own_row in pending:
+        rows.append(_added_row(bo, f, own_row))
+    return rows, warnings
+
+
 def apply(project, decisions: dict | None = None, snap: Snapshot | None = None,
           mode: str = "excel", target: TargetObject | None = None) -> dict:
     """把对齐结果写进模型。服务端重新分析，不信任前端给的 code/定义。"""
@@ -2992,6 +3474,9 @@ def apply(project, decisions: dict | None = None, snap: Snapshot | None = None,
     report = {
         "applied": 0, "objects": {}, "aligned": [], "kept": [], "skipped": [],
         "pending": [], "conflicts": [], "linkFields": [], "rewrites": {},
+        # 手动引入的字段（§4.7）：{objectCode, objectName, code, name, fieldName,
+        # type, objectType, length, warnings}。add 缺省时恒为空。
+        "added": [],
         "scriptFormKeys": [], "notices": [], "noop": True,
     }
     if snap.status == "unavailable":
@@ -3080,6 +3565,26 @@ def apply(project, decisions: dict | None = None, snap: Snapshot | None = None,
                     "note": "保留编码与物理列（对象为更新模式）",
                     "message": f"保留 {row['fieldName']}（{side} {row['newCode']}）",
                 } for row in written)
+        # 手动引入（§4.2）：**必须在 _apply_renames 之后**。改名会把编码换成目标侧
+        # 的终码，冲突判定得按「改名后的终态」算，否则「引入的字段与刚改名的字段
+        # 撞编码」这条查不到。改名前后的 taken 也是同一份（plan.aligned 的目标码）。
+        added_rows, add_warnings = _apply_adds(
+            bo, d.get("add"), pool, _taken_of(plan), target)
+        if added_rows:
+            for row in added_rows:
+                if plan.update_mode:
+                    # 更新模式（系统里已存在这个对象）：允许引入，但要在报告里标出来
+                    # ——那一步是要线上 ALTER 加列的，用户得事先知道（§5 E9）
+                    row["note"] = "将新增物理列（对象为更新模式）"
+            report["added"].extend(added_rows)
+            entry["added"] = added_rows
+        if add_warnings:
+            # 与 align 的决策提示同口径：落到本对象的 warnings 里，不阻断出包；
+            # 同时进 notices —— zip comment / 出包报告的「提示」段能看到
+            plan.warnings.extend(add_warnings)
+            for w in add_warnings:
+                if w not in report["notices"]:
+                    report["notices"].append(w)
         for item in plan.skipped:
             report["skipped"].append({
                 "objectCode": bo.code, "objectName": bo.name,
@@ -3099,12 +3604,14 @@ def apply(project, decisions: dict | None = None, snap: Snapshot | None = None,
         "target": (a.get("target") or {}).get("code"),
     } for code, obj in report["objects"].items() for a in (obj.get("pending") or [])]
     report["noop"] = not (report["aligned"] or report["linkFields"]
+                          or report["added"]
                           or any(report["rewrites"].values()))
     report["summary"] = {
         "linkedObjects": sum(1 for b in project.bos if getattr(b, "project_link", False)),
         "aligned": len(report["aligned"]),
         "pending": len(report["pending"]),
         "linkFields": len(report["linkFields"]),
+        "added": len(report["added"]),
         "skipped": len(report["skipped"]),
         "conflicts": len(report["conflicts"]),
     }
@@ -3354,6 +3861,22 @@ def package_report(plans: dict, target: TargetObject | None = None) -> dict:
     return report
 
 
+def _added_detail(it: dict) -> str:
+    """「引入」行的括号内定义摘要：dic 写字典 ref 与候选值个数，object 写指向谁。
+
+    为什么把 objectType / dictRef 写进报告：用户要核对的正是「这个字段指向哪个
+    对象 / 用的哪个字典」——定义是从快照照抄的，报告里必须能看见抄的是什么。
+    """
+    kind = str(it.get("typeNew") or it.get("type") or "").strip()
+    extra = str(it.get("objectType") or it.get("dictRef") or "").strip()
+    head = f"{kind} {extra}".strip()
+    if it.get("dictItemCount"):
+        return f"{head}，{it['dictItemCount']} 个候选值"
+    if it.get("length") not in (None, "") and kind not in ("object", "dic"):
+        return f"{head} 长度 {it['length']}"
+    return head
+
+
 def report_lines(report: dict, target: TargetObject | None = None) -> list[str]:
     """给 web 报告 / zip comment / patch 报告共用的「目标对象对齐」小节。"""
     target = target or project_target()
@@ -3370,6 +3893,15 @@ def report_lines(report: dict, target: TargetObject | None = None) -> list[str]:
                          f"（{it.get('fieldName')} varchar {it.get('length')}）")
         else:
             lines.append(f"  = {name} {code}：{it.get('note') or '复用已有链接字段'}")
+    # 手动引入：`+` 前缀专给「这次多出来的字段」，与对齐（`✓`）分开看
+    for it in report.get("added") or []:
+        name = it.get("objectName") or it.get("objectCode") or ""
+        tail = f"  ← {it['note']}" if it.get("note") else ""
+        lines.append(
+            f"  + {name} 引入 {it.get('name') or it.get('code')} "
+            f"{it.get('code')}（{_added_detail(it)}）{tail}")
+        for w in it.get("warnings") or []:
+            lines.append(f"      · {w}")
     for it in report.get("aligned") or []:
         name = it.get("objectName") or it.get("objectCode") or ""
         span = ""
@@ -3416,6 +3948,7 @@ def report_lines(report: dict, target: TargetObject | None = None) -> list[str]:
         lines.append(f"  ✗ {it.get('objectName')}：{it.get('message')}")
     summary = report.get("summary") or {}
     total = (f"  合计：新增 {summary.get('linkFields', 0)} / "
+             f"引入 {summary.get('added', 0)} / "
              f"对齐 {summary.get('aligned', 0)} / "
              f"保留 {len(report.get('kept') or [])} / "
              f"跳过 {summary.get('skipped', 0)}")
@@ -3470,6 +4003,37 @@ def validate(project, snap: Snapshot | None = None,
                 "level": "warn", "where": f"业务对象 {bo.code}",
                 "message": f"「{label}」填了「{raw}」，认不出，按「否」处理"
                            f"（该列只能填 是 / 否）"})
+    # 手动引入的字段（§4.7 两条兜底）：apply 里的自检是第一道闸，这里再查一遍
+    # ——标记只活在内存里，任何绕过 apply 的路径（测试、后来的新入口）都还兜得住。
+    # 表格字段缺列定义 = 导入后是个废控件；code / 物理列重复 = 线上两列同名。
+    for bo in project.bos:
+        marked = [f for f in bo.fields if getattr(f, "added_from_target", False)]
+        if not marked:
+            continue
+        where = f"业务对象 {bo.code}"
+        for f in marked:
+            if f.type_new == "table" and not (f.table_columns or []):
+                out.append({
+                    "level": "error", "where": where,
+                    "message": f"字段 {f.code} 是表格类型但快照里没有列定义，无法引入"})
+        marks = {id(f) for f in marked}
+        for is_code in (True, False):
+            seen: dict[str, BoField] = {}
+            for f in bo.fields:
+                key = f.code if is_code else f.resolved_field_name()
+                prev = seen.get(key)
+                if prev is None:
+                    seen[key] = f
+                    continue
+                if id(f) not in marks and id(prev) not in marks:
+                    continue          # Excel 里本来就重复的两条字段不归这里管
+                mine = f if id(f) in marks else prev
+                other = prev if id(f) in marks else f
+                what = f"编码 {key}" if is_code else f"物理列 {key}"
+                out.append({
+                    "level": "error", "where": where,
+                    "message": f"引入字段 {mine.code} 与本对象字段 {other.code} 冲突"
+                               f"（{what} 重复）"})
     linked = [b for b in project.bos if getattr(b, "project_link", False)]
     for bo in linked:
         where = f"业务对象 {bo.code}"

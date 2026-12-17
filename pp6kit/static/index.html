@@ -183,6 +183,18 @@
         </div>
         <div class="divider"></div>
         <div class="set-body">
+          <!-- 连接总开关：填了连接信息也可以关掉不连；关掉后连接信息保留 -->
+          <div class="db-switch-row">
+            <div class="db-switch-copy">
+              <b>启用数据库连接</b>
+              <span class="hint" id="qDbSwitchHint">关闭后保留连接信息，但不再连库</span>
+            </div>
+            <label class="db-switch" for="qDbEnabled">
+              <input type="checkbox" id="qDbEnabled">
+              <span class="db-switch-track"><span class="db-switch-knob"></span></span>
+              <span class="db-switch-text" id="qDbEnabledText">已开启</span>
+            </label>
+          </div>
           <div class="q-form set-form v3-form form-2">
             <div class="frow frow-2">
               <label for="qHost">主机</label>
@@ -204,7 +216,7 @@
           <div class="q-stats set-stats" id="qStats" hidden></div>
         </div>
         <div class="foot">
-          <span class="hint">连接后为只读会话</span><span class="grow"></span>
+          <span class="hint" id="qTestHint">连接后为只读会话</span><span class="grow"></span>
           <button class="btn primary" id="qTest">连接并读取结构</button>
         </div>
       </div>
@@ -1152,6 +1164,31 @@
   </div>
 </div>
 
+<!-- 「从{目标}引入字段」选择器（v12）：已关联对象的块头右侧入口打开它 → 勾目标对象
+     里本对象还没有的字段 → 决策头带 add 重新解析。定义一律服务端从字段快照取，
+     前端只传目标字段编码（与「相近字段确认」同一个原则）。
+     ⚠ 骨架里的 id 一个都不要改：static/pa-layer.js 按 id 找（plAddMask / plAddBody /
+       plAddGo / plAddTitle / plAddSub / plAddClose / plAddCancel / plAddFootNote）。 -->
+<div class="pl-mask" id="plAddMask" hidden>
+  <div class="pl-modal pa-modal" role="dialog" aria-modal="true" aria-labelledby="plAddTitle">
+    <div class="pl-modal-head">
+      <div>
+        <h3 id="plAddTitle">从「合同」引入字段到「采购申请」</h3>
+        <div class="sub" id="plAddSub"></div>
+      </div>
+      <button class="pl-modal-close" id="plAddClose" title="关闭（Esc）">×</button>
+    </div>
+    <div class="pl-modal-body" id="plAddBody"></div>
+    <div class="pl-modal-foot">
+      <div class="pa-foot-note" id="plAddFootNote"></div>
+      <div class="pa-foot-btns">
+        <button type="button" class="btn ghost" id="plAddCancel">取消</button>
+        <button type="button" class="btn primary" id="plAddGo">引入 0 个字段</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- 「相近字段确认」弹窗：勾了「关联项目」的对象里，只有**直接对应**（同名同族）
      的字段自动覆盖；语义相近 / 可能相关 / 需确认的，逐条列出来由用户勾。
      默认全部不勾 = 保留我方，勾上「按项目覆盖」才覆盖。 -->
@@ -1181,6 +1218,7 @@
 
 <script src="/static/relations.js"></script>
 <script src="/static/projlink.js"></script>
+<script src="/static/pa-layer.js"></script>
 <script src="/static/preflight.js"></script>
 <script src="/static/app.js"></script>
 <script src="/static/clone.js"></script>

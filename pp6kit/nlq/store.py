@@ -106,8 +106,32 @@ def load_instructions() -> str:
 
 def save_db(cfg: dict) -> None:
     data = load()
-    data["db"] = {k: cfg.get(k, "") for k in ("host", "port", "user", "password", "database")}
+    cur = data.get("db") or {}
+    out = {k: cfg.get(k, "") for k in ("host", "port", "user", "password", "database")}
+    # 连接总开关：显式传了就按传入的；没传沿用已存的；老配置（没有这个键）
+    # 一律当「开」——升级后原有连接配置照旧能用。
+    if "enabled" in cfg:
+        out["enabled"] = bool(cfg.get("enabled"))
+    else:
+        out["enabled"] = bool(cur.get("enabled", True))
+    data["db"] = out
     save(data)
+
+
+def db_enabled(cfg: dict | None = None) -> bool:
+    """数据库连接总开关。缺省为开（老配置没这个键，升级后不打断用户）。"""
+    cfg = cfg if cfg is not None else (load().get("db") or {})
+    return bool(cfg.get("enabled", True))
+
+
+def set_db_enabled(enabled: bool) -> dict:
+    """只改开关，不动已存的连接字段（关掉后连接信息仍留着）。"""
+    data = load()
+    db = dict(data.get("db") or {})
+    db["enabled"] = bool(enabled)
+    data["db"] = db
+    save(data)
+    return db
 
 
 def save_llm(cfg: dict) -> None:

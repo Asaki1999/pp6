@@ -782,6 +782,16 @@ class BoField:
     # 只由 builder.ensure_project_links / projlink.link_field 设置，用户 Excel
     # 里自己写的关联字段一律为 False。
     is_link: bool = False
+    # 是不是「从关联对象手动引入」的字段（projlink._bo_field_from_target 设置）。
+    #
+    # 为什么需要一个标记：用户手写的对象（3_表单/4_表单控件 里已经写死了控件行）
+    # 在 blueprint.expand 时不会被重新生成控件——`expand` 只处理 kind=bundle 的表单。
+    # 引入的字段是**对齐之后**才多出来的，那些已展开的表单里没有它的控件，
+    # builder.ensure_added_controls 只能靠这个标记认出「这几个字段是我们刚加的、
+    # 缺控件」。用户 Excel 自己写的字段一律为 False（它们的控件由 4_表单控件 决定）。
+    # ⚠ Excel 往返不保存这个标记（同 is_link）：确认版 Excel 再上传时，这些字段
+    # 就是用户自己的字段了，不再需要补控件。
+    added_from_target: bool = False
     # 选项值（dic 类型专用）：Excel 里逗号分隔填，生成时内嵌进 bo XML 的
     # dictionaryTypeList / dictionaryList，导入后系统里就有这些候选值
     choices: list[str] = field(default_factory=list)

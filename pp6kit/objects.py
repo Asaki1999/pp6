@@ -94,12 +94,15 @@ def status() -> dict:
 
 
 def _db_ready() -> dict | None:
+    """连目标库读对象清单的前提：填了主机 且 连接总开关是开的。"""
     try:
         from .nlq import store
         db = store.load().get("db") or {}
     except Exception:
         return None
-    return db if db.get("host") else None
+    if not db.get("host") or not db.get("enabled", True):
+        return None
+    return db
 
 
 def _cache_stale() -> bool:
@@ -173,6 +176,8 @@ def refresh(cfg: dict | None = None) -> dict:
     db = cfg or (store.load().get("db") or {})
     if not db.get("host"):
         raise RuntimeError("还没配置数据库连接，没法刷新对象清单")
+    if not db.get("enabled", True):
+        raise RuntimeError("数据库连接已关闭，没法刷新对象清单")
     conn = introspect.connect(db["host"], db.get("port"), db.get("user"),
                               db.get("password"), db.get("database"))
     items: list[dict] = []

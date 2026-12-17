@@ -151,6 +151,19 @@ def run(cases, fail_fast: bool) -> tuple[int, int, int]:
     return ok, bad, skipped
 
 
+def _md_cell(text) -> str:
+    """表格单元格转义：竖线必须写成反斜杠 + 竖线，否则 Markdown 表格会错列。
+
+    为什么要先归一一次：用例标题/标签里可能**本来就**带着转义（BO55 是
+    「字段清单表（字段\\|字段类型）」）。直接 replace 会把已经转义的变成
+    「反斜杠 + 反斜杠 + 竖线」，渲染出来多一个反斜杠 —— 所以先把已转义的
+    还原成竖线、再统一转义一次，整件事幂等。
+    跌进这个坑的起因：上一版 write_report 不转义，重生成时 BO55 / BO56 的
+    转义被刷成裸竖线（那两行的列数当场对不上，QA 抓到）。
+    """
+    return str(text).replace("\\|", "|").replace("|", "\\|")
+
+
 def write_report(path: Path, cases) -> None:
     """从注册表生成用例清单，保证文档和代码不会各说一套。"""
     by_module: dict[str, list] = {}
@@ -195,7 +208,8 @@ def write_report(path: Path, cases) -> None:
                   "| 编号 | 级别 | 用例 | 验证点 |", "|---|---|---|---|"]
         for c in items:
             lines.append(f"| `{c.cid}` | {label.get(c.level, c.level)} | "
-                         f"{c.title} | {'、'.join(c.tags) or '—'} |")
+                         f"{_md_cell(c.title)} | "
+                         f"{_md_cell('、'.join(c.tags)) or '—'} |")
         lines.append("")
 
     lines += [

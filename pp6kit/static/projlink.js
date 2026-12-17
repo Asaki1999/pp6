@@ -5,7 +5,8 @@
  *   { status, snapshotSourceLabel, snapshotGeneratedAt, project, notice, warnings, summary,
  *     items: [{objectCode, objectName, linked, updateMode, linkField, exact[], similar[],
  *              pending[], pendingCount, relations[], relationSummary{},
- *              conflicts[], skipped[], diffs[], diffCount}],
+ *              conflicts[], skipped[], diffs[], diffCount,
+ *              addable[], addableCount, added[], addedCount}],   ← 手动引入（v12）
  *     relations: [{fieldCode, fieldName, status, rule, basis, confidence,
  *                  target: {code,name,fieldName,type}|null,
  *                  candidates: [{code,name,fieldName,type}],
@@ -20,6 +21,15 @@
  *     diffCount,
  *     addedLinks: [{objectCode, objectName, fieldName, code}], addedLinkCount,
  *     newFields:  [{objectCode, objectName, fieldCode, fieldName}], newFieldCount }
+ *
+ * 手动引入（v12，2026-12-16）：`items[].addable` 是「目标对象有、本对象没有」的清单，
+ * `items[].added` 是本次决策已引入的字段；选择器与入口在 static/pa-layer.js
+ * （window.ProjLinkAdd）里，本模块只负责喂数据 + 打开：
+ *   addable[]: [{code, name, typeNew, typeLabel, fieldName, length, dictRef, dictItemCount,
+ *                tableColumnCount, status, reason, objectType?}]    status 见 projlink.ADD_*
+ *   added[]:   [{code, name, fieldName, type, typeNew, typeLabel, dictRef, dictItemCount,
+ *                length, tableColumnCount, objectType?}]
+ *   objectType 只在 typeNew === "object" 时给（「没给」与「空串」要能区分）。
  *
  * 产品口径（2026-11-15 用户拍板，勿改）：
  *   - **只有「直接对应」自动覆盖**：字段名完全一致 + 类型同族 + 不在可疑名单 + 候选唯一；
@@ -484,10 +494,62 @@ window.ProjLink = (function () {
       + ` · 新字段 ${esc((vm && vm.newFieldCount) || 0)} 个（按原规则生成）`;
   }
 
+  /* ---------------------------------------------------------------- 手动引入 */
+
+  /* 「从{目标}引入字段」是 v12 补丁层（static/pa-layer.js，window.ProjLinkAdd）。
+   * 这里只做两件事：把后端的形状喂给它、把「打开选择器」的上下文拼好。
+   * 业务规则一条都不复制 —— 能不能引入、为什么不能，全部由后端算好（status/reason）。 */
+  const addLayer = () => window.ProjLinkAdd || null;
+
+  /* 快照三档状态 / 来源 / 日期：pa-layer 只读这三个键（entryHtml / headText 用）。
+   * 键名照 /api/parse 的 projectAlign 真实响应：status（ok/degraded/unavailable）、
+   * snapshotSourceLabel、snapshotGeneratedAt；快照不可用时这三样都要给出来，
+   * 否则入口会「看着能点、点开是空的」。 */
+  function addOpts(vm, it) {
+    const t = tgtOf(vm);
+    const v = vm || {};
+    const when = v.snapshotGeneratedAt ? String(v.snapshotGeneratedAt).slice(0, 10) : "";
+    return {
+      targetName: String(t.name || "项目"),
+      targetCode: String(t.code || "project"),
+      snapshot: {
+        status: String(v.status || ""),
+        label: String(v.snapshotSourceLabel || sourceLabel(v.snapshotSource)),
+        date: when,
+      },
+      updateMode: !!(it && it.updateMode),
+    };
+  }
+
+  /* 打开选择器。app.js 在「引入失败」要带着勾选重开，所以上下文拼装放这里，
+   * 它只传 { keepPicked:true, keepCodes:[…], error:"…" }。 */
+  function openAddPicker(code, opts) {
+    const P = addLayer();
+    if (!P) return;
+    const it = ((_vm && _vm.items) || []).find((x) => x && x.objectCode === code);
+    if (!it) return;
+    const o = addOpts(_vm, it);
+    P.openPicker(Object.assign({
+      objectCode: it.objectCode,
+      objectName: it.objectName || it.objectCode,
+      targetName: o.targetName,
+      targetCode: o.targetCode,
+      snapshot: o.snapshot,
+      updateMode: o.updateMode,
+      linked: !!it.linked,
+      // addable / added 都是后端 v12 新给的键（后端已经算好 status/reason）
+      addable: it.addable || [],
+      added: it.added || [],
+    }, opts || {}));
+  }
+
   /* 页签面板：没有勾选对象时整块隐藏（不留空壳） */
   function render(box, vm) {
     _vm = vm;
     if (!box) return;
+    // 事件一次性委托在 document 上（bind 自身幂等）：脚本先后顺序不影响，
+    // 面板每次重画也不会把监听器丢掉。
+    if (addLayer()) addLayer().bind();
     const items = linkedItems(vm);
     if (!items.length) {
       box.hidden = true;
@@ -504,19 +566,28 @@ window.ProjLink = (function () {
     const cards = rows.length
       ? rows.map((d) => cardHtml(d, statusOf(vm, d))).join("")
       : emptyStateHtml(vm);
+    const P = addLayer();
     const tables = items.map((it) => {
       const s = it.relationSummary || {};
       const rels = it.relations || [];
       const unrelated = rels.filter((r) => r && r.status === "unrelated");
       const unknown = s.unknown || 0;
+      // 入口挂在块头右侧（.pa-entry 是 margin-left:auto），禁用原因单独一行跟在块头
+      // 之后 —— 塞进 flex 行里会把「为什么不能引入」挤成一行小字。
+      const ao = addOpts(vm, it);
+      const entry = P ? `<span class="pa-entry">${P.entryHtml(it, ao)}</span>` : "";
+      const why = P ? P.entryWhyHtml(it, ao) : "";
       return `
         <div class="pl-obj">
           <div class="pl-obj-head">
             <strong>${esc(it.objectName || it.objectCode)}</strong>
             <code>${esc(it.objectCode)}</code>
             ${sumChips(it)}
+            ${entry}
           </div>
+          ${why}
           ${relTableHtml(it)}
+          ${P ? P.addedHtml(it) : ""}
           ${unrelatedHtml(unrelated)}
           ${unknown ? `<div class="pl-line muted">另有 ${esc(unknown)} 个字段不参与对齐
             （系统字段 / 本对象自身的名称·标题 / 已是「${TLINK()}」）</div>` : ""}
@@ -774,6 +845,8 @@ window.ProjLink = (function () {
     render, openModal, closeModal, summary, reset,
     diffCount, pendingCount, directDiffCount, updateBadge, selectAll, collect, isPicked,
     chooseCandidate,
+    // 手动引入（v12）：打开「从{目标}引入字段」选择器；上下文由本模块按 _vm 拼
+    openAddPicker, addOpts,
     // 供探针/调试：分组与差异摘要的纯函数
     groupOf, diffText, confirmRows,
   };

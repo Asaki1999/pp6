@@ -223,6 +223,49 @@ function canMask(el) {
 bindSecretFocus(Q.get("qKey"), "输入新 Key 以替换已保存的");
 bindSecretFocus(Q.get("qPass"), "输入新密码以替换已保存的");
 
+/* ---------------- 数据库连接总开关 ----------------
+   填了连接信息也可以关掉不连：关掉只是不让工具去连库（读库相关功能
+   一律按「没连库」处理），连接字段原样保留，下次打开开关就恢复。 */
+let DB_ENABLED = true;
+let DB_NAME = "";
+
+function paintDbState() {
+  const on = DB_ENABLED;
+  const cb = Q.get("qDbEnabled");
+  if (cb) cb.checked = on;
+  const txt = Q.get("qDbEnabledText");
+  if (txt) txt.textContent = on ? "已开启" : "已关闭";
+  const swHint = Q.get("qDbSwitchHint");
+  if (swHint) {
+    swHint.textContent = on ? "关闭后保留连接信息，但不再连库"
+                            : "连接已关闭，连接信息仍保留；开启后恢复";
+  }
+  const testBtn = Q.get("qTest");
+  if (testBtn) {
+    testBtn.disabled = !on;
+    testBtn.title = on ? "" : "数据库连接已关闭，开启后才能连接";
+  }
+  const testHint = Q.get("qTestHint");
+  if (testHint) testHint.textContent = on ? "连接后为只读会话" : "连接已关闭，开启后才能连接";
+  const card = document.querySelector('[data-set-panel="db"]');
+  if (card) card.classList.toggle("db-off", !on);
+
+  // 首屏右栏的数据库一行：这里只知道「配了哪个库」和开关，不知道通不通；
+  // 真正连上之后由 renderConnStats() 改成「已连接」。
+  const homeDb = document.getElementById("homeDbState");
+  if (homeDb) {
+    homeDb.innerHTML = `<i class="led" id="homeDbLed"></i>` + (
+      !on ? "连接已关闭" : (DB_NAME ? `已配置 ${qEsc(DB_NAME)}` : "未连接"));
+  }
+  // 查询页连接条：关掉后不能再说「还没连接数据库」或「已连接」
+  if (!on) {
+    const qConnHint = document.getElementById("qConnHint");
+    if (qConnHint) qConnHint.textContent = "数据库连接已关闭";
+    const led = document.getElementById("qConnLed");
+    if (led) led.classList.remove("ok");
+  }
+}
+
 async function loadConfig() {
   try {
     const d = await qApi("/api/nlq/config");
@@ -251,13 +294,10 @@ async function loadConfig() {
       AI_BRIEF = `${ch.model || "已配 Key"}`;
       paintAiState();
     }
-    // 首屏右栏的数据库一行：这里只知道「配了哪个库」，不知道通不通；
-    // 真正连上之后由 renderConnStats() 改成「已连接」。
-    const homeDb = document.getElementById("homeDbState");
-    if (homeDb) {
-      homeDb.innerHTML = `<i class="led" id="homeDbLed"></i>`
-        + (db.database ? `已配置 ${qEsc(db.database)}` : "未连接");
-    }
+    // 数据库连接开关与库名：关掉时首屏/查询条按「连接已关闭」显示
+    DB_ENABLED = db.enabled !== false;
+    DB_NAME = db.database || "";
+    paintDbState();
   } catch (e) {
     /* 首次使用没有配置：状态灯保持灰，提示用户去设置 */
     paintAiState();
@@ -400,6 +440,31 @@ Q.get("qTest").onclick = async () => {
     toast("连接失败：" + e.message, 6000);
   } finally {
     btn.disabled = false; btn.textContent = "连接并读取结构";
+  }
+};
+
+/* 连接总开关：切换即保存，不用点「连接并读取结构」。
+   关掉不需要测试连接；打开也不替用户立刻连——下次进查询页/点连接时再连。 */
+Q.get("qDbEnabled").onchange = async (e) => {
+  const want = e.target.checked;
+  e.target.disabled = true;
+  try {
+    const d = await qApi("/api/nlq/db-enabled", { enabled: want });
+    DB_ENABLED = !!d.enabled;
+    if (DB_ENABLED) {
+      Q.readyTried = false;                          // 下次进查询页时重新自动读结构
+      const hint = document.getElementById("qConnHint");
+      if (hint) hint.textContent = "还没连接数据库";
+    }
+    // 导入页的「项目字段来源」缓存了旧的就绪状态，清掉让它重探
+    try { if (typeof state !== "undefined" && state) state.plSnapshotStatus = null; } catch (_) {}
+    paintDbState();
+    toast(DB_ENABLED ? "已开启数据库连接" : "已关闭数据库连接，不再连库");
+  } catch (err) {
+    e.target.checked = !want;
+    toast("切换失败：" + err.message, 5000);
+  } finally {
+    e.target.disabled = false;
   }
 };
 

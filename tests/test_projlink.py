@@ -3852,3 +3852,1157 @@ def _():
     seg = app[start:app.index("\n}\n", start)]
     assert ".catch(() => {})" in seg, "探针失败没被吞掉"
     assert "if (d) syncPlTargetUI();" in seg, "探针失败也会重渲染 → 死循环"
+
+
+# ---------------------------------------------------------------- PL89–PL100
+#
+# 手动引入关联对象字段（docs/设计-手动引入关联对象字段-20261216.md）。
+# 这 12 条守四件事：
+#   1. 引入的定义与目标侧**逐键一致**（编码/物理列/类型/字典/候选值），不造第二套字典；
+#   2. 带 add 与不带 add 的产物能**逐字节**对比（未带 add 一律零变化）；
+#   3. 冲突/缺列/级联缺失都要**说清楚**，且不许留半成品；
+#   4. 确认版 Excel 往返后字段已在 2_字段 里，再带 add 也不重复新增（幂等）。
+
+
+def _target_field(code: str, name: str, type_new: str = "varchar", length=None,
+                  object_type: str = "", sn: int = 90, field_name: str = "",
+                  table_columns: list[dict] | None = None,
+                  cascade_parent: str = "", meta: projlink.DictMeta | None = None,
+                  choices: list[str] | None = None,
+                  options: dict | None = None) -> projlink.ProjectField:
+    """手写一条目标侧字段（测试专用：长度/列/级联想给什么给什么）。"""
+    return projlink.ProjectField(
+        code=code, name=name, type_new=type_new, datatype="",
+        field_name=field_name or (projlink.camel_to_snake(code) + "_"),
+        object_type=object_type, length=length, is_null=True, sn=sn,
+        options=options or {}, dict=meta, cascade_parent=cascade_parent,
+        choices=list(choices or []), table_columns=list(table_columns or []),
+    )
+
+
+def snapshot_with(*extra: projlink.ProjectField) -> projlink.Snapshot:
+    """标准快照 + 额外字段（不改 fake_snapshot 那份缓存）。"""
+    snap = fake_snapshot()
+    snap.fields = list(snap.fields) + list(extra)
+    return snap
+
+
+def _linked_forms() -> dict:
+    """合同对象的新建 + 详情两张表单（用户手写表单 → expand 不会重生成控件）。"""
+    return {
+        S.S_FORM: [
+            {"表单key": "create_contract", "表单名称": "新建合同",
+             "对象编码": "contract", "表单类型": "新建表单"},
+            {"表单key": "detail_contract", "表单名称": "合同详情",
+             "对象编码": "contract", "表单类型": "详情表单"},
+        ],
+        S.S_FORMFIELD: [
+            {"表单key": "create_contract", "字段编码": "heTongBianHao",
+             "显示标签": "合同编号", "控件类型": "text"},
+            {"表单key": "detail_contract", "字段编码": "heTongBianHao",
+             "显示标签": "合同编号", "控件类型": "text"},
+        ],
+    }
+
+
+def _grade_package(**extra) -> dict:
+    """合同（勾了关联项目）+ 包内自带 project_grade 对象。
+
+    引入的 gradeId 指向 project_grade：目标对象在**本包内**，值来源才会随包建
+    出来（否则要依赖目标库/系统清单，断言会跟着本机缓存飘）。
+    """
+    data = sheets(
+        [field("contract", "合同编号", "字符串"),
+         field("project_grade", "级别名称", "字符串")],
+        bos=[bo_row(关联项目="是"),
+             bo_row(name="项目级别", code="project_grade", 物理表名="pp_project_grade")])
+    data.update(_linked_forms())
+    data.update(extra)
+    return data
+
+
+def _form_control(text: str, name: str) -> dict:
+    """表单 XML 里按控件编码取那一条 formField 的属性。"""
+    for frag in all_tags(text, "formField"):
+        got = attrs(frag)
+        if got.get("name") == name:
+            return got
+    raise AssertionError(f"表单里没有 {name} 控件（实际："
+                         f"{[attrs(f).get('name') for f in all_tags(text, 'formField')]}）")
+
+
+def _form_of(body: bytes, key: str) -> str:
+    """按表单 key 取那张表单的 XML 文本。"""
+    for name, text in texts(body).items():
+        if name.startswith("form/") and key in name:
+            return text
+    raise AssertionError(f"包里没有表单 {key}")
+
+
+def _bo_fields(body: bytes) -> list[dict]:
+    """该包第一份 bo XML 的全部 attribute（按出现顺序）。"""
+    return [attrs(f) for f in all_tags(pick(body, "bo/"), "attribute")]
+
+
+@case("PL89", "projlink", "引入 GLOBAL 字典字段：照抄 typeKey 与固定候选 key，不造 对象_字段 自定义字典",
+      "P0", ["add 只传编码、定义服务端取", "typeScope=GLOBAL", "options 无 optionSource"])
+def _():
+    data = sheets([field("contract", "合同编号", "字符串")], bos=[bo_row(关联项目="是")])
+    header = pl_header({"contract": {"add": ["huiBaoLeiXing"]}})
+    with using():
+        body = webui.build_zip(xlsx(data), projlink_header=header)[0]
+    bo_text = pick(body, "bo/")
+    row = attr_row(bo_text, "huiBaoLeiXing")
+    # 逐键与目标侧一致（G1）：dic + 全局字典 typeKey + 长度 32
+    assert row["dataTypeNew"] == "dic", row
+    assert row["objectType"] == "report_type", row
+    assert row["length"] == "32", row
+    assert row["name"] == "汇报类型", row
+    # 物理列照搬目标侧并收口补尾下划线
+    assert row["fieldName"] == "hui_bao_lei_xing_", row
+    # options 深拷贝目标侧，**不合成** optionSource（架构 R4）
+    assert "optionSource" not in row["options"], row["options"]
+    assert "isMultiple" in row["options"], row["options"]
+    # 字典块：GLOBAL + 原 typeKey + 固定业务码候选（重算 md5 等于换了一套字典）
+    assert 'typeScope="GLOBAL"' in bo_text, "全局字典被降级成自定义字典了"
+    assert 'typeKey="report_type"' in bo_text
+    for key in ("MonthlyReportModules", "QuarterlyReportModules", "BiweeklyReportModules"):
+        assert f'key="{key}"' in bo_text, f"候选值 key {key} 被重算了"
+    # 绝不能出现「对象编码_字段编码」这种自定义字典 key（RK-03）
+    assert "contract_huiBaoLeiXing" not in bo_text
+
+
+@case("PL90", "projlink", "引入 object 字段：objectType 与快照一致；控件新建=linkdata、详情=selectObject",
+      "P0", ["F7 控件按表单种类取", "追加到末尾不置顶", "addable 只在 object 时给 objectType"])
+def _():
+    data = _grade_package()
+    header = pl_header({"contract": {"add": ["gradeId"]}})
+    with using(), _system_datasets([]):
+        body = webui.build_zip(xlsx(data), projlink_header=header)[0]
+    row = attr_row(pick(body, "bo/"), "gradeId")
+    assert row["dataTypeNew"] == "object", row
+    assert row["objectType"] == "project_grade", row
+    assert row["fieldName"] == "grade_id_" and row["length"] == "64", row
+    # 控件类型按表单种类取：新建表单 linkdata（挂值来源）、详情表单 selectObject
+    create = _form_of(body, "create_contract")
+    detail = _form_of(body, "detail_contract")
+    assert _form_control(create, "gradeId")["fieldType"] == "linkdata", \
+        _form_control(create, "gradeId")
+    assert _form_control(detail, "gradeId")["fieldType"] == "selectObject", \
+        _form_control(detail, "gradeId")
+    # 追加到末尾：链接字段仍排在业务控件最前，引入的排在用户原有控件之后
+    names = [attrs(f)["name"] for f in all_tags(create, "formField")]
+    assert names.index("projectId") < names.index("heTongBianHao") < names.index("gradeId"), names
+
+    # analyze 侧的 addable：object 类型必给 objectType，非对象类型**不给**这个键
+    proj, errors = project_of(_grade_package())
+    assert not errors, errors
+    vm = projlink.analyze(proj, snap=fake_snapshot(),
+                          decisions={"version": 1,
+                                     "objects": {"contract": {"add": ["gradeId"]}}})
+    item = next(i for i in vm["items"] if i["objectCode"] == "contract")
+    got = {x["code"]: x for x in item["addable"]}
+    assert got["gradeId"]["status"] == "available", got["gradeId"]
+    assert got["gradeId"]["objectType"] == "project_grade", got["gradeId"]
+    assert "objectType" not in got["huiBaoLeiXing"], got["huiBaoLeiXing"]
+    # 已引入的那一条也带同一套结构化键（前端共用一个 metaText）
+    assert item["added"][0]["code"] == "gradeId", item["added"]
+    assert item["added"][0]["objectType"] == "project_grade"
+    assert item["added"][0]["type"] == "对象"        # 中文标签向后兼容
+    assert item["addedCount"] == 1
+    assert vm["summary"]["added"] == 1
+
+
+@case("PL91", "projlink", "不带 add 零变化：把手动引入的两个写入口熄火再出包，三类 XML 逐字节相同",
+      "P0", ["add 缺省 = 不引入", "G3 逐字节", "有对齐也不受影响"])
+def _():
+    from pp6kit import builder
+
+    data = _rich_sheets(bo_row(关联项目="是"))
+    header = pl_header({"contract": {"align": {"projectState": True}}})
+    with using():
+        first = webui.build_zip(xlsx(data), projlink_header=header)[0]
+        # 「改动前」的那份：把手动引入的两个写入口临时熄火（add 缺省就该等于没有它）
+        old_adds = projlink._apply_adds
+        old_ctrl = builder.ensure_added_controls
+        projlink._apply_adds = lambda *_a, **_k: ([], [])
+        builder.ensure_added_controls = lambda *_a, **_k: []
+        try:
+            second = webui.build_zip(xlsx(data), projlink_header=header)[0]
+        finally:
+            projlink._apply_adds = old_adds
+            builder.ensure_added_controls = old_ctrl
+    a, b = texts(first), texts(second)
+    assert sorted(a) == sorted(b), (sorted(a), sorted(b))
+    for name in a:
+        assert volatile_norm(a[name]) == volatile_norm(b[name]), f"{name} 被手动引入改过"
+
+
+@case("PL92", "projlink", "引入与对齐撞同一目标字段：align 优先，add 被忽略并记 warning，无重复列",
+      "P0", ["align 优先（§4.4）", "occupied 不让选", "不造重复列"])
+def _():
+    data = sheets([field("contract", "项目状态", "选项",
+                         **{"字段编码": "projectState", "选项值": "进行中,已结束"})],
+                  bos=[bo_row(关联项目="是")])
+    decisions = {"version": 1,
+                 "objects": {"contract": {"align": {"projectState": True},
+                                          "add": ["stateId"]}}}
+    proj, errors = project_of(data)
+    assert not errors, errors
+    # analyze 侧先看：stateId 已被「项目状态」认领 → 不可勾（occupied）
+    vm = projlink.analyze(proj, snap=fake_snapshot(), decisions=decisions)
+    item = next(i for i in vm["items"] if i["objectCode"] == "contract")
+    got = {x["code"]: x for x in item["addable"]}
+    assert got["stateId"]["status"] == "occupied", got["stateId"]
+    assert "对齐认领" in got["stateId"]["reason"], got["stateId"]
+    assert item["added"] == [], item["added"]
+
+    report = projlink.apply(proj, decisions, snap=fake_snapshot())
+    bo = proj.bo("contract")
+    assert report["added"] == [], report["added"]
+    warn = "\n".join(report["objects"]["contract"]["warnings"])
+    assert "对齐优先" in warn, warn
+    # 对齐照常生效，且只此一条 stateId / 一条物理列
+    assert bo.field_by_code("stateId") is not None, [f.code for f in bo.fields]
+    codes = [f.code for f in bo.fields]
+    assert codes.count("stateId") == 1, codes
+    cols = [f.resolved_field_name() for f in bo.fields]
+    assert len(cols) == len(set(cols)), cols
+
+
+@case("PL93", "projlink", "引入字段的物理列被本对象字段占用：忽略 + warning，整包仍可出",
+      "P0", ["conflict 不阻断（§4.4）", "物理列不重复", "提示进 zip 报告"])
+def _():
+    # 本对象那条字段叫「名称」（自己对象的标题列，_decide 直接跳过、不参与对齐），
+    # 但它手写的物理列名把 grade_id_ 占了 —— 引入 gradeId 就是撞列
+    data = sheets([field("contract", "名称", "字符串", **{"物理列名": "grade_id_"})],
+                  bos=[bo_row(关联项目="是")])
+    header = pl_header({"contract": {"add": ["gradeId"]}})
+    with using():
+        body = webui.build_zip(xlsx(data), projlink_header=header)[0]
+    bo_text = pick(body, "bo/")
+    assert 'code="gradeId"' not in bo_text, "撞列的字段还是被塞进去了"
+    assert bo_text.count('fieldName="grade_id_"') == 1, "出现了两条同物理列"
+    assert "物理列 grade_id_ 已被本对象字段" in comment_of(body)
+
+    # analyze 侧同样把它标成 conflict（前端不让勾）
+    proj, _ = project_of(data)
+    vm = projlink.analyze(proj, snap=fake_snapshot(),
+                          decisions={"version": 1,
+                                     "objects": {"contract": {"add": ["gradeId"]}}})
+    item = next(i for i in vm["items"] if i["objectCode"] == "contract")
+    got = {x["code"]: x for x in item["addable"]}
+    assert got["gradeId"]["status"] == "conflict", got["gradeId"]
+
+
+@case("PL94", "projlink", "引入后编码/物理列重复：预览与出包同错同文案（都 400），模型一个字段都不多",
+      "P0", ["E13 自检", "FR-03 预览=产物", "parse 与 build 同一句话", "不留半成品"])
+def _():
+    import json as _json
+    import threading
+
+    # 快照里两个字段共用同一个物理列（线上导入端只认列名）→ 一起引入必然撞列
+    snap = snapshot_with(
+        _target_field("dupA", "重复甲", "varchar", 32, sn=90, field_name="same_col_"),
+        _target_field("dupB", "重复乙", "varchar", 32, sn=91, field_name="same_col_"),
+    )
+    data = sheets([field("contract", "合同编号", "字符串")], bos=[bo_row(关联项目="是")])
+    decisions = {"version": 1, "objects": {"contract": {"add": ["dupA", "dupB"]}}}
+    header = pl_header({"contract": {"add": ["dupA", "dupB"]}})
+    proj, errors = project_of(data)
+    assert not errors, errors
+    msg = ""
+    try:
+        projlink.apply(proj, decisions, snap=snap)
+    except ValueError as exc:
+        msg = str(exc)
+    assert "冲突" in msg and "已中止" in msg, msg
+    bo = proj.bo("contract")
+    # 先查后落：报错时模型里一个引入字段都没有（不留半成品）
+    assert bo.field_by_code("dupA") is None and bo.field_by_code("dupB") is None, \
+        [f.code for f in bo.fields]
+    # 走完整出包链路一样中止，不产出包
+    with using(snap):
+        try:
+            webui.build_zip(xlsx(data), projlink_header=header)
+        except ValueError as exc:
+            assert str(exc) == msg, (str(exc), msg)
+        else:
+            raise AssertionError("物理列重复却出包了")
+
+    # ---- 预览侧必须同一个失败（QA 抓到的缺陷：dry_run 只记 warning 就继续，
+    #      items[].added 会说「已引入 2」，点出包却 400 —— 预览就不等于产物了）。
+    proj2, _ = project_of(data)
+    assert isinstance(msg, str) and msg
+    try:
+        vm = projlink.analyze(proj2, snap=snap, decisions=decisions)
+    except projlink.AddConflictError as exc:
+        assert str(exc) == msg, (str(exc), msg)
+    else:                                   # 绝不能「预览说已引入 N 个」
+        item = next(i for i in vm["items"] if i["objectCode"] == "contract")
+        raise AssertionError(f"预览没报冲突，反而给了 added={item['added']}")
+    # 只勾其中一个（不撞列）→ 预览与出包都正常，说明上一条不是「把整功能禁了」
+    one = {"version": 1, "objects": {"contract": {"add": ["dupA"]}}}
+    proj3, _ = project_of(data)
+    vm3 = projlink.analyze(proj3, snap=snap, decisions=one)
+    item3 = next(i for i in vm3["items"] if i["objectCode"] == "contract")
+    assert [x["code"] for x in item3["added"]] == ["dupA"], item3["added"]
+
+    # ---- HTTP 层：/api/parse 与 /api/build 对同一份决策回**同一个 400 + 同一句话**
+    httpd, port = webui.make_server(18995)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        raw = xlsx(data)
+        with using(snap), _system_datasets([]):
+            for path, extra in (("/api/parse", {}),
+                                ("/api/build", {"X-Modules": _json.dumps(["bo"])})):
+                st, _h, body = _post(port, path, raw, {
+                    "Content-Type": "application/octet-stream",
+                    "X-Project-Link": header, **extra})
+                assert st == 400, (path, st, body[:200])
+                got = _json.loads(body)
+                assert got.get("ok") is False and got.get("error") == msg, (path, got, msg)
+    finally:
+        httpd.shutdown()
+
+
+@case("PL95", "projlink", "表格字段缺列定义：标 incomplete、强塞进 add 直接报错",
+      "P0", ["F 空表格导入后是废控件", "incomplete 不可勾", "strict 抛错"])
+def _():
+    cols = [{"name": "物料名称", "type": "varchar", "required": True, "values": []},
+            {"name": "数量", "type": "number", "precision": 2, "values": []}]
+    snap = snapshot_with(
+        _target_field("detailTable", "明细表", "table", None, sn=92),
+        _target_field("okTable", "可用明细", "table", None, sn=93, table_columns=cols),
+    )
+    data = sheets([field("contract", "合同编号", "字符串")], bos=[bo_row(关联项目="是")])
+    decisions = {"version": 1, "objects": {"contract": {"add": ["detailTable"]}}}
+    proj, _ = project_of(data)
+    vm = projlink.analyze(proj, snap=snap, decisions=decisions)
+    item = next(i for i in vm["items"] if i["objectCode"] == "contract")
+    got = {x["code"]: x for x in item["addable"]}
+    assert got["detailTable"]["status"] == "incomplete", got["detailTable"]
+    assert "列定义" in got["detailTable"]["reason"], got["detailTable"]
+    # 有列定义的那条是可引入的（正例），列数也报给前端
+    assert got["okTable"]["status"] == "available", got["okTable"]
+    assert got["okTable"]["tableColumnCount"] == 2, got["okTable"]
+    # 预览不炸（只记一条 warning），apply 必须报错
+    assert item["added"] == [], item["added"]
+    assert any("没有列定义" in w for w in item["warnings"]), item["warnings"]
+    msg = ""
+    try:
+        projlink.apply(proj, decisions, snap=snap)
+    except ValueError as exc:
+        msg = str(exc)
+    assert "表格类型但快照里没有列定义" in msg, msg
+    assert proj.bo("contract").field_by_code("detailTable") is None
+
+
+@case("PL96", "projlink", "级联父字段不在本对象：cascade_parent 置空 + 报告一条「已取消级联」",
+      "P0", ["Q4 不连带引入", "E8", "warning 进报告"])
+def _():
+    snap = snapshot_with(
+        _target_field("subType", "品种细分", "dic", 32, sn=94, cascade_parent="parentKind",
+                      choices=["OTC", "RX"], options={"isMultiple": False}),
+    )
+    data = sheets([field("contract", "合同编号", "字符串")], bos=[bo_row(关联项目="是")])
+    proj, _ = project_of(data)
+    report = projlink.apply(
+        proj, {"version": 1, "objects": {"contract": {"add": ["subType"]}}}, snap=snap)
+    f = proj.bo("contract").field_by_code("subType")
+    assert f is not None, [x.code for x in proj.bo("contract").fields]
+    assert f.cascade_parent == "", f.cascade_parent
+    row = report["added"][0]
+    assert any("已取消级联" in w for w in row["warnings"]), row["warnings"]
+    lines = "\n".join(projlink.report_lines(report))
+    assert "已取消级联" in lines, lines
+
+
+@case("PL97", "projlink", "确认版 Excel 往返幂等：三张表都写回，再上传（仍带 add）不重复新增",
+      "P0", ["G5/FR-12", "2_字段 + 2.1_表格列 + 4_表单控件", "already 幂等忽略"])
+def _():
+    cols = [{"name": "物料名称", "type": "varchar", "required": True, "values": []},
+            {"name": "数量", "type": "number", "precision": 2, "values": []}]
+    snap = snapshot_with(
+        _target_field("detailTable", "明细表", "table", None, sn=92, table_columns=cols))
+    header = pl_header({"contract": {"add": ["huiBaoLeiXing", "gradeId", "detailTable"]}})
+    with using(snap), _system_datasets([]):
+        excel, _name = webui.confirmed_excel(xlsx(_grade_package()), projlink_header=header)
+    # ① 2_字段：引入的三个字段都在
+    fields = [r["字段编码"] for r in read_xlsx_rows(excel, S.S_FIELD)
+              if r["对象编码"] == "contract"]
+    for code in ("huiBaoLeiXing", "gradeId", "detailTable"):
+        assert code in fields, (code, fields)
+    # ② 2.1_表格列：表格字段的列定义跟着写回
+    cols_rows = [r for r in read_xlsx_rows(excel, S.S_TABLE_COL)
+                 if r["对象编码"] == "contract" and r["字段编码"] == "detailTable"]
+    assert len(cols_rows) == 2, cols_rows
+    # ③ 4_表单控件：新建 + 详情两张表单各补上了引入字段的控件
+    ctrl = [(r["表单key"], r["字段编码"], r["控件类型"])
+            for r in read_xlsx_rows(excel, S.S_FORMFIELD)
+            if r["字段编码"] in ("huiBaoLeiXing", "gradeId", "detailTable")]
+    pairs = {(k, c) for k, c, _t in ctrl}
+    assert ("create_contract", "gradeId") in pairs, ctrl
+    assert ("detail_contract", "gradeId") in pairs, ctrl
+    assert ("create_contract", "huiBaoLeiXing") in pairs, ctrl
+
+    # ④ 再上传这份确认版 Excel（决策头照旧带 add）→ 幂等：不重复新增
+    with using(snap), _system_datasets([]):
+        again = webui.build_zip(excel, projlink_header=header)[0]
+    bo_text = pick(again, "bo/")
+    for code in ("huiBaoLeiXing", "gradeId", "detailTable"):
+        assert bo_text.count(f'code="{code}"') == 1, f"{code} 被新增了两遍"
+    assert "contract_huiBaoLeiXing" not in bo_text, "往返一次把全局字典走丢了"
+
+
+@case("PL98", "projlink", "add 的形状与上限：非数组 / 空串 / >50 / 全包 >200 一律 400，编码不在池只 warning",
+      "P0", ["§4.1 决策头契约", "header 体积保护", "E2 不算错误"])
+def _():
+    bad_shapes = ("huiBaoLeiXing", ["huiBaoLeiXing", ""], ["huiBaoLeiXing", 3], {"code": "x"})
+    for bad in bad_shapes:
+        try:
+            projlink.parse_decisions(pl_header({"contract": {"add": bad}}))
+        except ValueError as exc:
+            assert "必须是目标字段编码数组" in str(exc), (bad, str(exc))
+        else:
+            raise AssertionError(f"add={bad!r} 应该被拒（路由层会转 400）")
+
+    def refused(obj_adds: dict, needle: str) -> None:
+        try:
+            projlink.parse_decisions(pl_header(obj_adds))
+        except ValueError as exc:
+            assert needle in str(exc), str(exc)
+        else:
+            raise AssertionError(f"应该被拒：{needle}")
+
+    refused({"contract": {"add": [f"f{i}" for i in range(51)]}}, "最多引入 50 个字段")
+    refused({f"bo{i}": {"add": [f"f{j}" for j in range(50)]} for i in range(5)},
+            "最多引入 200 个字段")
+    # 合法边界：50 个刚好过、空数组等同不引入
+    got = projlink.parse_decisions(pl_header({"contract": {"add": [f"f{i}" for i in range(50)]}}))
+    assert len(got["objects"]["contract"]["add"]) == 50
+    assert projlink.parse_decisions(
+        pl_header({"contract": {"add": []}}))["objects"]["contract"]["add"] == []
+
+    # 编码不在快照池：不算错误，忽略 + 一条可读 warning（E2）
+    data = sheets([field("contract", "合同编号", "字符串")], bos=[bo_row(关联项目="是")])
+    proj, _ = project_of(data)
+    report = projlink.apply(
+        proj, {"version": 1, "objects": {"contract": {"add": ["noSuchField"]}}},
+        snap=fake_snapshot())
+    assert report["added"] == [], report["added"]
+    warn = "\n".join(report["objects"]["contract"]["warnings"])
+    assert "没有字段 noSuchField" in warn, warn
+
+
+@case("PL99", "projlink", "更新模式允许引入：报告标「将新增物理列」，已有字段 code/fieldName/sn 零变化",
+      "P0", ["Q3 允许 + 标注", "存量字段铁律", "新字段 sn 排最后"])
+def _():
+    data = sheets([field("contract", "合同编号", "字符串",
+                         **{"字段编码": "contractNo", "物理列名": "contract_no_"}),
+                   field("contract", "项目状态", "选项",
+                         **{"字段编码": "projectState", "选项值": "进行中,已结束"})],
+                  bos=[bo_row(关联项目="是", 已有对象ID="abc123")])
+    proj, errors = project_of(data)
+    assert not errors, errors
+    bo = proj.bo("contract")
+    bo.exist_id = "abc123"
+    before = {f.code: (f.resolved_field_name(), f.sn) for f in bo.fields}
+    decisions = {"version": 1,
+                 "objects": {"contract": {"align": {"projectState": True},
+                                          "add": ["gradeId"]}}}
+    report = projlink.apply(proj, decisions, snap=fake_snapshot())
+    row = report["added"][0]
+    assert row["code"] == "gradeId", row
+    assert "将新增物理列" in row["note"], row["note"]
+    assert "将新增物理列" in "\n".join(projlink.report_lines(report))
+    # 已有字段：code / 物理列 / sn 一个都不许动
+    for code, (col, sn) in before.items():
+        f = bo.field_by_code(code)
+        assert f is not None, f"{code} 不见了"
+        assert f.resolved_field_name() == col and f.sn == sn, (code, f.resolved_field_name(), f.sn)
+    # 新字段的 sn 排在已有字段之后（不插队）
+    assert bo.field_by_code("gradeId").sn > max(v[1] for v in before.values())
+
+
+@case("PL100", "projlink", "没勾「关联项目」的对象：带 add 也不生效，产物逐字节不变",
+      "P0", ["RK-08", "G3 逐字节", "apply 只处理 project_link=True"])
+def _():
+    from pp6kit import builder
+
+    data = _rich_sheets(bo_row())            # 「关联项目」没填 = 否
+    header = pl_header({"contract": {"add": ["huiBaoLeiXing", "gradeId"]}})
+    with using(), _system_datasets([]):
+        first = webui.build_zip(xlsx(data), projlink_header=header)[0]
+        # 「改动前」那份：手动引入熄火
+        old_adds = projlink._apply_adds
+        old_ctrl = builder.ensure_added_controls
+        projlink._apply_adds = lambda *_a, **_k: ([], [])
+        builder.ensure_added_controls = lambda *_a, **_k: []
+        try:
+            second = webui.build_zip(xlsx(data), projlink_header=header)[0]
+        finally:
+            projlink._apply_adds = old_adds
+            builder.ensure_added_controls = old_ctrl
+    a, b = texts(first), texts(second)
+    assert sorted(a) == sorted(b), (sorted(a), sorted(b))
+    for name in a:
+        assert volatile_norm(a[name]) == volatile_norm(b[name]), f"{name} 被 add 改过"
+    bo_text = pick(first, "bo/")
+    for code in ("huiBaoLeiXing", "gradeId"):
+        assert f'code="{code}"' not in bo_text, f"没勾关联却引入了 {code}"
+
+
+@case("PL101", "projlink", "手动引入的前端接线：骨架 / 补丁层 / 入口与已引入区块 / 决策头 add 四处都在",
+      "P0", ["#plAddMask 骨架 + pa-layer.js 先后顺序",
+             "入口只在已关联对象上出现，已引入区块带移除",
+             "projLinkHeader 把 add 并进 objects[code]（空数组不发）",
+             "pa-layer 的 data-pa-* 与 app.js 的委托选择器同一套"])
+def _():
+    """前端这条链最容易「看着写了但不通」：少一个 id、少一个 script、选择器对不上，
+    用户看到的就是按钮点了没反应。这里逐处钉住（真跑页面的探针在 PL84–PL88 那套里）。"""
+    root = Path(__file__).resolve().parents[1]
+    html = (root / "pp6kit" / "static" / "index.html").read_text(encoding="utf-8")
+    css = (root / "pp6kit" / "static" / "style.css").read_text(encoding="utf-8")
+    pl = (root / "pp6kit" / "static" / "projlink.js").read_text(encoding="utf-8")
+    app = (root / "pp6kit" / "static" / "app.js").read_text(encoding="utf-8")
+    layer = (root / "pp6kit" / "static" / "pa-layer.js").read_text(encoding="utf-8")
+    sync = (root / "tools" / "sync_static.py").read_text(encoding="utf-8")
+
+    # ① 骨架：#ptMask 之后，id 一个不少（pa-layer.js 按 id 找）
+    assert 'id="plAddMask"' in html
+    assert html.index('id="ptMask"') < html.index('id="plAddMask"'), "选择器弹窗没放在 #ptMask 之后"
+    seg = html[html.index('id="plAddMask"'):]
+    seg = seg[:seg.index("<script")]
+    for mark in ('id="plAddTitle"', 'id="plAddSub"', 'id="plAddBody"', 'id="plAddGo"',
+                 'id="plAddClose"', 'id="plAddCancel"', 'id="plAddFootNote"',
+                 "pa-foot-btns", "pl-modal pa-modal"):
+        assert mark in seg, mark
+
+    # ② 补丁层：在 projlink.js 之后引入（ProjLinkAdd 先于渲染用到）
+    assert '<script src="/static/projlink.js"></script>' in html
+    assert '<script src="/static/pa-layer.js"></script>' in html
+    assert html.index('/static/projlink.js') < html.index('/static/pa-layer.js')
+    for mark in ("window.ProjLinkAdd", "function entryHtml", "function entryWhyHtml",
+                 "function addedHtml", "function openPicker", "function collect",
+                 "function bind", "MAX = 50", "contractIssues"):
+        assert mark in layer, mark
+    # 打包同步白名单：漏了它桌面壳里就是 ProjLinkAdd is undefined
+    assert '"pa-layer.js"' in sync
+
+    # ③ 样式：整层在 v10 之后、删段即回退，且不破坏字号纪律 / 旧主色
+    assert "v12 设计补丁 · 手动引入关联对象字段" in css
+    tail = css[css.index("v12 设计补丁 · 手动引入关联对象字段"):]
+    for mark in ("#plAddMask .pl-modal", ".pa-entry", ".pa-added-row", ".pa-fields table",
+                 ".pa-col-meta", ".pa-why"):
+        assert mark in tail, mark
+    assert "#1677ff" not in tail, "pa 层出现了旧主色 #1677ff"
+    assert "font-size: 13px" not in tail, "pa 层用了五档之外的字号（WEB59 会红）"
+
+    # ④ 对齐页签接线：入口挂块头、已引入挂在关系表之后
+    assert "const addLayer = () => window.ProjLinkAdd || null;" in pl, \
+        "没接 pa-layer（window.ProjLinkAdd）"
+    assert "entryHtml" in pl and "entryWhyHtml" in pl
+    assert "addedHtml" in pl and "openAddPicker" in pl
+    assert '<span class="pa-entry">' in pl, "入口没有装进 .pa-entry"
+    assert "${why}" in pl, "入口下方的禁用原因没渲染"
+    assert pl.index("relTableHtml(it)") < pl.index("addedHtml"), \
+        "已引入区块没排在关系表之后"
+
+    # ⑤ 决策头：add 只在非空时进 objects[code]；空数组/未选绝不带（保证老请求形态）
+    assert "plAdd: {}" in app, "state.plAdd 没定义"
+    assert "Object.keys(state.plAdd || {}).forEach" in app, "projLinkHeader 没并入 add"
+    assert "if (adds.length) entry.add = adds.slice();" in app
+    assert "state.plAdd = {}" in app, "换文件/换目标时没有清理 plAdd"
+    assert "plAddClear" in app and "if (!checked) plAddClear(code)" in app, \
+        "取消关联时没清掉该对象的引入决策"
+
+    # ⑥ 动作接线：确认 / 移除 / 跳第 1 步 / 打开选择器，选择器与 pa-layer 同一套
+    for mark in ("function applyAddedPicks", "function removeAddedField",
+                 "function parseWithPlDecision"):
+        assert mark in app, mark
+    for sel in ('"[data-pa-open]"', '"[data-pa-remove]"', '"#plAddGo"',
+                '\'[data-pa-goto="1"]\''):
+        assert sel in app, f"app.js 没有委托 {sel}"
+    for attr in ("data-pa-open=", "data-pa-remove=", "data-pa-object=", "data-pa-goto="):
+        assert attr in layer, f"pa-layer.js 没有产出 {attr}"
+    # 失败重开：弹窗保持打开 + 勾选保留（keepPicked / keepCodes）
+    assert "keepPicked: true" in app and "keepCodes: picked" in app
+
+
+# ---------------------------------------------------------------- PL102–PL108
+#
+# QA 独立验证（2026-12-16，手动引入关联对象字段）：PL89–PL101 是工程师自测，
+# 覆盖了引入定义 / 早失败 / 往返 / 前端静态接线。下面 7 条补的是自测容易漏的半边：
+#   · analyze 侧 7 种 status 是否真都算得出来、reason 是否可读、objectType 契约是否逐项守；
+#   · /api/parse 与 /api/build 的 400 文案与上限（含「边界值 50 / 200 允许」）；
+#   · 预览 = 产物（字段集合 + 三张表单控件类型逐项对 XML）；
+#   · 三张表单（新建 / 详情 / 条件专用）+ 撤销（去掉 add 后字段与控件全消失）；
+#   · E13 validate 兜底与 E5/E6 字典口径、确认版 Excel 三张表写回内容（不只是「有行」）；
+#   · pa-layer.js 纯函数真跑（入口五档 / 缺键显形 / 页脚状态机 / collect 只回收可引入）。
+
+
+@case("PL102", "projlink", "可引入清单七种 status 全出现且 reason 可读；objectType 只在对象类型给（空串也给）",
+      "P0", ["§4.2 七状态闭环", "objectType 没给与空串可区分", "addableCount 只数 available"])
+def _():
+    cols = [{"name": "物料名称", "type": "varchar", "required": True, "values": []}]
+    snap = fake_snapshot()
+    snap.fields += [
+        _pf("createTime", "创建时间", "datetime", sn=50),
+        _pf("projectRef", "所属项目", "object", 64, "project", sn=51),
+        _pf("noTargetObj", "无目标对象", "object", 64, "", sn=52),
+        _target_field("detailTable", "明细表", "table", None, sn=92),
+        _target_field("okTable", "可用明细", "table", None, sn=93, table_columns=cols),
+    ]
+    data = sheets([
+        field("contract", "合同编号", "字符串", **{"字段编码": "heTongBianHao"}),
+        # 精确同名同族 → 对齐认领 stateId（occupied）
+        field("contract", "项目状态", "选项", **{"字段编码": "stateId", "选项值": "进行中,已结束"}),
+        # 本对象自身标题字段（code=name）走 own_name 跳过 → 目标 name 成了 already
+        field("contract", "标题", "字符串", **{"字段编码": "name"}),
+        # 物理列 grade_id_ 被本对象占着 → 目标 gradeId 不可引入（conflict）
+        field("contract", "备注", "字符串", **{"字段编码": "beiZhu", "物理列名": "grade_id_"}),
+    ], bos=[bo_row(关联项目="是")])
+    proj, errors = project_of(data)
+    assert not errors, errors
+    vm = projlink.analyze(proj, snap=snap,
+                          decisions={"version": 1, "objects": {"contract": {}}})
+    item = next(i for i in vm["items"] if i["objectCode"] == "contract")
+    got = {a["code"]: a for a in item["addable"]}
+    # 整池都在（过滤掉的话用户会以为目标对象没有这个字段）
+    assert set(got) == {f.code for f in snap.fields}, sorted(got)
+    expect = {"available": "start", "already": "name", "occupied": "stateId",
+              "conflict": "gradeId", "system": "createTime", "self": "projectRef",
+              "incomplete": "detailTable"}
+    for status, code in expect.items():
+        assert got[code]["status"] == status, (code, got[code])
+        if status != "available":
+            assert got[code]["reason"], f"{code} 不可引入却没给原因"
+    assert got["start"]["reason"] == "", got["start"]
+    for a in item["addable"]:
+        assert bool(a["reason"]) == (a["status"] != "available"), a
+    # 七种状态真的全出现（缺一种前端就缺一档渲染）
+    assert {a["status"] for a in item["addable"]} == set(expect), \
+        sorted({a["status"] for a in item["addable"]})
+    # 不可引入理由要能被用户对上号
+    assert "对齐认领" in got["stateId"]["reason"], got["stateId"]
+    assert "grade_id_" in got["gradeId"]["reason"], got["gradeId"]
+    assert "列定义" in got["detailTable"]["reason"], got["detailTable"]
+    assert "链接字段" in got["projectRef"]["reason"], got["projectRef"]
+    # objectType 契约：对象类型必给键（没对象类型也给空串），非对象类型不给这个键
+    for a in item["addable"]:
+        if a["typeNew"] == "object":
+            assert "objectType" in a, a
+        else:
+            assert "objectType" not in a, a
+    assert got["projectRef"]["objectType"] == "project", got["projectRef"]
+    assert got["noTargetObj"]["objectType"] == "", got["noTargetObj"]
+    # 计数只数 available；表格列数如实给
+    avail = [a for a in item["addable"] if a["status"] == "available"]
+    assert item["addableCount"] == len(avail) == vm["summary"]["addable"], (
+        item["addableCount"], len(avail), vm["summary"]["addable"])
+    assert item["addableCount"] < len(item["addable"]), "不可引入的也被数进可引入数了"
+    assert got["okTable"]["tableColumnCount"] == 1, got["okTable"]
+    assert got["detailTable"]["tableColumnCount"] == 0, got["detailTable"]
+
+
+@case("PL103", "projlink", "add 的 HTTP 契约：非数组/空串/元素类型错/超上限一律 400 且文案可读；边界值 50/200 放行",
+      "P0", ["§4.1 / E10 / RK-06", "/api/parse 与 /api/build 同一道闸", "未知编码 200 + warning"])
+def _():
+    import json as _json
+    import threading
+
+    httpd, port = webui.make_server(18992)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = {"Content-Type": "application/octet-stream"}
+    try:
+        with using(), _system_datasets([]):
+            data = sheets([field("contract", "合同编号", "字符串")],
+                          bos=[bo_row(关联项目="是")])
+            raw = xlsx(data)
+
+            # ① 形状不对 / 单对象 >50：parse 与 build 都 400，说的话能看懂
+            bads = [
+                ({"contract": {"add": "huiBaoLeiXing"}}, "必须是目标字段编码数组"),
+                ({"contract": {"add": [""]}}, "必须是目标字段编码数组"),
+                ({"contract": {"add": ["huiBaoLeiXing", 3]}}, "必须是目标字段编码数组"),
+                ({"contract": {"add": {"code": "x"}}}, "必须是目标字段编码数组"),
+                ({"contract": {"add": [f"f{i}" for i in range(51)]}},
+                 "一次最多引入 50 个字段"),
+            ]
+            for objects, needle in bads:
+                hdr = pl_header(objects)
+                st, _h, body = _post(port, "/api/parse", raw,
+                                     {**base, "X-Project-Link": hdr})
+                assert st == 400, (st, body[:200])
+                got = _json.loads(body)
+                assert got.get("ok") is False and needle in got.get("error", ""), got
+                st, _h, body = _post(port, "/api/build", raw, {
+                    **base, "X-Modules": _json.dumps(["bo"]),
+                    "X-Project-Link": hdr})
+                assert st == 400, (st, body[:200])
+                assert needle in _json.loads(body).get("error", ""), body[:200]
+
+            # ② 全包 >200：5 个对象各 50 → 400
+            many = pl_header({f"bo{i}": {"add": [f"f{j}" for j in range(50)]}
+                              for i in range(5)})
+            st, _h, body = _post(port, "/api/parse", raw,
+                                 {**base, "X-Project-Link": many})
+            assert st == 400, (st, body[:200])
+            assert "一次最多引入 200 个字段" in _json.loads(body).get("error", ""), body[:300]
+
+            # ③ 合法边界：单对象 50、全包 200 都放行（不能把边界也拒了）
+            ok50 = pl_header({"contract": {"add": [f"f{i}" for i in range(50)]}})
+            st, _h, body = _post(port, "/api/parse", raw,
+                                 {**base, "X-Project-Link": ok50})
+            assert st == 200, (st, body[:200])
+            assert _json.loads(body)["ok"] is True
+            ok200 = pl_header({f"bo{i}": {"add": [f"f{j}" for j in range(50)]}
+                               for i in range(4)})
+            st, _h, body = _post(port, "/api/parse", raw,
+                                 {**base, "X-Project-Link": ok200})
+            assert st == 200, (st, body[:200])
+
+            # ④ 编码不在快照池：不算错误（200），忽略 + 可读 warning
+            miss = pl_header({"contract": {"add": ["noSuchField"]}})
+            st, _h, body = _post(port, "/api/parse", raw,
+                                 {**base, "X-Project-Link": miss})
+            assert st == 200, (st, body[:200])
+            js = _json.loads(body)
+            item = next(i for i in js["projectAlign"]["items"]
+                        if i["objectCode"] == "contract")
+            assert item["added"] == [] and item["addedCount"] == 0, item["added"]
+            warn = "\n".join(item["warnings"])
+            assert "没有字段 noSuchField" in warn, item["warnings"]
+
+            # ⑤ 正常 add：预览的 fields 里就有它，added/summary 同步，且重复编码只算一次
+            hdr = pl_header({"contract": {"add": ["huiBaoLeiXing", "huiBaoLeiXing"]}})
+            st, _h, body = _post(port, "/api/parse", raw,
+                                 {**base, "X-Project-Link": hdr})
+            assert st == 200, (st, body[:200])
+            js = _json.loads(body)
+            codes = [f["code"] for f in js["objects"][0]["fields"]]
+            assert codes.count("huiBaoLeiXing") == 1, codes
+            item = next(i for i in js["projectAlign"]["items"]
+                        if i["objectCode"] == "contract")
+            assert [a["code"] for a in item["added"]] == ["huiBaoLeiXing"], item["added"]
+            assert item["addedCount"] == 1 and js["projectAlign"]["summary"]["added"] == 1
+    finally:
+        httpd.shutdown()
+
+
+@case("PL104", "projlink", "预览 = 产物：/api/parse 的字段与 /api/build 的 bo XML 对得上；三张表单控件类型逐项一致",
+      "P0", ["FR-03 / G2", "预览字段 = bo attribute - 系统字段", "preview forms 与 form XML 同型"])
+def _():
+    import json as _json
+    import re
+    import threading
+
+    httpd, port = webui.make_server(18993)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = {"Content-Type": "application/octet-stream"}
+    try:
+        with using(), _system_datasets([]):
+            data = _grade_package()
+            raw = xlsx(data)
+            hdr = pl_header({"contract": {"add": ["huiBaoLeiXing", "gradeId"]}})
+            st, _h, body = _post(port, "/api/parse", raw,
+                                 {**base, "X-Project-Link": hdr})
+            assert st == 200, (st, body[:200])
+            js = _json.loads(body)
+            obj = next(o for o in js["objects"] if o["code"] == "contract")
+            prev = [f["code"] for f in obj["fields"]]
+            assert "huiBaoLeiXing" in prev and "gradeId" in prev, prev
+            item = next(i for i in js["projectAlign"]["items"]
+                        if i["objectCode"] == "contract")
+            assert sorted(a["code"] for a in item["added"]) == ["gradeId", "huiBaoLeiXing"]
+
+            # 不传 X-Modules = 全模块（与预览同口径；值来源模块在包里，linkdata 才名副其实）
+            st, _h, zbody = _post(port, "/api/build", raw, {
+                **base, "X-Project-Link": hdr})
+            assert st == 200, (st, zbody[:200])
+            bo = pick(zbody, "bo/")
+            attr_codes = [attrs(f).get("code") for f in all_tags(bo, "attribute")]
+            system = (set(projlink.SYSTEM_CODES) | set(projlink._EXTRA_NON_BUSINESS)
+                      | {"name"})       # name 是出包时补的标题字段（改动前就有）
+            got = set(attr_codes) - system
+            assert got == set(prev), (sorted(got - set(prev)), sorted(set(prev) - got))
+            # 引入出来的字段必须在产物里，且只一条
+            for code in ("huiBaoLeiXing", "gradeId"):
+                assert attr_codes.count(code) == 1, (code, attr_codes)
+
+            # 预览里的表单控件类型 == 包内 form XML 的 fieldType（逐项，不只比有没有）
+            prev_types = {f["key"]: {c["name"]: c["type"]
+                                     for r in f["rows"] for c in r}
+                          for f in js["forms"] if f["boCode"] == "contract"}
+            for key in ("create_contract", "detail_contract"):
+                text = _form_of(zbody, key)
+                xml_types = {attrs(f)["name"]: attrs(f).get("fieldType", "")
+                             for f in all_tags(text, "formField")}
+                for code in ("huiBaoLeiXing", "gradeId"):
+                    assert code in xml_types, (key, code, sorted(xml_types))
+                    assert prev_types[key][code] == xml_types[code], \
+                        (key, code, prev_types[key][code], xml_types[code])
+                assert xml_types["gradeId"] == (
+                    "linkdata" if key == "create_contract" else "selectObject"), \
+                    (key, xml_types["gradeId"])
+                assert xml_types["huiBaoLeiXing"] == "dictionary", \
+                    (key, xml_types["huiBaoLeiXing"])
+    finally:
+        httpd.shutdown()
+
+
+@case("PL105", "projlink", "三张表单（新建/详情/条件专用）都补控件且追加末尾；去掉 add 后字段与控件全部消失",
+      "P0", ["FR-02 / FR-13 / G5", "条件专用表单也有", "不置顶也不插队", "同一决策连发两次结果一致"])
+def _():
+    data = _grade_package()
+    data[S.S_FORM] = data[S.S_FORM] + [
+        {"表单key": "cond_contract", "表单名称": "合同条件", "对象编码": "contract",
+         "表单类型": "条件专用表单"}]
+    data[S.S_FORMFIELD] = data[S.S_FORMFIELD] + [
+        {"表单key": "cond_contract", "字段编码": "heTongBianHao",
+         "显示标签": "合同编号", "控件类型": "text"}]
+    hdr = pl_header({"contract": {"add": ["huiBaoLeiXing", "gradeId"]}})
+    with using(), _system_datasets([]):
+        first = webui.parse_excel(xlsx(data), hdr)
+        again = webui.parse_excel(xlsx(data), hdr)          # 同一决策连发两次
+    for keys in (("create_contract", "detail_contract", "cond_contract"),):
+        for key in keys:
+            f1 = next(f for f in first["forms"] if f["key"] == key)
+            f2 = next(f for f in again["forms"] if f["key"] == key)
+            names = [c["name"] for r in f1["rows"] for c in r]
+            types = {c["name"]: c["type"] for r in f1["rows"] for c in r}
+            # 三张表单末尾都有这两个引入字段，且不是第一位（链接字段仍置顶）
+            for code in ("huiBaoLeiXing", "gradeId"):
+                assert names.count(code) == 1, (key, names)
+                assert names.index(code) > names.index("heTongBianHao"), (key, names)
+                assert names.index(code) > names.index("projectId"), (key, names)
+            assert names[0] == "projectId", (key, names)
+            assert types["huiBaoLeiXing"] == "dictionary", (key, types)
+            assert types["gradeId"] == (
+                "linkdata" if f1["kind"] == "create" else "selectObject"), \
+                (key, f1["kind"], types)
+            # 幂等：连发两次，控件顺序与类型一个不差
+            assert ([c["name"] for r in f2["rows"] for c in r] == names
+                    and {c["name"]: c["type"] for r in f2["rows"] for c in r} == types), key
+
+    # FR-13 / G5：去掉 add（取消勾选）重新解析 → 字段与三张表单控件全部消失
+    with using(), _system_datasets([]):
+        plain = webui.parse_excel(xlsx(data), pl_header({"contract": {}}))
+    obj = next(o for o in plain["objects"] if o["code"] == "contract")
+    codes = [f["code"] for f in obj["fields"]]
+    assert "huiBaoLeiXing" not in codes and "gradeId" not in codes, codes
+    for key in ("create_contract", "detail_contract", "cond_contract"):
+        f = next(f for f in plain["forms"] if f["key"] == key)
+        names = [c["name"] for r in f["rows"] for c in r]
+        assert "huiBaoLeiXing" not in names and "gradeId" not in names, (key, names)
+        assert "projectId" in names and "heTongBianHao" in names, (key, names)
+
+    # 同一模型上 apply 两次：不重复长字段（幂等），第二次 added 为空
+    proj, errors = project_of(data)
+    assert not errors, errors
+    dec = {"version": 1, "objects": {"contract": {"add": ["huiBaoLeiXing"]}}}
+    r1 = projlink.apply(proj, dec, snap=fake_snapshot())
+    r2 = projlink.apply(proj, dec, snap=fake_snapshot())
+    assert len(r1["added"]) == 1 and r2["added"] == [], (r1["added"], r2["added"])
+    assert [f.code for f in proj.bo("contract").fields].count("huiBaoLeiXing") == 1
+
+
+@case("PL106", "projlink", "E13 兜底：绕过 apply 造出的重复编码/物理列/空表格字段，validate 两条都报 error",
+      "P0", ["validate 兜底不是摆设", "编码与物理列各一条", "validate.validate 也能看到"])
+def _():
+    from pp6kit.model import BoField
+    from pp6kit.validate import validate as merged_validate
+
+    data = sheets([field("contract", "合同编号", "字符串",
+                         **{"字段编码": "heTongBianHao", "物理列名": "he_tong_bian_hao_"})],
+                  bos=[bo_row(关联项目="是")])
+    proj, errors = project_of(data)
+    assert not errors, errors
+    bo = proj.bo("contract")
+    base = bo.field_by_code("heTongBianHao")
+    assert base is not None, [f.code for f in bo.fields]
+    # 直接往模型里塞「引入标记的」坏字段（模拟任何绕过 apply 的路径）
+    bo.fields.append(BoField(bo_code="contract", code="heTongBianHao", name="重复",
+                             type_new="varchar", length=64,
+                             field_name="he_tong_bian_hao_", sn=90,
+                             added_from_target=True))
+    bo.fields.append(BoField(bo_code="contract", code="emptyTbl", name="空明细",
+                             type_new="table", length=None,
+                             field_name="empty_tbl_", sn=91,
+                             added_from_target=True, table_columns=[]))
+    raw = [i for i in projlink.validate(proj)
+           if i.get("level") == "error" and ("无法引入" in i.get("message", "")
+                                             or "引入字段" in i.get("message", ""))]
+    msgs = "\n".join(i["message"] for i in raw)
+    assert "空表格字段" not in msgs and "表格类型但快照里没有列定义" in msgs, msgs
+    assert "编码 heTongBianHao 重复" in msgs, msgs
+    assert "物理列 he_tong_bian_hao_ 重复" in msgs, msgs
+    # 合并校验（/api/parse 的 issues 走它）也要能看到这两类 error
+    merged = [i.message for i in merged_validate(proj) if i.level == "error"]
+    assert any("无法引入" in m for m in merged), merged
+    assert any("引入字段" in m and "冲突" in m for m in merged), merged
+
+
+@case("PL107", "projlink", "确认版 Excel 三张表写回内容逐项核对（字典四键/子表列/控件类型与取值来源），重传后 GLOBAL 字典不丢不重",
+      "P0", ["FR-12 写回内容", "E6 同一 typeKey 不造第二套", "E5 自定义字典 + 空下拉告警"])
+def _():
+    import json as _json
+    import re
+
+    cols = [{"name": "物料名称", "type": "varchar", "required": True, "values": []},
+            {"name": "数量", "type": "number", "precision": 2, "values": []}]
+    snap = snapshot_with(
+        _target_field("detailTable", "明细表", "table", None, sn=92, table_columns=cols))
+    header = pl_header({"contract": {"add": ["huiBaoLeiXing", "gradeId", "detailTable"]}})
+    with using(snap), _system_datasets([]):
+        excel, _name = webui.confirmed_excel(xlsx(_grade_package()),
+                                             projlink_header=header)
+        # ① 2_字段：GLOBAL 字典字段写回「选项」+ 字典 key + 扩展参数四控制键
+        frows = {r["字段编码"]: r for r in read_xlsx_rows(excel, S.S_FIELD)
+                 if r.get("对象编码") == "contract"}
+        dic = frows["huiBaoLeiXing"]
+        assert dic["数据类型"] == "选项" and dic["关联对象/字典"] == "report_type", dic
+        opts = dic["扩展参数"]
+        opts = _json.loads(opts) if isinstance(opts, str) else (opts or {})
+        assert opts.get("dict_ref") == "report_type", opts
+        assert opts.get("dict_stru") == "1" and opts.get("dict_name"), opts
+        assert [it["key"] for it in opts.get("dict_items") or []][:2] == \
+            ["MonthlyReportModules", "QuarterlyReportModules"], opts.get("dict_items")
+        assert len(opts.get("dict_items") or []) == 6, opts.get("dict_items")
+
+        # ② 2.1_表格列：列名 / 类型 / 精度 / 必填逐项一致（不只是「有 2 行」）
+        crows = sorted((r for r in read_xlsx_rows(excel, S.S_TABLE_COL)
+                        if r.get("对象编码") == "contract"
+                        and r.get("字段编码") == "detailTable"),
+                       key=lambda r: r["序号"])
+        assert [r["列名"] for r in crows] == ["物料名称", "数量"], crows
+        assert [r["列类型"] for r in crows] == ["字符串", "数字"], crows
+        assert crows[0]["必填"] == "是" and crows[1]["必填"] == "否", crows
+        assert crows[1]["精度"] == 2, crows[1]
+
+        # ③ 4_表单控件：新建 linkdata 挂值来源；详情 selectObject 不挂；字典/表格控件同名
+        ctrl = {(r["表单key"], r["字段编码"]): r
+                for r in read_xlsx_rows(excel, S.S_FORMFIELD)
+                if r.get("对象编码", "contract") == "contract"
+                or r["表单key"].endswith("_contract")}
+        assert ctrl[("create_contract", "gradeId")]["控件类型"] == "linkdata", ctrl.get(("create_contract", "gradeId"))
+        assert ctrl[("create_contract", "gradeId")]["取值来源"] == "project_grade_value", \
+            ctrl[("create_contract", "gradeId")]
+        assert ctrl[("detail_contract", "gradeId")]["控件类型"] == "selectObject", \
+            ctrl.get(("detail_contract", "gradeId"))
+        assert not ctrl[("detail_contract", "gradeId")]["取值来源"], \
+            "详情表单的 selectObject 不能挂取值来源"
+        for key in ("create_contract", "detail_contract"):
+            assert ctrl[(key, "huiBaoLeiXing")]["控件类型"] == "dictionary", (key, ctrl[(key, "huiBaoLeiXing")])
+            assert ctrl[(key, "detailTable")]["控件类型"] == "tableField", (key, ctrl[(key, "detailTable")])
+
+        # ④ 重传这份确认版 Excel（仍带同一 add）：字段/字典/列都不重复，GLOBAL 不降级
+        again = webui.build_zip(excel, projlink_header=header)[0]
+    bo = pick(again, "bo/")
+    for code in ("huiBaoLeiXing", "gradeId", "detailTable"):
+        assert bo.count(f'code="{code}"') == 1, f"{code} 重传后被新增了第二遍"
+    assert "contract_huiBaoLeiXing" not in bo, "往返后 GLOBAL 字典被当成自定义字典重算"
+    dtype = re.findall(r'<tns:dictionaryType[^>]*typeKey="report_type"[^>]*>', bo)
+    assert len(dtype) == 1 and 'typeScope="GLOBAL"' in dtype[0], dtype
+    assert 'struType="1"' in dtype[0], dtype
+    assert 'typeKey="report_type"' in bo
+    assert "物料名称" in bo and "数量" in bo, "子表列往返后丢了"
+
+    # ⑤ E5：快照里的 dic 字段 dict=None → 按 choices 造 BO_ATTR 自定义字典；
+    #        choices 也为空 → 解析出 warn「选项值为空/空下拉」，但不阻断出包
+    snap2 = snapshot_with(
+        _target_field("stockOptions", "库存选项", "dic", 32, sn=80,
+                      choices=["现货", "期货"], options={"isMultiple": False}),
+        _target_field("emptyDic", "空选项", "dic", 32, sn=81, choices=[]))
+    data2 = sheets([field("contract", "合同编号", "字符串")], bos=[bo_row(关联项目="是")])
+    hdr2 = pl_header({"contract": {"add": ["stockOptions", "emptyDic"]}})
+    with using(snap2), _system_datasets([]):
+        res = webui.parse_excel(xlsx(data2), hdr2)
+        body = webui.build_zip(xlsx(data2), projlink_header=hdr2)[0]
+    bo2 = pick(body, "bo/")
+    row = attr_row(bo2, "stockOptions")
+    assert row["dataTypeNew"] == "dic" and row["length"] == "32", row
+    assert row["objectType"] == "contract_stockOptions", row   # 自定义字典 key
+    assert "BO_ATTR_DIC_TYPE" in row["options"], row["options"]
+    d2 = re.findall(r'<tns:dictionaryType[^>]*typeKey="contract_stockOptions"[^>]*>', bo2)
+    assert len(d2) == 1 and 'typeScope="BO_ATTR"' in d2[0], d2
+    assert "现货" in bo2 and "期货" in bo2, "候选值没进字典项"
+    # 空 choices：不造出假候选值，但要有可读 warn
+    warns = [i["message"] for i in res["issues"]
+             if i.get("level") == "warn" and "选项值" in i.get("message", "")]
+    assert warns, [i.get("message") for i in res["issues"]]
+
+
+@case("PL108", "projlink", "pa-layer.js 纯函数真跑：入口五档 / 缺 objectType 显形 / 页脚状态机 / collect 只收可引入",
+      "P0", ["前端行为不是 grep", "entryHtml 五档", "MAX=50 与二次确认",
+             "keepPicked 只回收仍可引入的编码"])
+def _():
+    import json as _json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node = shutil.which("node")
+    if not node:
+        skip("没装 node：pa-layer.js 行为探针跳过（PL101 的静态接线断言仍然生效）")
+    layer = Path(webui.STATIC) / "pa-layer.js"
+    probe = Path(__file__).resolve().parent / "fe_pa_layer_probe.js"
+    proc = subprocess.run([node, str(probe), str(layer)],
+                          capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, f"node 探针失败：\n{proc.stderr[-1600:]}"
+    d = _json.loads([ln for ln in proc.stdout.splitlines() if ln.strip()][-1])
+
+    # ① 导出齐全（app.js / projlink.js 按名字调）
+    for name in ("entryHtml", "entryWhyHtml", "addedHtml", "openPicker",
+                 "closePicker", "collect", "bodyHtml", "footState", "metaText",
+                 "contractIssues", "addedMeta", "MAX"):
+        assert name in d["exports"], f"pa-layer.js 少了导出 {name}"
+    assert d["MAX"] == 50
+
+    # ② 入口五档：未关联不出现；快照不可用禁用 + 跳第 1 步；空清单禁用并说明；
+    #    正常可点带条数；降级给琥珀提示
+    assert d["entry_unlinked"] == "", "未勾「关联」的对象也出了入口按钮"
+    assert "disabled" in d["entry_unavail_disable"] \
+        and "data-pa-open" not in d["entry_unavail_disable"], d["entry_unavail_disable"]
+    assert "先核对或上传项目包" in d["entry_unavail_disable"]
+    assert 'data-pa-goto="1"' in d["why_unavail"], d["why_unavail"]
+    assert "disabled" in d["entry_zero"] and "都已覆盖或不可引入" in d["entry_zero"], d["entry_zero"]
+    assert "都已覆盖或不可引入" in d["why_zero"]
+    assert 'data-pa-open="contract"' in d["entry_ok"], d["entry_ok"]
+    assert '<span class="pa-n">3</span>' in d["entry_ok"], d["entry_ok"]
+    assert "已引入 2" in d["entry_ok"], d["entry_ok"]
+    assert d["why_ok"] == "", d["why_ok"]
+    assert "快照字段数偏少" in d["why_degraded"], d["why_degraded"]
+
+    # ③ 定义摘要 / 缺键显形：对象字段缺 objectType 绝不能静默；非对象不出现「指向对象未提供」
+    assert "指向 project_grade" in d["meta_object"], d["meta_object"]
+    assert "全局字典 report_type · 6 项" in d["meta_dict"], d["meta_dict"]
+    assert "指向对象未提供" in d["meta_missing"], d["meta_missing"]
+    assert "指向" not in d["meta_plain"] and "没有" not in d["meta_plain"], d["meta_plain"]
+    assert d["contract_issues"] == ["badObj"], d["contract_issues"]
+    assert d["meta_warn_bad"] is True and d["meta_warn_ok"] is False
+
+    # ④ 状态表：只有 available 可勾；七种文案不混
+    assert d["pickable"] == [["gradeId", True], ["huiBaoLeiXing", True],
+                             ["badObj", True], ["stateId", False], ["createTime", False]]
+    assert dict(d["status_texts"])["stateId"] == "已认领"
+    assert dict(d["status_texts"])["createTime"] == "系统"
+
+    # ⑤ 页脚状态机：0 禁用 / 正常可点 / 超 50 禁用并标红 / 更新模式未确认禁用
+    assert d["foot_none"]["disabled"] is True and d["foot_none"]["text"] == "引入 0 个字段"
+    assert d["foot_two"]["disabled"] is False and d["foot_two"]["text"] == "引入 2 个字段"
+    assert "项目" in d["foot_two"]["note"], d["foot_two"]
+    assert d["foot_over"]["disabled"] is True and d["foot_over"]["bad"] is True
+    assert "最多引入 50 个字段" in d["foot_over"]["note"], d["foot_over"]
+    assert d["foot_update_locked"]["disabled"] is True, d["foot_update_locked"]
+    assert d["foot_update_ok"]["disabled"] is False, d["foot_update_ok"]
+    # FR-14：更新模式弹窗里要先显式确认（页内勾选），勾上才解锁主按钮
+    assert "该对象在系统里已存在" in d["body_update"], "更新模式没给二次确认提示"
+    assert "data-pa-ack" in d["body_update"] and "我已知晓" in d["body_update"], \
+        "更新模式确认项缺失（FR-14）"
+    assert "data-pa-ack" in d["body_update_acked"] and "checked" in d["body_update_acked"]
+
+    # ⑥ 已引入区块：移除按钮带对象编码；摘要含结构化键（对象指向/字典）
+    assert d["added_has_remove"] is True
+    assert "指向 project_grade" in d["added_meta_obj"] and "物理列 grade_id_" in d["added_meta_obj"]
+    assert "全局字典 report_type" in d["added_meta_dic"], d["added_meta_dic"]
+    assert d["added_empty"] == "", "没有已引入字段时不该出空区块"
+
+    # ⑦ 选择器主体：两分组 / 原因可见 / 缺键行标 warn / 搜索认 objectType 与 dictRef / 空态
+    assert d["body_has_groups"] is True
+    assert d["body_has_reason"] is True
+    assert d["body_missing_mark"] is True
+    assert d["body_checked_one"] is True
+    assert d["body_off_disabled"] == 2, d["body_off_disabled"]
+    assert d["body_query_obj"].count("pa-row") == 1, "按 objectType 搜索没收敛"
+    assert "gradeId" in d["body_query_obj"] and "project_grade" in d["body_query_obj"]
+    assert d["body_query_dict"].count("pa-row") == 1 and "huiBaoLeiXing" in d["body_query_dict"]
+    assert "没有匹配的字段" in d["body_query_none"], "空态文案不在"
+
+    # ⑧ 失败重开保留勾选，但 collect 只回收「当前仍可引入」的编码
+    assert d["collect_after_keep"] == {"contract": ["gradeId"]}, d["collect_after_keep"]
+    assert "引入失败" in d["ctx_error_body"] and "勾选已保留" in d["ctx_error_body"], \
+        "失败提示没进弹窗主体"
+
+
+@case("PL109", "projlink", "apply 侧把 system / self / already 三类编码忽略并说清原因；级联父字段同批引入时保留",
+      "P0", ["FR-06 / E3 系统字段不可引入", "链接字段不造第二个",
+             "本对象已有同编码字段不重复", "E8 正例：父字段在时级别照抄"])
+def _():
+    snap = fake_snapshot()
+    snap.fields += [
+        _pf("createTime", "创建时间", "datetime", sn=50),
+        _pf("projectRef", "所属项目", "object", 64, "project", sn=51),
+        _target_field("parentKind", "父级分类", "varchar", 32, sn=80),
+        _target_field("subKind", "子级分类", "varchar", 32, sn=81,
+                      cascade_parent="parentKind"),
+    ]
+    data = sheets([
+        field("contract", "合同编号", "字符串", **{"字段编码": "heTongBianHao"}),
+        field("contract", "标题", "字符串", **{"字段编码": "name"}),
+    ], bos=[bo_row(关联项目="是")])
+    proj, errors = project_of(data)
+    assert not errors, errors
+    bo = proj.bo("contract")
+    before = {f.code: (f.name, f.resolved_field_name(), f.sn) for f in bo.fields}
+    decisions = {"version": 1, "objects": {"contract": {"add": [
+        "createTime", "projectRef", "name", "parentKind", "subKind"]}}}
+    report = projlink.apply(proj, decisions, snap=snap)
+    # 三类都不得落成新字段（name 那条本对象早有同编码字段，原样不动）
+    assert bo.field_by_code("createTime") is None, "系统字段被引入了"
+    assert bo.field_by_code("projectRef") is None, "链接字段被二次引入了"
+    for code, want in before.items():
+        f = bo.field_by_code(code)
+        assert f is not None, f"{code} 不见了"
+        assert (f.name, f.resolved_field_name(), f.sn) == want, (code, f)
+    new_codes = sorted(set(f.code for f in bo.fields) - set(before))
+    assert new_codes == ["parentKind", "subKind"], new_codes
+    warn = "\n".join(report["objects"]["contract"]["warnings"])
+    assert "createTime 是系统字段" in warn, warn
+    assert "projectRef 不可引入：链接字段" in warn, warn
+    assert "name：本对象已有同编码字段「标题」" in warn, warn
+    # 级联父字段在本批里 → cascade_parent 原样保留、没有「已取消级联」
+    parent = bo.field_by_code("parentKind")
+    child = bo.field_by_code("subKind")
+    assert parent is not None and child is not None, [f.code for f in bo.fields]
+    assert child.cascade_parent == "parentKind", child.cascade_parent
+    row = next(a for a in report["added"] if a["code"] == "subKind")
+    assert not any("已取消级联" in w for w in row["warnings"]), row["warnings"]
+    lines = "\n".join(projlink.report_lines(report))
+    assert "已取消级联" not in lines, lines
+    assert "引入 子级分类 subKind" in lines, lines
+
+
+@case("PL110", "projlink", "E1 / FR-15 快照 unavailable：带 add 不报错、字段不新增、有一条可读 warning，包照出",
+      "P0", ["E1 快照不可用", "analyze 只读也给 addable/added 空数组", "apply / build 同一口径不阻断"])
+def _():
+    snap_un = projlink.Snapshot(source="unavailable", fields=[])
+    data = sheets([field("contract", "合同编号", "字符串")], bos=[bo_row(关联项目="是")])
+    decisions = {"version": 1, "objects": {"contract": {"add": ["huiBaoLeiXing"]}}}
+
+    proj, errors = project_of(data)
+    assert not errors, errors
+    vm = projlink.analyze(proj, snap=snap_un, decisions=decisions)
+    item = next(i for i in vm["items"] if i["objectCode"] == "contract")
+    assert vm["status"] == "unavailable", vm["status"]
+    assert item["addable"] == [] and item["addableCount"] == 0, item["addable"]
+    assert item["added"] == [] and item["addedCount"] == 0, item["added"]
+    warn = "\n".join(item["warnings"])
+    assert "字段快照不可用，本次不引入任何字段" in warn, item["warnings"]
+
+    # apply 不抛错、不新增字段；warning 同时进 notices（zip 报告能看到）
+    rep = projlink.apply(proj, decisions, snap=snap_un)
+    assert rep["added"] == [] and rep["summary"]["added"] == 0, rep["added"]
+    assert proj.bo("contract").field_by_code("huiBaoLeiXing") is None
+    o_warn = "\n".join(rep["objects"]["contract"]["warnings"])
+    assert "字段快照不可用，本次不引入任何字段" in o_warn, o_warn
+    assert any("快照不可用" in n and "不引入" in n for n in rep["notices"]), rep["notices"]
+
+    # 完整出包链路照常成功（不阻断），包里没有引入字段、没有多余控件
+    header = pl_header({"contract": {"add": ["huiBaoLeiXing"]}})
+    with using(snap_un), _system_datasets([]):
+        body = webui.build_zip(xlsx(data), projlink_header=header)[0]
+    bo = pick(body, "bo/")
+    assert 'code="huiBaoLeiXing"' not in bo, "快照不可用却把字段引出来了"
+    assert "字段快照不可用" in comment_of(body), comment_of(body)[:300]

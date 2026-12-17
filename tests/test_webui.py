@@ -1852,3 +1852,148 @@ def _():
     # ⑤ 关键 token 还在
     assert "--v10-nav: #10151f" in seg, "深色侧栏 token 没了"
     assert "--accent-2: #126efa" in seg, "主按钮色 token 没了"
+
+
+@case("WEB60", "webui", "v13 浅色侧栏层：结构、字号纪律、自带断点与实心蓝唯一性", "P1",
+      ["v13 层在 style.css 末尾，删掉整段即回退（v10 深色段保留，供回退时不连环删）",
+       "层内声明的字号只在 12/14/16/20/24",
+       "层内自带 @media，1040 断点重申 --side-w: 72px",
+       "层内不出现旧主色 #1677ff（含注释；与 WEB58 同口径）",
+       "层内声明 --v13-side / --v13-dur / --v13-ease / --v13-ring 与 prefers-reduced-motion",
+       "第 2 步与存量包的次要按钮 #aiChatSend / #v5aSend 降级为描边"])
+
+
+def _():
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    css = (root / "pp6kit" / "static" / "style.css").read_text(encoding="utf-8")
+
+    mark = "v13 设计补丁 · 浅色侧栏 + 交互手感"
+    assert mark in css, "v13 层不见了（被误删？）"
+    starts = [m.start() for m in re.finditer(re.escape(mark), css)]
+    start = starts[-1]
+    seg = css[start:]
+
+    # ① 必须在末尾：行尾之后不能再有别的层标记
+    for other in ("v10 设计补丁 · 整体焕新", "v12 设计补丁 · 手动引入关联对象字段",
+                  "界面 v8 · 存量包修订", "连续查询：追问上下文", "SQL 助手动作菜单",
+                  "按钮体系 · 显眼度分级", "界面 v3 · 落地层"):
+        assert other not in seg, f"v13 之后又出现了 {other}，层的先后顺序被改了"
+
+    # ② 字号五档
+    sizes = {float(x) for x in re.findall(r"font-size:\s*([0-9.]+)px", seg)}
+    assert sizes <= {12, 14, 16, 20, 24}, f"字号越界：{sorted(sizes)}"
+
+    # ③ 自带断点：token 块无条件覆盖了 --side-w，1040 必须重申一次
+    assert "@media (max-width: 1040px)" in seg, "v13 层没有自带 1040 断点"
+    block = seg[seg.index("@media (max-width: 1040px)"):]
+    block = block[:block.index("}")]
+    assert "--side-w: 72px" in block, "1040 断点没有重申 --side-w: 72px，窄窗口侧栏不会收成图标条"
+
+    # ④ 旧主色字面量（连注释都不许）
+    assert "#1677ff" not in seg, "v13 层里出现了旧主色字面量"
+
+    # ⑤ 关键 token 与动效口径
+    for tok in ("--v13-side: #f7f8fa", "--v13-dur:", "--v13-ease:", "--v13-ring:",
+                "prefers-reduced-motion"):
+        assert tok in seg, f"v13 层缺 {tok}"
+
+    # ⑥ 实心蓝唯一性：两处次要按钮降级（零 DOM，只压 #id 底色）
+    assert "body.v3 #aiChatSend" in seg and "body.v3 #v5aSend" in seg, \
+        "第 2 步 / 存量包的次要按钮降级规则没了（一屏会出现两个实心蓝）"
+
+
+@case("WEB61", "webui", "数据库连接总开关：填了连接串也能关掉不连，各处就绪判断同步为假", "P0",
+      ["db.enabled 持久化，老配置缺省为开；关掉只改开关不动连接字段",
+       "_connect / nlq_test 在关闭时明确报「已关闭」而不是「没配置」",
+       "projlink.db_is_configured / objects._db_ready / nlq_actions.ready.db / 项目快照 dbConfigured 同步为假",
+       "前端：开关 #qDbEnabled + /api/nlq/db-enabled + 禁用连接按钮与可见原因",
+       "样式：开关层在 style.css 末尾，字号只用 12/14，无旧主色字面量"])
+
+
+def _():
+    import json
+    import pathlib
+    import re
+    import tempfile
+
+    root = pathlib.Path(__file__).resolve().parents[1]
+    html = (root / "pp6kit" / "static" / "index.html").read_text(encoding="utf-8")
+    js = (root / "pp6kit" / "static" / "query.js").read_text(encoding="utf-8")
+    css = (root / "pp6kit" / "static" / "style.css").read_text(encoding="utf-8")
+    py = (root / "pp6kit" / "webui.py").read_text(encoding="utf-8")
+
+    from pp6kit import objects, projlink, webui
+    from pp6kit.nlq import store
+
+    tmp = pathlib.Path(tempfile.mkdtemp()) / "nlq.json"
+    old_file = store._file
+    store._file = lambda: tmp
+    try:
+        # ① 老配置（没有 enabled 键）默认开——升级不打断现有用户
+        tmp.write_text(json.dumps({"db": {"host": "h", "user": "u", "database": "d"}}),
+                       encoding="utf-8")
+        assert store.db_enabled() is True
+        assert webui.nlq_config()["db"]["enabled"] is True
+        assert projlink.db_is_configured() is True
+        assert objects._db_ready() is not None
+        assert webui.nlq_actions()["ready"]["db"] is True
+        assert webui.project_snapshot_status()["dbConfigured"] is True
+
+        # ② 关掉：只改开关，连接字段原样留着
+        r = webui.nlq_set_db_enabled({"enabled": False})
+        assert r == {"ok": True, "enabled": False}, r
+        db = store.load()["db"]
+        assert db["enabled"] is False and db["host"] == "h" and db["database"] == "d", db
+
+        # ③ 所有「数据库就绪」判断同步为假（界面据此回退到 zip / 未连接口径）
+        assert store.db_enabled() is False
+        assert projlink.db_is_configured() is False
+        assert objects._db_ready() is None
+        assert webui.nlq_actions()["ready"]["db"] is False
+        assert webui.nlq_config()["db"]["enabled"] is False
+        assert webui.project_snapshot_status()["dbConfigured"] is False
+
+        # ④ 连接入口明确报「已关闭」，不是「没配置」
+        for fn in (webui._connect, webui.nlq_test):
+            try:
+                fn()
+                raise AssertionError(f"{fn.__name__} 在开关关闭时没有拒绝连接")
+            except ValueError as exc:
+                assert "关闭" in str(exc), str(exc)
+
+        # ⑤ 保存完整表单时：没带 enabled 沿用当前开关，带了按传入的
+        store.save_db({"host": "h2", "port": "3307", "user": "u",
+                       "password": "", "database": "d2"})
+        d = store.load()["db"]
+        assert d["enabled"] is False and d["host"] == "h2", d
+        store.save_db({"host": "h2", "port": "3307", "user": "u",
+                       "password": "", "database": "d2", "enabled": True})
+        assert store.load()["db"]["enabled"] is True
+
+        # ⑥ 再打开恢复
+        r = webui.nlq_set_db_enabled({"enabled": True})
+        assert r == {"ok": True, "enabled": True}, r
+        assert projlink.db_is_configured() is True
+    finally:
+        store._file = old_file
+
+    # ⑦ 前端接线
+    for mark in ('id="qDbEnabled"', 'id="qDbSwitchHint"', 'id="qDbEnabledText"',
+                 'id="qTestHint"', 'class="db-switch"'):
+        assert mark in html, mark
+    assert "/api/nlq/db-enabled" in js, "前端没接开关接口"
+    assert "function paintDbState" in js and "paintDbState();" in js, "开关状态没画到页面"
+    assert '"/api/nlq/db-enabled"' in py or "'/api/nlq/db-enabled'" in py, "路由缺开关接口"
+    assert "def nlq_set_db_enabled" in py and "def db_enabled" in (
+        root / "pp6kit" / "nlq" / "store.py").read_text(encoding="utf-8")
+
+    # ⑧ 样式层在末尾、字号五档、无旧主色字面量
+    mark = "v14 设计补丁 · 数据库连接开关"
+    assert mark in css, "v14 开关样式层不见了"
+    seg = css[css.rindex(mark):]
+    sizes = {float(x) for x in re.findall(r"font-size:\s*([0-9.]+)px", seg)}
+    assert sizes <= {12, 14, 16, 20, 24}, f"开关层字号越界：{sorted(sizes)}"
+    assert "#1677ff" not in seg, "开关层里出现了旧主色字面量"

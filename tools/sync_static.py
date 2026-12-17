@@ -24,7 +24,10 @@ SRC = ROOT / "pp6kit" / "static"
 FILES = ("index.html", "app.js", "patch.js", "query.js", "style.css", "relations.js",
          # 项目对齐组件（页签 + 相似字段弹窗）。新增静态文件必须登记在这里，
          # 否则同步完界面会报 window.ProjLink is undefined
-         "projlink.js")
+         "projlink.js",
+         # 手动引入关联对象字段（v12 选择器弹窗 + 入口 + 已引入区块）。
+         # 不同步会报 window.ProjLinkAdd is undefined —— 页签少了「从{目标}引入字段」
+         "pa-layer.js")
 
 # 打包产物的两种形态：macOS .app 和 onedir 目录
 TARGETS = (
