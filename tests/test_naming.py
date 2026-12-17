@@ -186,3 +186,67 @@ def _():
     assert naming.field_column(" contract_amount_ ") == "contract_amount_"
     assert naming.field_column("x__") == "x__"
     assert naming.field_column("") == ""
+
+
+@case("NAM23", "naming", "词典补全科技创新词后 26 张表对象编码全是英文，一字拼音都没有", "P0",
+      ["用户 2026-12-17：业务对象又给我整成拼音的 / 英文要高大上一点",
+       "课题→project（用户点名要求）",
+       "长名按整词截断到 ≤40 字，不截出半个单词"])
+def _():
+    """科技创新 26 张表的对象编码，词典补词之后逐张钉死。
+
+    以前这批词词典一个都没收，整批退成 ``chanxueyanhezuo`` / ``lunwen``；
+    现在每张都必须是语义化英文。再加一条：超长名以前 ``[:40]`` 会把单词拦腰
+    截断（``...achievement_t``），现在按整词丢尾。
+    """
+    expect = {
+        "产学研合作": "industry_academia_cooperation",
+        "科技奖项": "tech_award_item",
+        "标准": "standard",
+        "软件著作": "software_work",
+        "科研平台": "research_platform",
+        "课题": "project",
+        "高层次人才": "high_level_talent",
+        "生产临床批件": "production_clinical_approval",
+        "植物新品种": "plant_new_variety",
+        "论文": "paper",
+        "企业资质认定": "enterprise_qualification_certify",
+        "中试平台": "pilot_platform",
+        "企业科技创新成果转化情况": "enterprise_tech_innovation_achievement",
+        "开展国际合作": "conduct_international_cooperation",
+        "新增专有技术": "new_proprietary_technology",
+        "采购首台套": "purchase_first_set",
+        "孵化器平台": "incubator_platform",
+        "科技产业园区": "tech_industry_park",
+        "产业技术创新联盟": "industry_technology_innovation_alliance",
+        "参与区域创新发展详情": "participate_region_innovation",
+        "企业科普": "enterprise_science_popularization",
+        "国家级标准化平台": "national_standardization_platform",
+        "科技成果应用推广": "tech_achievement_application_promotion",
+        "国产产品应用": "domestic_product_application",
+        "登记技术合同": "register_technology_contract",
+        "新产品收益": "new_product_revenue",
+    }
+    for cn, want in expect.items():
+        got = naming.object_code(cn)
+        assert got == want, f"{cn} → {got}（应为 {want}）"
+        assert not naming.has_pinyin(cn), f"{cn} 还在退拼音：{naming.pinyin_parts(cn)}"
+        assert "[" not in got and len(got) <= 40 and not got.endswith("_"), got
+
+    # 「课题」用户点名 → project（不是 research_project，也不是 keti）
+    assert naming.object_code("课题") == "project"
+    assert naming.object_code("科研课题") == "research_project"
+
+
+@case("NAM24", "naming", "长对象名按整词截断，不截出半个词", "P1",
+      ["企业科技创新成果转化情况 → ...achievement（不是 ...achievement_t）",
+       "≤40 且不以 _ 结尾"])
+def _():
+    assert naming._clip_words("enterprise_tech_innovation_achievement_transfer", 40) \
+        == "enterprise_tech_innovation_achievement"
+    assert naming._clip_words("participate_region_innovation_development_detail", 40) \
+        == "participate_region_innovation"
+    # 放得下就一个字不动
+    assert naming._clip_words("project_create", 40) == "project_create"
+    # 单个词就超长（极罕见）也只能硬截，但绝不返回空串
+    assert naming._clip_words("a" * 50, 40) == "a" * 40

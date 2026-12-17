@@ -3426,3 +3426,20 @@ def _():
     for keep in ("项目名称", "合作模式（合作各方出资类型、比例、方式)",
                  "项目地址", "备注", "项目类别", "项目附件"):
         assert by[keep]["type"] == "varchar", (keep, by[keep]["type"])
+
+
+@case("BO94", "bo", "课题的对象编码是 project（用户点名）；AI 起别的也改回 project", "P0",
+      ["用户 2026-12-17：「课题你给我翻译成 project」",
+       "词典认得 → 无条件以词典为准，覆盖 AI 的 research_project"])
+def _():
+    from pp6kit import ai_bo, naming
+
+    assert naming.object_code("课题") == "project"
+    assert not naming.has_pinyin("课题")
+
+    bo, _ = ai_bo.build_bo({"name": "课题", "code": "", "fields": []})
+    assert bo.code == "project", bo.code
+    # AI 给了 research_project / keti 都不算数，词典认得就以 object_code 为准
+    for raw in ("research_project", "keti", "ke_ti"):
+        bo, _ = ai_bo.build_bo({"name": "课题", "code": raw, "fields": []})
+        assert bo.code == "project", (raw, bo.code)

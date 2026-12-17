@@ -181,6 +181,23 @@ WORDS: dict[str, str] = {
     "首席": "chief", "专家": "expert", "学者": "scholar", "博士": "phd",
     "硕士": "master", "本科": "bachelor", "学历": "education",
     "学位": "degree", "职称": "title", "职务": "position",
+    # —— 科技创新补词（2026-12-17 用户要「英文高大上一点」）——
+    # 上面只补了根词，像 攻关 / 技术转移 / 重点实验室 这类高频说法仍是拼音。
+    # 只收 26 张表及同类申报表里**稳定出现**的正式说法；别塞临时梗词。
+    "攻关": "tackle", "揭榜": "openCall", "揭榜挂帅": "openCall",
+    "领军": "leading", "雏鹰": "growing", "瞪羚": "gazelle", "独角兽": "unicorn",
+    "概念验证": "conceptValidation", "技术转移": "techTransfer",
+    "转移": "transfer", "重点实验室": "keyLaboratory", "重点": "key",
+    "实验室": "laboratory", "室": "room",
+    "工程研究中心": "engineeringResearchCenter", "工程": "engineering",
+    "中心": "center", "企业技术中心": "enterpriseTechCenter",
+    "专利授权": "patentGrant", "授权": "grant", "发明": "invention",
+    "发明专利": "inventionPatent", "实用新型": "utilityModel",
+    "外观设计": "design", "首版次": "firstEdition",
+    "创新联合体": "innovationConsortium", "联合体": "consortium",
+    "新型研发机构": "newTypeResearchInstitute", "新型": "newType",
+    "科技特派员": "techCommissioner", "特派员": "commissioner",
+    "院士": "academician", "博士后": "postdoc",
 }
 
 # 去掉这些词再匹配（无实际语义的尾巴）
@@ -383,7 +400,37 @@ def object_code(name: str) -> str:
     out = re.sub(r"_+", "_", out).strip("_")
     if out and not out[0].isalpha():
         out = "bo_" + out
-    return out[:40].rstrip("_")
+    return _clip_words(out, 40)
+
+
+_CODE_MAX = 40
+
+
+def _clip_words(code: str, limit: int = _CODE_MAX) -> str:
+    """编码超长时**整词**截断：只保留放得下的完整词，绝不截半个词。
+
+    2026-12-17 用户要「英文高大上一点」：26 张科技表的全称都很长，
+    `企业科技创新成果转化情况` 拼出来 46 个字符，以前直接 [:40] 砍成
+    `enterprise_tech_innovation_achievement_t`——末尾挂个 `.t`，`参与区域创新
+    发展详情` 的 `developmen` 更离谱。对象编码会派生物理表名 pp_<code>，
+    截半个词的表名不像人写的。改成丢尾词：`enterprise_tech_innovation` 这种
+    读得懂的完整英文串。
+    """
+    if len(code) <= limit:
+        return code
+    kept: list[str] = []
+    length = 0
+    for w in code.split("_"):
+        # +1 是分隔符；首个词没有分隔符
+        add = len(w) + (1 if kept else 0)
+        if length + add > limit:
+            break
+        kept.append(w)
+        length += add
+    if kept:
+        return "_".join(kept)
+    # 一个词就超长（极罕见）：只能硬截，至少不会是空串
+    return code[:limit].rstrip("_")
 
 
 def pinyin_parts(name: str) -> list[tuple[str, str]]:
