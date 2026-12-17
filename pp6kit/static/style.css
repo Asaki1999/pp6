@@ -7971,6 +7971,16 @@ body.v3 .scope-line { font-size: 12px; line-height: 1.6; color: var(--text-2); }
 body.v3 .scope-line.warn { color: var(--warn); }
 
 /* ---------- ② 批量分析：表清单面板 ---------- */
+/* #aiSheetPick 是 .stack 下的独立容器（不在 .ai-card 里了）：
+   多张表时 #aiResult 被清空等待用户勾选，面板必须有自己的一张白底卡片 */
+body.v3 #aiSheetPick {
+  margin-bottom: 14px; padding: 14px 16px;
+  border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--surface);
+  /* 原 .ai-sheetpick 是 .ai-card 里的窄横条（display:flex 横排）；
+     挪成独立卡片后必须是块级容器，否则列表 / 进度条会挤成一行 */
+  display: block;
+}
 body.v3 .ai-sheetlist-head {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   font-size: 12px;

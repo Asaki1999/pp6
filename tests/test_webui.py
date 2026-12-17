@@ -2548,3 +2548,22 @@ def _():
     bz = app.split("async function buildZip", 1)[1][:1600]
     assert "state.scopeStale" in bz and "runScopeCheck()" in bz
     assert "try { await runScopeCheck(); } catch" in bz
+
+
+@case("WEB79", "webui", "表清单面板 #aiSheetPick 必须在 #aiResult 之外（多张表时 #aiResult 被清空）", "P0",
+      ["index.html 有 #aiSheetPick 且不在 #aiResult 内",
+       "renderAiBo() 的卡片里不再内嵌 #aiSheetPick（避免重复 id / 被清空后无挂载点）",
+       "renderSheetPanel() 里 box 缺失直接 return —— 容器没建就会静默什么都不显示"])
+def _():
+    root = Path(__file__).resolve().parent.parent
+    html = (root / "pp6kit" / "static" / "index.html").read_text(encoding="utf-8")
+    app = (root / "pp6kit" / "static" / "app.js").read_text(encoding="utf-8")
+    # 容器存在，且在 #aiResult 之前（同级，不是嵌套）
+    assert 'id="aiSheetPick"' in html, "index.html 少了 #aiSheetPick（多张表时界面空白「没反应」）"
+    i_pick = html.index('id="aiSheetPick"')
+    i_res = html.index('id="aiResult"')
+    assert i_pick < i_res, "#aiSheetPick 必须在 #aiResult 之前（同一 .stack 下）"
+    # renderAiBo 的模板里不再有 id="aiSheetPick"
+    assert 'id="aiSheetPick"' not in app, "renderAiBo 卡片里还内嵌 #aiSheetPick（重复 id）"
+    # renderBo 调用链上不要再清空容器本身
+    assert 'box.innerHTML = ""' in app  # #aiResult 仍会被清空（多张表等待勾选）

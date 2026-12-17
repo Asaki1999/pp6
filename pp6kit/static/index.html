@@ -497,6 +497,9 @@
     <div class="review">
       <div class="stack">
         <div class="ai-batch-switch" id="aiBatchSwitch" hidden></div>
+        <!-- 表清单面板：#aiResult 之外（多张表时 #aiResult 会被清空等待用户勾选，
+             面板若嵌在 renderAiBo() 的卡片里就没有挂载点 → 界面空白「没反应」） -->
+        <div class="ai-sheetpick" id="aiSheetPick" hidden></div>
         <div class="ai-result" id="aiResult"></div>
         <div class="ai-batch-foot" id="aiBatchFoot" hidden></div>
         <div class="apply-heads" id="aiApplyHeads" hidden></div>

@@ -2607,8 +2607,6 @@ function renderAiBo(d) {
         <div class="ai-steps">${steps}<span class="muted">共 ${d.seconds}s</span></div>
       </div>
 
-      <div class="ai-sheetpick" id="aiSheetPick" hidden></div>
-
       <div class="ai-tabs" id="aiTabs">
         <button class="ai-tab active" data-ai="obj">业务对象</button>
         ${d.form ? '<button class="ai-tab" data-ai="form">表单布局</button>' : ""}
@@ -3757,6 +3755,8 @@ async function handleAiSource(file) {
   setTileBusy(false);
   if (list.length >= 2) {
     // 多张表：先给清单面板，用户勾完再开始（见 ai_batch.js 的 renderSheetPanel）
+    // #aiResult 清空 —— 它是分析结果的输出位，此刻还没有结果。
+    // 面板在 #aiResult 之外（index.html 的 #aiSheetPick），不会被清掉。
     renderSheetPanel();
     if (box) box.innerHTML = "";
     return;
