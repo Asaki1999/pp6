@@ -2529,11 +2529,11 @@ function renderAiBo(d) {
     }
     return `
     <tr data-fi="${i}" class="${f.type === "object" && f.objectType && !objSet.has(f.objectType) ? "bad" : ""}">
-      <td><input class="ai-in" data-k="name" value="${esc(f.name)}"></td>
-      <td><code>${esc(f.code)}</code>${f.isLink
+      <td><textarea class="ai-in" data-k="name" rows="1">${esc(f.name)}</textarea></td>
+      <td><code title="${esc(f.code)}">${esc(f.code)}</code>${f.isLink
         ? `<span class="chip accent" title="选了「关联」自动加的「XX选择」字段：字段列表置顶、表单第一行，值来源返回目标对象全部业务字段">关联字段</span>`
         : ""}</td>
-      <td><code class="muted">${esc(f.fieldName)}</code></td>
+      <td><code class="muted" title="${esc(f.fieldName)}">${esc(f.fieldName)}</code></td>
       <td><select class="ai-in" data-k="type">${typeOpts}</select></td>
       <td><input class="ai-in ai-num" data-k="length" value="${f.length ?? ""}"></td>
       <td>${rel}</td>
@@ -3655,6 +3655,13 @@ function bindAiEdit() {
         }
       };
       el.addEventListener(el.tagName === "SELECT" ? "change" : "input", handler);
+      if (el.tagName === "TEXTAREA") {
+        // 自动长高：长字段名（带父条文前缀的）两行显示全，不再被裁掉
+        const grow = () => { el.style.height = "auto"; el.style.height = el.scrollHeight + "px"; };
+        el.addEventListener("input", grow);
+        // 表格重绘后也补一次（值可能是长文本初始态）
+        queueMicrotask(grow);
+      }
       if (el.tagName === "SELECT") {
         // 类型一改，「关联/选项」那列的意义就变了，直接重渲染整块最省事
         el.addEventListener("change", () => {

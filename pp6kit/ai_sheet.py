@@ -146,6 +146,14 @@ SHEET_EXTRA = """
 1. **类型完全由「功能设置」决定**（输出仍然只能用字段层那 14 种类型代码）：
    - 「下拉选项 / 单选 / 多选」→ dic，`values` 用概要里「候选值」给出的那些
    - 「手动输入 / 手动文字输入 / 文本」→ varchar
+   - **例外（数量/金额语义优先）**：字段名或它所在〔分组〕明显是数量/金额
+     （带 金额 / 万元 / 亿元 / 数量 / 人数 / 次数 / 年限 / 面积 / 比例 / % /
+     个 / 件 / 份 / 台 / 套 / 项 / 种 / 家 等计量词，或字段名是 合计 / 累计 /
+     总额 / 总数 且〔分组〕是「…金额」「…数量」这类），即便功能设置写的是
+     「手动输入文本」也要判 `number`——文档常常把数字项写成「手动输入文本」
+     （例：〔登记技术合同书〕输出技术（份数）、〔登记技术合同成交金额（万元）〕
+     输出技术 → 都判 `number`）；纯文本（名称 / 地址 / 备注 / 描述）保持
+     varchar / clob
    - 「无需限制字数 / 长段落 / 概况 / 描述」→ clob
    - 「弹出日历 / 日期 / 20XX-XX-XX」→ datetime
    - 「限定输入数字 / 金额 / 数量 / 万元」→ number
@@ -1268,16 +1276,10 @@ def _itemlist_from_grid(grid: list[list[str]], title: str = "") -> dict | None:
                 if func and _ctrl_hit(func, all_ctrl):
                     first_block_hits += 1
 
-            # 跨块重名（生产批件/临床批件两块的字段名一模一样）→ 带上分组名，
-            # alias 保留不含分组前缀的原名，补齐链路比对时不误判成缺失
-            if label in seen:
-                merged = f"{section}·{label}" if section and section != label else label
-                n = 2
-                while merged in seen:
-                    merged = f"{section or label}（{n}）"
-                    n += 1
-                f["label"] = merged
-            seen.add(f["label"])
+            # 跨块重名（生产批件/临床批件两块的字段名一模一样）→ 全组统一带分组名
+            # （见 _disambiguate_same_name：不是「先到先得、后到的才加前缀」）。
+            # alias 保留不含分组前缀的原名，补齐链路比对时不误判成缺失。
+            seen.add(label)
             fields.append(f)
 
     if not fields or not func_rows:
@@ -1316,8 +1318,46 @@ def _itemlist_from_grid(grid: list[list[str]], title: str = "") -> dict | None:
         if "联动" not in note:
             f.pop("groups", None)
             f.pop("parentLabel", None)
+    _disambiguate_same_name(fields)
     return {"title": title, "sections": sections, "fields": fields,
             "kind": "form", "dropped": 0, "notices": notices}
+
+
+def _disambiguate_same_name(fields: list[dict]) -> None:
+    """跨〔分组〕的同名字段（登记技术合同书·输出技术 / 成交金额·输出技术）
+    全部带上父条目名，而不是「先到先得、后面才加前缀」。
+
+    原逻辑：见到的第一个「输出技术」不带前缀，后到的才变「分组·输出技术」——
+    结果就是第一组孤零零叫「输出技术」、第二组叫「登记技术合同成交金额（万元）·输出技术」，
+    界面上看起来像两个不相干的东西，也叫不出各自属于哪个父条目。
+    正确做法：先扫一遍数每个 label 出现了几次；出现 >1 次的，**所有**同名的
+    都取「分组·字段名」（分组为空才退成（2）序号）。
+    """
+    # 先记原始名：上一段「后到的重名才加前缀」已经把第一组之外的改成了
+    # 「分组·字段名」，直接按当前 label 统计会把它们当成两个不同名字，
+    # 第一组永远落单。rawLabel 才是源文档里真正的字段名。
+    from collections import Counter
+
+    def _bare(f):
+        return (f.get("label") or "").strip()
+
+    # 同一原始名被多个分组各写了一遍 → 这些组都要带父条目名
+    bare_count = Counter(_bare(f) for f in fields)
+    for f in fields:
+        name = _bare(f)
+        if bare_count[name] <= 1:
+            continue
+        sec = (f.get("section") or "").strip()
+        if not sec or sec == name:
+            continue
+        want = f"{sec}·{name}"
+        # 同一分组内重名（同组两行一模一样，极少）才补序号
+        if any(o is not f and o.get("label") == want for o in fields):
+            n = 2
+            while any(o is not f and o.get("label") == f"{want}（{n}）" for o in fields):
+                n += 1
+            want = f"{want}（{n}）"
+        f["label"] = want
 
 
 def _table_from_grid(grid: list[list[str]]) -> dict | None:
@@ -1684,6 +1724,73 @@ def avoid_dict_key_clash_batch(bos) -> list[str]:
     return notices
 
 
+
+# 条目清单里功能设置写「手动输入文本」但实际是数量/金额的字段：靠名字/分组判定。
+# 文档常见写法：数字项也写「手动输入文本」，模型时对时错（同一张表连跑 4 次
+# 有一次全 varchar、一次全 number）→ 不能只靠提示词，解析层给一个确定口径。
+_NUM_FIELD_WORDS = ("金额", "万元", "亿元", "数量", "人数", "人次", "次数",
+                    "年限", "面积", "比例", "百分比", "%", "个)", "个）", "件)", "件）",
+                    "份)", "份）", "台)", "台）", "套)", "套）", "项)", "项）",
+                    "种)", "种）", "家)", "家）", "平方米", "亩", "倍数",
+                    "总额", "总数", "总量", "合计", "累计")
+_TEXT_FIELD_WORDS = ("名称", "地址", "位置", "备注", "说明", "描述", "概况",
+                     "内容", "情况", "简介", "姓名", "邮箱", "网址", "电话", "编号",
+                     "文号", "证书号", "标准号", "注册号", "登记号", "方式", "类型",
+                     "类别", "模式", "角色", "级别", "等级", "来源", "依据", "单位")
+
+
+def _looks_numeric_field(label: str, section: str) -> bool:
+    """功能设置写「手动输入文本」的字段，名字本身是否明显是数量或金额。
+
+    只看字段名（不看父条目/分组名——「合作模式（合作各方出资类型、比例、
+    方式）」里带「比例」，按分组判会误伤）。纯文本（名称/地址/备注/方式/
+    类型…）一律不认，免得把「项目名称」翻成 number。
+    例：「项目经费总额（万元）」「中试验证设备原值（万元）」「输出技术（份数）」。
+    """
+    name = (label or "").strip()
+    if not name:
+        return False
+    if any(w in name for w in _TEXT_FIELD_WORDS):
+        return False
+    return any(w in name for w in _NUM_FIELD_WORDS)
+
+
+def _fix_manual_text_numbers(spec: dict, summary: dict) -> list[str]:
+    """功能设置写「手动输入文本」、但字段名/分组带数量金额语义 → 校正为 number。
+
+    模型对这类字段时对时错（2026-12-17 实测同表连跑 4 次有 2 次全是 varchar），
+    不能只靠提示词。这里只动「模型给了 varchar/clob」且「概要里该字段功能设置
+    确实是手动输入/文本类」的，其余（下拉/附件/日期…）一概不碰。
+    """
+    notes: list[str] = []
+    raw_fields = spec.get("fields") or (spec.get("bo") or {}).get("fields") or []
+    by_name = {str(r.get("name") or "").strip(): r for r in raw_fields
+               if isinstance(r, dict)}
+    for sh in summary.get("sheets") or []:
+        for f in sh.get("fields") or []:
+            label = str(f.get("label") or "").strip()
+            target = by_name.get(label)
+            if target is None:
+                continue
+            t = str(target.get("type") or "").strip().lower()
+            if t not in ("varchar", "clob", ""):
+                continue
+            func = str(f.get("note") or "")
+            # 只认「手动输入/文本」类功能设置；下拉/附件/日期/自动带出等不动
+            if not (("手动" in func) or ("文本" in func) or ("文字" in func)):
+                continue
+            if any(w in func for w in ("下拉", "单选", "多选", "上传", "附件",
+                                        "日历", "日期", "数字", "金额", "万元")):
+                continue
+            if _looks_numeric_field(label, str(f.get("section") or "")):
+                target["type"] = "number"
+                target.setdefault("length", 20)
+                notes.append(
+                    f"字段「{label}」功能设置写的是「{func}」，但名称/分组是数量或金额语义，"
+                    f"已按数字处理")
+    return notes
+
+
 def _apply_cascade_hints(spec: dict, summary: dict, notices: list[str]) -> None:
     """把概要里抽出的级联信息盖到模型输出的 spec 上（不覆盖模型已给的）。"""
     raw_fields = spec.get("fields") or (spec.get("bo") or {}).get("fields") or []
@@ -1844,6 +1951,7 @@ def analyze(summary: dict, cfg: dict, known_objects: list | None = None,
     # 模型拍平或漏写 cascadeParent 时，这一步仍然能把级联关系补回来。
     _cascade_notes: list[str] = []
     _apply_cascade_hints(spec, summary, _cascade_notes)
+    _cascade_notes.extend(_fix_manual_text_numbers(spec, summary))
 
     # values（候选值）在 build_bo 里统一落到 choices，这里不再单独处理
     bo, notices = ai_bo.build_bo(spec, pool, strict_objects=True)

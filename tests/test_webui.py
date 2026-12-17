@@ -2616,3 +2616,44 @@ def _():
     assert 'class="btn ghost sm" id="sbStop"' in batch
     assert 'class="btn ghost sm" id="sbRun"' in batch
     assert 'id="objPickAll"' in app and 'id="objPickNone"' in app
+
+@case("WEB81", "webui", "字段预览表列宽：名称列 ≥220px、字段名可换行、编码悬停看全（v16 层）", "P0",
+      ["用户 2026-12-17 截图：1440 宽下「字段名称」列只有 88px、输入框 60px，",
+       "带父条目前缀的字段名整段被截成「登记技术…」，两行长得一模一样认不出",
+       "v16 层在 style.css 末尾补 min-width（后写者胜），名称输入框改 textarea 自动长高",
+       "编码 / 物理列名超长省略号 + title 悬停看全"])
+def _():
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    css = (root / "pp6kit" / "static" / "style.css").read_text(encoding="utf-8")
+    app = (root / "pp6kit" / "static" / "app.js").read_text(encoding="utf-8")
+
+    # ① v16 层在文件末尾（后写者胜），并且保持 auto 布局（fixed 会把下拉框挤坏）
+    mark = "v16 字段预览表列宽"
+    assert mark in css, "v16 层不见了"
+    seg = css[css.rindex(mark):]
+    assert "body.v3 .ai-edit { table-layout: auto; }" in seg
+    assert "table-layout: fixed" not in seg, "v16 不要再回到 fixed 布局（下拉/长度框会被压扁）"
+
+    # ② 名称列 min-width 220，编码列 120，长度列 100，类型列 72
+    for nth, w in ((1, 220), (2, 120), (3, 120), (4, 100), (5, 72), (6, 96)):
+        m = re.search(r"body\.v3 \.ai-edit thead th:nth-child\(%d\) \{ min-width: (\d+)px; \}" % nth, seg)
+        assert m, "缺第 %d 列的 min-width" % nth
+        assert int(m.group(1)) == w, (nth, m.group(1))
+
+    # ③ 名称输入框是 textarea + 自动长高（长字段名换行不截断）
+    assert '<textarea class="ai-in" data-k="name" rows="1">' in app
+    assert 'if (el.tagName === "TEXTAREA")' in app
+    assert 'el.style.height = el.scrollHeight + "px"' in app
+    assert 'body.v3 .ai-edit textarea.ai-in[data-k="name"]' in seg
+
+    # ④ 编码 / 物理列名超长省略号 + title 悬停看全
+    assert "body.v3 .ai-edit td code {" in seg
+    assert "text-overflow: ellipsis" in seg
+    assert 'title="${esc(f.code)}"' in app
+    assert 'title="${esc(f.fieldName)}"' in app
+
+    # ⑤ 类型下拉给 min-width（不被挤成「字…」）
+    assert "body.v3 .ai-edit td select.ai-in[data-k=\"type\"] { min-width: 92px; }" in seg

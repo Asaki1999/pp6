@@ -2459,8 +2459,9 @@ def _():
     assert "若为生产批件，则" in sh["sections"], sh["sections"]
     assert "若为临床批件，则" in sh["sections"], sh["sections"]
     by = {f["label"]: f for f in sh["fields"]}
-    # 第一块：块标题之后的数据行归到「若为生产批件，则」
-    assert by["批件附件"]["section"] == "若为生产批件，则"
+    # 第一块：块标题之后的数据行归到「若为生产批件，则」；
+    # 跨块重名全组统一带父条目名（2026-12-17：不再第一块落单、第二块才带前缀）
+    assert by["若为生产批件，则·批件附件"]["section"] == "若为生产批件，则"
     assert by["类别"]["values"] == ["中药", "化药", "生物药"]
     # 第二块同样被识别，且重名字段按分组区分
     assert "通知书编号" in by
@@ -3350,3 +3351,78 @@ def _():
         raise AssertionError("编码不存在时没有报错")
     except ValueError as exc:
         assert "nope" in str(exc), str(exc)
+
+
+@case("BO92", "bo", "跨分组同名字段：全组统一带父条目名（不再第一组落单）", "P0",
+      ["登记技术合同 样本：〔登记技术合同书〕与〔登记技术合同成交金额（万元）〕"
+       "下的 输出技术/吸纳技术/合计 两组都带父条文前缀",
+       "第一组不再孤零零叫「输出技术」——界面上能看出它属于哪个父条目",
+       "没有重名的普通字段不受影响（企业名称 保持原名）"])
+def _():
+    from pp6kit import ai_sheet
+
+    rows = [
+        ["条目序号", "待填写条目", None, "功能设置", "选项"],
+        [1, "登记技术合同信息", "企业名称", "手动输入文本", None],
+        [2, "登记技术合同书", "输出技术", "手动输入文本", None],
+        [3, None, "吸纳技术", "手动输入文本", None],
+        [4, None, "合计", "手动输入文本", None],
+        [5, "登记技术合同成交金额（万元）", "输出技术", "手动输入文本", None],
+        [6, None, "吸纳技术", "手动输入文本", None],
+        [7, None, "合计", "手动输入文本", None],
+    ]
+    s = ai_sheet.summarize(_raw_xlsx(rows, sheet="登记技术合同"))
+    sh = s["sheets"][0]
+    assert sh["kind"] == "form", sh.get("kind")
+    labels = [f["label"] for f in sh["fields"]]
+    assert "登记技术合同书·输出技术" in labels, labels
+    assert "登记技术合同书·吸纳技术" in labels, labels
+    assert "登记技术合同书·合计" in labels, labels
+    assert "登记技术合同成交金额（万元）·输出技术" in labels, labels
+    assert "登记技术合同成交金额（万元）·吸纳技术" in labels, labels
+    assert "登记技术合同成交金额（万元）·合计" in labels, labels
+    # 没有落单的裸名
+    assert "输出技术" not in labels, labels
+    assert "吸纳技术" not in labels, labels
+    assert "合计" not in labels, labels
+    # 无重名字段不受影响
+    assert "企业名称" in labels, labels
+    # 每个重名字段都能追溯到父条目
+    by = {f["label"]: f for f in sh["fields"]}
+    assert by["登记技术合同书·输出技术"]["section"] == "登记技术合同书"
+    assert by["登记技术合同成交金额（万元）·输出技术"]["section"] == "登记技术合同成交金额（万元）"
+
+
+@case("BO93", "bo", "功能设置写「手动输入文本」但字段名是数量/金额 → 校正为 number", "P0",
+      ["提示词：数量/金额语义优先于「手动输入文本→varchar」的例外",
+       "代码兜底：模型判 varchar 的「项目经费总额（万元）」被校正为 number",
+       "纯文本（项目名称 / 地址 / 备注 / 合作方式）不被误翻",
+       "不是手动输入的字段（下拉 / 附件 / 日期）不碰"])
+def _():
+    from pp6kit import ai_sheet
+
+    # 提示词里有这条口径
+    assert "数量/金额语义优先" in ai_sheet.SHEET_EXTRA
+
+    rows = [
+        ["条目序号", "待填写条目", "功能设置", "选项"],
+        [1, "项目经费总额（万元）*（必填）", "手动输入文本", None],
+        [2, "项目名称*（必填）", "手动输入文本", None],
+        [3, "合作模式（合作各方出资类型、比例、方式)", "手动输入文本", None],
+        [4, "项目地址", "手动输入文本", None],
+        [5, "备注", "手动输入文本", None],
+        [6, "项目类别", "下拉选项，单选", "甲/乙"],
+        [7, "项目附件", "上传附件", None],
+    ]
+    s = ai_sheet.summarize(_raw_xlsx(rows))
+    sh = s["sheets"][0]
+    spec = {"name": "项目", "fields": [
+        {"code": f"f{i}", "name": f["label"], "type": "varchar"}
+        for i, f in enumerate(sh["fields"])]}
+    notes = ai_sheet._fix_manual_text_numbers(spec, s)
+    by = {r["name"]: r for r in spec["fields"]}
+    assert by["项目经费总额（万元）"]["type"] == "number", by["项目经费总额（万元）"]
+    assert any("项目经费总额（万元）" in n for n in notes), notes
+    for keep in ("项目名称", "合作模式（合作各方出资类型、比例、方式)",
+                 "项目地址", "备注", "项目类别", "项目附件"):
+        assert by[keep]["type"] == "varchar", (keep, by[keep]["type"])
