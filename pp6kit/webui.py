@@ -2117,6 +2117,12 @@ def ai_from_sheet(data: bytes, hint: str = "", with_form: bool = True,
     steps.append({"step": "读表", "seconds": 0,
                   "note": "、".join(s["name"] for s in summary["sheets"])})
 
+    # 读表阶段就发现的问题（条目清单被行/列上限截断、混合表下半部分被忽略）
+    # 必须当场告诉用户——静默丢字段比报错更难查。
+    for note in summary.get("notices") or []:
+        if note not in notices:
+            notices.append(note)
+
     # 跨 sheet 的疑似重复字段：这次只分析一张，但另外几张里可能已经把
     # 同一个字段叫了别的名字，趁早说，省得建完两个字段再回头合并
     dupes = summary.get("crossDupes") or []

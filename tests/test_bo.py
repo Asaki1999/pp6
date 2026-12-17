@@ -2237,3 +2237,1000 @@ def _():
     ]})
     assert bo.field_by_code("stakeholders").resolved()["length"] == 1000
     assert bo.field_by_code("reporter").resolved()["length"] == 20
+
+
+# ---------------------------------------------------------------- 条目清单型规格表
+# 「科技创新成果数据配置项.xlsx」：表头是 条目序号|待填写条目|功能设置|选项，
+# 每行一个字段。过去三个识别器全不命中 → 落进数据表分支，AI 只看到 4 个「列」。
+
+_ITEMLIST_A = [
+    ["条目序号", "待填写条目", "功能设置", "选项"],
+    [1, "华润方签约法人单位*（必填）", "下拉选项；可多选",
+     "公司内部企业名称、研究院名称；可通过输入关键字检索"],
+    [2, "“一体两翼”归属单位*（必填）", "下拉选项，单选", "华润三九、天士力、昆药集团"],
+    [3, "合作方（高校、医院或科研机构等，需明确到具体学院、科室和部室）*（必填）",
+     "手动输入；可通过关键字检索", None],
+    [4, "合作方式：包括但不限于成果转让、技术开发（委托研发/合作研发）、人才培养、"
+        "共建实体（含成立公司、研发中心、中试基地等）*（必填）", "下拉选项；多选",
+     "成果转让、技术开发（委托研发/合作研发）、人才培养、共建实体、其他"],
+    [5, "合作成立时间（签约时间）*（必填）",
+     "弹出日历，手动选择具体日期，固定展示格式，20XX-XX-XX", None],
+    [6, "项目经费总额（万元）*（必填）", "手动输入文本", None],
+    [7, "实体研究组织地点",
+     "关联上一选项；若是，则手动输入文本； 若否；则无需填写", None],
+    [8, "合同执行年限*（必填）", "X年/长期", None],
+    # 整行只有一格的备注行：不是字段
+    [None, "只统计共建平台类产学研合作。直接项目合作协议等不纳入统计范围。",
+     None, None],
+]
+
+
+@case("BO63", "bo", "条目清单型规格表（条目序号|待填写条目|功能设置|选项）识别成表单规格", "P0",
+      ["变体 A：识别成 kind=form，每行一个字段（不再是 4 个「列」）",
+       "必填标记被剥掉、语义括号（万元/签约时间/高校医院…）保留",
+       "「XX：包括但不限于…」只取 XX 当字段名",
+       "下拉/单选/多选字段拿到 values；手动输入字段没有 values",
+       "选项列原文永远单独给出去（optRaw），解析层不替模型判断",
+       "「关联上一选项」这类联动说明不当候选值",
+       "整行只有一格的备注行不算字段",
+       "render_summary 输出「功能设置：…｜候选值：…｜选项列：…｜必填」"])
+def _():
+    from pp6kit import ai_sheet
+
+    summary = ai_sheet.summarize(_raw_xlsx(_ITEMLIST_A))
+    sh = summary["sheets"][0]
+    assert sh["kind"] == "form", sh.get("kind")
+    by = {f["label"]: f for f in sh["fields"]}
+    # 备注行不算字段：8 个数据行 + 1 个备注行 → 8 个字段
+    assert len(sh["fields"]) == 8, [f["label"] for f in sh["fields"]]
+    assert "只统计共建平台类产学研合作" not in "".join(by)
+
+    # 必填标记剥掉、语义括号保留
+    assert "华润方签约法人单位" in by
+    assert by["华润方签约法人单位"]["required"] is True
+    assert by["华润方签约法人单位"]["rawLabel"] == "华润方签约法人单位*（必填）"
+    assert "合作方（高校、医院或科研机构等，需明确到具体学院、科室和部室）" in by
+    assert "合作成立时间（签约时间）" in by
+    assert "项目经费总额（万元）" in by
+    # 「XX：包括但不限于…」只取 XX
+    assert "合作方式" in by, list(by)
+
+    # 下拉类有候选值。解析层不替模型判断「这是不是候选值」，
+    # 所以「可通过输入关键字检索」这种解释句也原样进了 values（宁可多给）
+    assert by["华润方签约法人单位"]["values"] == [
+        "公司内部企业名称", "研究院名称", "可通过输入关键字检索"]
+    # 选项列原文永远单独给出去（optRaw），不靠 note 兜底
+    assert by["华润方签约法人单位"]["optRaw"] == (
+        "公司内部企业名称、研究院名称；可通过输入关键字检索")
+    assert by["华润方签约法人单位"]["note"] == "下拉选项；可多选"
+    assert by["“一体两翼”归属单位"]["values"] == ["华润三九", "天士力", "昆药集团"]
+    assert by["合作方式"]["values"] == [
+        "成果转让", "技术开发（委托研发/合作研发）", "人才培养", "共建实体", "其他"]
+    # 手动输入 / 日历 / 联动说明：没有 values
+    for label in ("合作方（高校、医院或科研机构等，需明确到具体学院、科室和部室）",
+                  "合作成立时间（签约时间）", "项目经费总额（万元）",
+                  "实体研究组织地点", "合同执行年限"):
+        assert "values" not in by[label], (label, by[label].get("values"))
+    # 功能设置原文进 note，选项列原文在非下拉时也并进 note
+    assert by["合同执行年限"]["note"] == "X年/长期"
+    assert "关联上一选项" in by["实体研究组织地点"]["note"]
+
+    # inventory 按 form 计数
+    assert summary["inventory"][0]["kind"] == "form"
+    assert summary["inventory"][0]["fieldCount"] == 8
+
+    text = ai_sheet.render_summary(summary)
+    assert "【表单 Sheet1】" in text
+    assert "候选值：华润三九、天士力、昆药集团" in text
+    assert "功能设置：下拉选项，单选" in text
+    assert "必填" in text
+    # 没有 values 的字段，选项列原文走「选项列：」这一段
+    assert "选项列：" not in text  # 本样本非下拉行的选项列都是空的
+    for f in sh["fields"]:
+        assert f["label"] in text, f["label"]
+
+
+@case("BO64", "bo", "条目清单的子字段名列：字段名取子字段、待填写条目变分组", "P0",
+      ["字段名列与功能设置列之间表头为空的那一列是子字段名列",
+       "子字段格有值 → 它才是字段名，待填写条目的值作为 section",
+       "子字段格为空 → 待填写条目就是字段名",
+       "分组在 render_summary 里以〔分组〕出现"])
+def _():
+    from pp6kit import ai_sheet
+
+    rows = [["条目序号", "待填写条目", None, "功能设置", "选项"],
+            [1, "姓名*（必填）", None, "手动输入文本，如张XX", "填写，如张XX"],
+            [3, "人才类型", "类别*（必填）", "下拉选项，单选",
+             "国家级/省部级/市级/区级/集团级/公司级/其他"],
+            [4, None, "国家级人才计划或人才称号【注2】*（必填）",
+             "下拉选项；如中国科学院院士、国务院特殊津贴、百人计划等", None],
+            [5, None, "除国家级外，其余人才计划或人才称号*（必填）", "手动输入文本", None],
+            [6, None, "获得人才称号时间*（必填）", "手动输入文本。固定格式，20xx年x月", None],
+            [7, "工作情况", "本企业任职岗位*（必填）",
+             "根据姓名，直接关联组织架构中的人员岗位； 并请填报人核验", None],
+            [8, None, "人员情况", "下拉选项；单选", "在职/离职/退休/退休返聘"]]
+    summary = ai_sheet.summarize(_raw_xlsx(rows))
+    sh = summary["sheets"][0]
+    assert sh["kind"] == "form", sh.get("kind")
+    labels = [f["label"] for f in sh["fields"]]
+    assert labels == ["姓名", "类别", "国家级人才计划或人才称号【注2】",
+                      "除国家级外，其余人才计划或人才称号", "获得人才称号时间",
+                      "本企业任职岗位", "人员情况"], labels
+    by = {f["label"]: f for f in sh["fields"]}
+    # 子字段格为空 → 待填写条目就是字段名，分组为空
+    assert by["姓名"]["section"] == ""
+    # 子字段格有值 → 待填写条目的值是分组
+    assert by["类别"]["section"] == "人才类型"
+    assert by["国家级人才计划或人才称号【注2】"]["section"] == "人才类型"
+    assert by["本企业任职岗位"]["section"] == "工作情况"
+    assert by["人员情况"]["section"] == "工作情况"
+    assert by["类别"]["values"] == ["国家级", "省部级", "市级", "区级",
+                                    "集团级", "公司级", "其他"]
+    # 手动输入的字段不给 values，但选项列原文必须给出去（示例提示由模型自己判）
+    assert "values" not in by["姓名"]
+    assert by["姓名"]["optRaw"] == "填写，如张XX"
+    text = ai_sheet.render_summary(summary)
+    assert "〔人才类型〕" in text
+
+
+@case("BO65", "bo", "条目清单的并列多块：两块都被识别、块标题进 section", "P0",
+      ["变体 C：隔一个整列全空的列后出现第二块（序号|字段名|功能设置|选项）",
+       "变体 D：块标题落在各块的字段名列，块只有「字段名|功能设置」两列",
+       "块标题行（功能设置为空）记为该块后续行的 section",
+       "跨块重名字段按分组区分，不合并成一个"])
+def _():
+    from pp6kit import ai_sheet
+
+    # ---- 变体 C：第二块有自己的序号列和选项列
+    c_rows = [
+        ["条目序号", "待填写条目", "功能设置", "选项", None, None, None, None, None],
+        [1, "批件类型*（必填）", "下拉选项，单选", "生产批件，临床批件",
+         None, None, None, None, None],
+        ["若为生产批件，则", None, None, None, None, "若为临床批件，则", None, None, None],
+        [2, "批件附件*（必填）", "上传附件，jpg、png、tiff、pdf等格式。", None,
+         None, 2, "批件附件*（必填）", "上传附件，jpg、png、tiff、pdf等格式。", None],
+        [3, "产品名称*（必填）",
+         "文本（根据上传的文件AI自动识别，识别完成后请填报人核验）", None,
+         None, 3, "通知书编号*（必填）",
+         "文本（根据上传的文件AI自动识别，识别完成后请填报人核验）", None],
+        [4, "类别*（必填）",
+         "单选（根据上传的文件AI自动识别，识别完成后请填报人核验）",
+         "中药/化药/生物药",
+         None, 4, "规格",
+         "文本（根据上传的文件AI自动识别，识别完成后请填报人核验）", None],
+    ]
+    s = ai_sheet.summarize(_raw_xlsx(c_rows))
+    sh = s["sheets"][0]
+    assert sh["kind"] == "form", sh.get("kind")
+    assert "若为生产批件，则" in sh["sections"], sh["sections"]
+    assert "若为临床批件，则" in sh["sections"], sh["sections"]
+    by = {f["label"]: f for f in sh["fields"]}
+    # 第一块：块标题之后的数据行归到「若为生产批件，则」
+    assert by["批件附件"]["section"] == "若为生产批件，则"
+    assert by["类别"]["values"] == ["中药", "化药", "生物药"]
+    # 第二块同样被识别，且重名字段按分组区分
+    assert "通知书编号" in by
+    assert by["通知书编号"]["section"] == "若为临床批件，则"
+    dupes = [x for x in by if x.startswith("若为临床批件，则·")]
+    assert "若为临床批件，则·批件附件" in dupes, list(by)
+
+    # ---- 变体 D：块标题落在字段名列，后面的块只有「字段名|功能设置」
+    # 真实排版：块标题行落在各块的字段名列（1 / 5 / 8 / 11），
+    # 第 2、3、4 块只有「字段名|功能设置」两列，块间各隔一个整列全空的列。
+    d_rows = [
+        ["条目序号", "待填写条目", "功能设置", "选项"] + [None] * 9,
+        [1, "合作类别*（必填）", "下拉选项，单选",
+         "合作项目组织、合办国际机构、签订合作交流协议、参加国际组织"] + [None] * 9,
+        [None, "合作项目组织", None, None, None, "合办国际机构", None, None,
+         "签订合作交流协议", None, None, "参加国际组织", None],
+        [2, "项目名称*（必填）", "手动输入文本", None, None,
+         "机构名称*（必填）", "手动输入文本", None,
+         "协议名称*（必填）", "手动输入文本", None,
+         "国际组织名称*（必填）", "手动输入文本"],
+        [3, "一体两翼所属单位*（必填）", "下拉选项，单选", "华润三九/昆药/天士力", None,
+         "国家(地区)*（必填）", "手动输入文本", None,
+         "签字日期*（必填）", "手动输入文本", None,
+         "组织类型*（必填）", "手动输入文本"],
+        [4, "国家（地区）", "手动输入文本", None, None,
+         "机构法人类型*（必填）", "手动输入文本", None,
+         "有效期限*（必填）", "手动输入文本", None,
+         "会员类别*（必填）", "手动输入文本"],
+    ]
+    s2 = ai_sheet.summarize(_raw_xlsx(d_rows))
+    sh2 = s2["sheets"][0]
+    assert sh2["kind"] == "form", sh2.get("kind")
+    for sec in ("合作项目组织", "合办国际机构", "签订合作交流协议", "参加国际组织"):
+        assert sec in sh2["sections"], sh2["sections"]
+    by2 = {f["label"]: f for f in sh2["fields"]}
+    assert by2["项目名称"]["section"] == "合作项目组织"
+    assert by2["机构名称"]["section"] == "合办国际机构"
+    assert by2["协议名称"]["section"] == "签订合作交流协议"
+    assert by2["国际组织名称"]["section"] == "参加国际组织"
+    assert by2["一体两翼所属单位"]["values"] == ["华润三九", "昆药", "天士力"]
+
+
+@case("BO66", "bo", "条目清单识别的防误判护栏：真数据表不被劫持", "P0",
+      ["表头带「字段名称」的五列数据表仍走 table 分支",
+       "名称|编码 对照表仍走 table 分支",
+       "名称|类型 这种泛表头、没有选项列时不认",
+       "功能设置列不是控件词汇（选项列存在也不认）",
+       "条目数不足且表头不是硬词时不认"])
+def _():
+    from pp6kit import ai_sheet
+
+    # ① 五列数据表：表头第一列含「字段」，仍然当数据表
+    five = [["字段名称", "编码", "数量", "金额", "日期"]]
+    five += [[f"物料{i}", f"WL{i:03d}", i * 10, i * 100.5, "2026-01-0%d" % (i + 1)]
+             for i in range(1, 8)]
+    s = ai_sheet.summarize(_raw_xlsx(five))
+    assert s["sheets"][0]["kind"] == "table", s["sheets"][0].get("kind")
+
+    # ② 名称|编码 对照表
+    duo = [["名称", "编码"]] + [[f"项目{i}", f"PJ{i:03d}"] for i in range(1, 9)]
+    s = ai_sheet.summarize(_raw_xlsx(duo))
+    assert s["sheets"][0]["kind"] == "table", s["sheets"][0].get("kind")
+
+    # ③ 名称|类型：泛表头且没有选项列 → 不认
+    weak = [["名称", "类型"]] + [[f"字段{i}", "文本"] for i in range(1, 9)]
+    s = ai_sheet.summarize(_raw_xlsx(weak))
+    assert s["sheets"][0]["kind"] == "table", s["sheets"][0].get("kind")
+
+    # ④ 有选项列，但「类型」列写的是普通数据、不是控件词汇 → 不认
+    notctrl = [["条目序号", "待填写条目", "类型", "选项"]]
+    notctrl += [[i, f"条目{i}", f"类别{i}", f"取值{i}"] for i in range(1, 9)]
+    s = ai_sheet.summarize(_raw_xlsx(notctrl))
+    assert s["sheets"][0]["kind"] == "table", s["sheets"][0].get("kind")
+
+    # ⑤ 条目太少、且表头不是「功能设置/控件/填写方式」硬词 → 不认
+    few = [["条目序号", "待填写条目", "类型", "选项"]]
+    few += [[i, f"条目{i}", "下拉选项，单选", "是/否"] for i in range(1, 4)]
+    s = ai_sheet.summarize(_raw_xlsx(few))
+    assert s["sheets"][0]["kind"] == "table", s["sheets"][0].get("kind")
+
+
+@case("BO67", "bo", "条目清单的 SHEET_EXTRA 映射口径进提示词", "P1",
+      ["第四种输入形态有专门一段说明",
+       "功能设置 → 类型：下拉 dic、手动输入 varchar、日历 datetime、附件 attachment",
+       "候选值原样填进 values、不改写不增删",
+       "字段名清洗口径：剥必填标记、保留语义括号、「XX：包括但不限于…」只取 XX",
+       "「关联上一选项」是联动说明，不当类型也不当候选值",
+       "每个条目都要输出，一个都不能少"])
+def _():
+    from pp6kit import ai_sheet
+
+    extra = ai_sheet.SHEET_EXTRA
+    for kw in ("条目清单型规格表", "条目序号", "待填写条目", "功能设置",
+               "候选值", "下拉选项", "手动输入", "弹出日历", "上传附件",
+               "自动带出", "readonly", "包括但不限于", "关联上一选项",
+               "一个都不能少", "语义括号"):
+        assert kw in extra, f"SHEET_EXTRA 缺少口径关键词：{kw}"
+    # 第四段必须在第三段之后
+    assert extra.index("条目清单型规格表") > extra.index("无【】标记的字段清单")
+
+
+@case("BO68", "bo", "真实样本：科技创新成果数据配置项.xlsx 26 张表全部识别成条目清单", "P0",
+      ["26 张 sheet 全部 kind=form（原来全是 table、只有 4 列）",
+       "字段数明显大于 4（原来每张只有 4 个「列」）",
+       "render_summary 出现「候选值」与「功能设置：」",
+       "只读样本文件，不写回"])
+def _():
+    from pathlib import Path
+
+    from pp6kit import ai_sheet
+    from tests._harness import skip
+
+    real = Path("/Users/asaki/Downloads/科技创新成果数据配置项.xlsx")
+    if not real.is_file():
+        skip("缺少真实样本 科技创新成果数据配置项.xlsx")
+    raw = real.read_bytes()
+    summary = ai_sheet.summarize(raw)
+    inv = summary["inventory"]
+    assert len(inv) == 26, len(inv)
+    not_form = [i for i in inv if i["kind"] != "form"]
+    assert not not_form, not_form
+    # 硬验收线：字段数逐张钉死（科研平台/高层次人才因「备注」行不算字段各少 1）
+    expect = {
+        "产学研合作": 25, "科技奖项": 16, "标准": 14, "软件著作": 11,
+        "科研平台": 12, "课题": 20, "高层次人才": 17, "生产临床批件": 29,
+        "植物新品种": 12, "论文": 13, "企业资质认定": 13, "中试平台": 17,
+        "企业科技创新成果转化情况": 19, "开展国际合作": 37, "新增专有技术": 9,
+        "采购首台套": 8, "孵化器平台": 21, "科技产业园区": 17,
+        "产业技术创新联盟": 11, "参与区域创新发展详情": 6, "企业科普": 35,
+        "国家级标准化平台": 6, "科技成果应用推广": 14, "国产产品应用": 3,
+        "登记技术合同": 7, "新产品收益": 6,
+    }
+    got = {i["name"]: i["fieldCount"] for i in inv}
+    assert got == expect, {k: (got.get(k), v) for k, v in expect.items()
+                           if got.get(k) != v}
+
+    text = ai_sheet.render_summary(summary)
+    assert "候选值：" in text
+    assert "功能设置：" in text
+    # 只读：不改样本文件
+    assert real.read_bytes() == raw
+
+
+# ------------------------------------------------ 条目清单的截断 / 选项列 / 混合表
+# QA 独立验证打出的问题，逐条钉回归。编号从 BO69 起（BO63~BO68 是首版）。
+
+def _big_itemlist(rows: int) -> list[list]:
+    """造一份 rows 行的条目清单（每行一个字段）。"""
+    out = [["条目序号", "待填写条目", "功能设置", "选项"]]
+    for i in range(1, rows + 1):
+        if i % 3 == 0:
+            out.append([i, f"字段{i}*（必填）", "下拉选项，单选", "是/否"])
+        else:
+            out.append([i, f"字段{i}", "手动输入文本", None])
+    return out
+
+
+@case("BO69", "bo", "条目清单读全表：80 行清单必须出 80 个字段，不许静默截断", "P0",
+      ["60 行快判上限对条目清单是静默丢字段——必须重读整张表",
+       "80 行清单出 80 个字段",
+       "真超过上限时 summary 带 truncated 标记 + notices 提示，不静默丢"])
+def _():
+    from pp6kit import ai_sheet
+
+    s = ai_sheet.summarize(_raw_xlsx(_big_itemlist(80)))
+    sh = s["sheets"][0]
+    assert sh["kind"] == "form", sh.get("kind")
+    assert len(sh["fields"]) == 80, len(sh["fields"])
+    assert not s.get("notices"), s.get("notices")
+
+    # 真超过上限：行数超过 ITEMLIST_READ_ROWS 时必须如实报告
+    assert ai_sheet.ITEMLIST_READ_ROWS >= 1000
+    huge = _big_itemlist(ai_sheet.ITEMLIST_READ_ROWS + 50)
+    s2 = ai_sheet.summarize(_raw_xlsx(huge))
+    sh2 = s2["sheets"][0]
+    assert sh2["kind"] == "form"
+    # 上限含表头行，所以字段数是上限 - 1
+    assert len(sh2["fields"]) == ai_sheet.ITEMLIST_READ_ROWS - 1, len(sh2["fields"])
+    assert sh2.get("truncated"), sh2.get("truncated")
+    assert any("只读到前" in n for n in s2.get("notices") or []), s2.get("notices")
+
+
+@case("BO70", "bo", "选项列原文永远给出去：功能设置不是下拉词时也出「选项列：」", "P0",
+      ["功能设置是「手动输入文本/AI自动识别」但选项列写着真枚举时，不能只拼进 note",
+       "字段带 optRaw，render_summary 输出「选项列：<原文>」",
+       "下拉类字段仍然出「候选值」，不重复出选项列",
+       "SHEET_EXTRA 写清选项列的判断口径（固定取值→dic、示例→不是候选值、拿不准判 dic）"])
+def _():
+    from pp6kit import ai_sheet
+
+    rows = [["条目序号", "待填写条目", "功能设置", "选项"],
+            [1, "权利取得方式", "根据上传的文件AI自动识别，识别完成后请填报人核验",
+             "原始取得/继受取得"],
+            [2, "首次发表日期", "根据上传的文件AI自动识别，识别完成后请填报人核验",
+             "未发表/具体日期"],
+            [3, "企业所属层级", "手动输入文本", "集团级/二级子公司/三级子公司/其他层级"],
+            [4, "姓名", "手动输入文本，如张XX", "填写，如张XX"],
+            [5, "是否在效期内", "根据证书获得时间和效期年限自动计算", "是/否"],
+            [6, "一体两翼归属单位", "下拉选项，单选", "华润三九/天士力/昆药集团"]]
+    s = ai_sheet.summarize(_raw_xlsx(rows))
+    sh = s["sheets"][0]
+    assert sh["kind"] == "form", sh.get("kind")
+    by = {f["label"]: f for f in sh["fields"]}
+    # 非下拉：没有 values，但选项列原文必须拿得到
+    for label, raw in (("权利取得方式", "原始取得/继受取得"),
+                       ("首次发表日期", "未发表/具体日期"),
+                       ("企业所属层级", "集团级/二级子公司/三级子公司/其他层级"),
+                       ("姓名", "填写，如张XX"),
+                       ("是否在效期内", "是/否")):
+        assert by[label].get("optRaw") == raw, (label, by[label].get("optRaw"))
+        assert "values" not in by[label], label
+    # 下拉：仍然是候选值
+    assert by["一体两翼归属单位"]["values"] == ["华润三九", "天士力", "昆药集团"]
+
+    text = ai_sheet.render_summary(s)
+    assert "选项列：原始取得/继受取得" in text
+    assert "选项列：未发表/具体日期" in text
+    assert "选项列：集团级/二级子公司/三级子公司/其他层级" in text
+    assert "候选值：华润三九、天士力、昆药集团" in text
+
+    extra = ai_sheet.SHEET_EXTRA
+    for kw in ("选项列：", "固定取值", "示例或格式提示", "拿不准就判 `dic`"):
+        assert kw in extra, f"SHEET_EXTRA 缺少选项列口径关键词：{kw}"
+
+
+@case("BO71", "bo", "混合表不许静默丢数据：数据表在上不劫持、数据表在下要截断并提示", "P0",
+      ["表头行之上有 ≥2 行、每行 ≥3 个非空格 → 那是数据表，回退 table",
+       "数据区中途出现另一张表的表头 → 在那一行截断，之后不再当字段",
+       "截断必须出 notice，不静默丢"])
+def _():
+    from pp6kit import ai_sheet
+
+    data6 = [[f"物料{i}", f"WL{i:03d}", i * 10, i * 100.5, f"2026-01-0{i}"]
+             for i in range(1, 7)]
+    items = [[i, f"字段{chr(64 + i)}", "手动输入文本", None] for i in range(1, 7)]
+
+    # A：数据表在上、条目清单在下 → 不许劫持（改前上面 6 行被整段丢掉）
+    a = [["物料", "编码", "数量", "金额", "日期"]] + data6
+    a += [["条目序号", "待填写条目", "功能设置", "选项"]] + items
+    sa = ai_sheet.summarize(_raw_xlsx(a))
+    assert sa["sheets"][0]["kind"] == "table", sa["sheets"][0].get("kind")
+
+    # B：条目清单在上、数据表在下 → 截断 + notice
+    b = [["条目序号", "待填写条目", "功能设置", "选项"]] + items
+    b += [["字段名称", "编码", "数量", "金额", "日期"]] + data6[:2]
+    sb = ai_sheet.summarize(_raw_xlsx(b))
+    shb = sb["sheets"][0]
+    assert shb["kind"] == "form", shb.get("kind")
+    assert [f["label"] for f in shb["fields"]] == [f"字段{chr(64 + i)}"
+                                                  for i in range(1, 7)], \
+        [f["label"] for f in shb["fields"]]
+    assert any("另一张数据表" in n for n in sb.get("notices") or []), sb.get("notices")
+
+
+@case("BO72", "bo", "选项列的解释尾巴在原文层截断，不连带丢掉真值", "P0",
+      ["「是/否 文本框后备注：…」→ 是、否（否不能丢）",
+       "「甲/乙/丙 说明：…」→ 甲、乙、丙",
+       "「甲/乙/丙（备注：解释）」→ 甲、乙、丙",
+       "整格就是「如：…」→ 整格丢弃",
+       "切分后只按长度丢单个超长段"])
+def _():
+    from pp6kit import ai_sheet as A
+
+    assert A._clean_option_values("是/否 文本框后备注：国家级包含国家科技进步奖") == ["是", "否"]
+    assert A._clean_option_values("甲/乙/丙 说明：这是解释") == ["甲", "乙", "丙"]
+    assert A._clean_option_values("甲/乙/丙（备注：解释）") == ["甲", "乙", "丙"]
+    assert A._clean_option_values("如：20xx年国家科学技术进步奖、20xx年四川省科学技术进步奖") == []
+    # 超长段只丢它自己，同段里已经切开的短真值保留
+    long_seg = "甲/乙/" + "丙" * 80
+    got = A._clean_option_values(long_seg)
+    assert got == ["甲", "乙"], got
+
+
+@case("BO73", "bo", "名称｜类型｜选项 字典定义表不被劫持（强/弱控件词两级）", "P0",
+      ["文本/数字/日期 只算弱词，命中率护栏只认强词",
+       "名称｜类型｜选项 的字典定义表仍走 table",
+       "弱字段名表头 + 无硬词 + 无序号列时，命中率门槛提到 0.8"])
+def _():
+    from pp6kit import ai_sheet
+
+    d = [["名称", "类型", "选项"]]
+    d += [[f"字段{i}", ["文本", "数字", "日期"][i % 3], "男/女"] for i in range(1, 9)]
+    s = ai_sheet.summarize(_raw_xlsx(d))
+    assert s["sheets"][0]["kind"] == "table", s["sheets"][0].get("kind")
+    assert [c["header"] for c in s["sheets"][0]["columns"]] == ["名称", "类型", "选项"]
+
+    # 弱词不算命中：整列都是「文本/数字/日期」时强命中率 = 0 → 不认
+    assert not ai_sheet._ctrl_hit("文本")
+    assert not ai_sheet._ctrl_hit("数字")
+    assert ai_sheet._ctrl_hit("下拉选项，单选")
+    assert ai_sheet._ctrl_hit("上传附件，jpg、png")
+
+    # 弱名表头 + 无硬词 + 无序号列 + 强命中率不到 0.8 → 不认
+    weak = [["名称", "类型", "选项"]]
+    weak += [[f"字段{i}", "下拉选项，单选" if i <= 3 else "文本", "是/否"]
+             for i in range(1, 9)]
+    s2 = ai_sheet.summarize(_raw_xlsx(weak))
+    assert s2["sheets"][0]["kind"] == "table", s2["sheets"][0].get("kind")
+
+
+@case("BO74", "bo", "选项列顿号切分逐段判断，不再全有或全无", "P0",
+      ["短段照拆、超长段原样保留（不再整段不切）",
+       "「甲、乙 丙、丁」里的空白漏网要补切",
+       "完全没有分隔符时按空白切"])
+def _():
+    from pp6kit import ai_sheet as A
+
+    assert A._split_option_values(
+        "甲、乙、丙、对产品方法或者其改进所提出的新的技术方案") == [
+        "甲", "乙", "丙", "对产品方法或者其改进所提出的新的技术方案"]
+    assert A._split_option_values("甲、乙 丙、丁") == ["甲", "乙", "丙", "丁"]
+    assert A._split_option_values(
+        "国家重点研发计划 国家自然科学基金研发成果 《目录(2020年、2022年)》成果") == [
+        "国家重点研发计划", "国家自然科学基金研发成果", "《目录(2020年、2022年)》成果"]
+    # 括号里的分隔符不动
+    assert A._split_option_values("成果转让、技术开发（委托研发/合作研发）、人才培养") == [
+        "成果转让", "技术开发（委托研发/合作研发）", "人才培养"]
+
+
+@case("BO75", "bo", "字段名里的冒号只在括号深度 0 时截断", "P0",
+      ["括号内的冒号一律不动（项目名称（说明：如附件）不被切坏）",
+       "深度 0 的「XX：包括但不限于…」仍然只取 XX",
+       "截出的前半段必须 ≤20 字"])
+def _():
+    from pp6kit import ai_sheet as A
+
+    assert A._clean_label("项目名称（说明：如附件）") == "项目名称（说明：如附件）"
+    assert A._clean_label("合作方（高校、医院等，说明：指具体学院）") == \
+        "合作方（高校、医院等，说明：指具体学院）"
+    assert A._clean_label("字段（注：即金额）") == "字段（注：即金额）"
+    assert A._clean_label("合作方式：包括但不限于成果转让、技术开发") == "合作方式"
+    # 前半段超过 20 字 → 不截
+    long_head = "这是一个特别长的字段名字用来撑过二十个字符上限的边界测试"
+    raw = long_head + "：包括但不限于甲、乙"
+    assert A._clean_label(raw) == raw
+
+
+@case("BO76", "bo", "条目清单的必填 / 只读 / 备注行口径", "P0",
+      ["裸「必填」两字不算 required（是否必填 / 必填说明 / 必填项清单）",
+       "带 * 或括号组（必填）/（必填项）/（必填，…）才算",
+       "note 含 自动计算 判只读；含 核验/确认/修改/补充/更正 时不判只读",
+       "「备注」这类字段名且功能设置/选项列都空 → 不当字段",
+       "跨块重名字段带 alias，补齐链路不误判缺失"])
+def _():
+    from pp6kit import ai_sheet as A
+
+    # required 只认标记形态
+    for raw in ("是否必填", "必填说明", "必填项清单"):
+        assert A._is_required(raw) is False, raw
+    for raw in ("姓名*（必填）", "平台名称*（必填，以批复文件为准）",
+                "是否存在企业内关联项目（必填项）", "合同执行年限*"):
+        assert A._is_required(raw) is True, raw
+
+    # readonly：自动计算算，含「核验」不算
+    assert A._is_readonly("根据证书获得时间和效期年限自动计算。若证书已过期") is True
+    assert A._is_readonly(
+        "文本（根据上传的文件AI自动识别，识别完成后请填报人核验）") is False
+    assert A._is_readonly("根据关联项目名称自动带出项目编码") is True
+
+    # 备注行：功能设置与选项列都空 → 不当字段
+    rows = [["条目序号", "待填写条目", "功能设置", "选项"],
+            [1, "字段A*（必填）", "手动输入文本", None],
+            [2, "字段B", "下拉选项，单选", "是/否"],
+            [3, "字段C", "手动输入文本", None],
+            [4, "字段D", "上传附件", None],
+            [5, "字段E", "手动输入文本", None],
+            [6, "备注", None, None]]
+    s = A.summarize(_raw_xlsx(rows))
+    labels = [f["label"] for f in s["sheets"][0]["fields"]]
+    assert "备注" not in labels, labels
+
+    # 跨块重名字段带 alias
+    c_rows = [
+        ["条目序号", "待填写条目", "功能设置", "选项", None, None, None, None, None],
+        [1, "批件类型*（必填）", "下拉选项，单选", "生产批件，临床批件",
+         None, None, None, None, None],
+        ["若为生产批件，则", None, None, None, None, "若为临床批件，则", None, None, None],
+        [2, "批件附件*（必填）", "上传附件，jpg、png、tiff、pdf等格式。", None,
+         None, 2, "批件附件*（必填）", "上传附件，jpg、png、tiff、pdf等格式。", None],
+        [3, "产品名称*（必填）",
+         "文本（根据上传的文件AI自动识别，识别完成后请填报人核验）", None,
+         None, 3, "通知书编号*（必填）",
+         "文本（根据上传的文件AI自动识别，识别完成后请填报人核验）", None],
+        [4, "类别*（必填）",
+         "单选（根据上传的文件AI自动识别，识别完成后请填报人核验）",
+         "中药/化药/生物药",
+         None, 4, "规格",
+         "文本（根据上传的文件AI自动识别，识别完成后请填报人核验）", None],
+    ]
+    s2 = A.summarize(_raw_xlsx(c_rows))
+    by = {f["label"]: f for f in s2["sheets"][0]["fields"]}
+    dup = by["若为临床批件，则·批件附件"]
+    assert dup["alias"] == "批件附件", dup
+    # 老链路没有 alias，缺省必须兼容
+    assert A._fieldlist_from_grid([["字段", "字段类型"]]
+                                  + [[f"字段{i}", "文本"] for i in range(1, 7)]) is not None
+
+
+# ---------------------------------------- 第三轮：护栏误伤 + 候选值切分回归（BO77+）
+def _variant_d(nblocks: int) -> list[list]:
+    """造一份 nblocks 个并列块的变体 D（块标题落在各块的字段名列）。
+
+    版式：块 1 占 col0~3（序号|字段名|功能设置|选项），col4 是整列全空的分隔列，
+    块 k（k≥2）占 name=5+(k-2)*3 / func=6+(k-2)*3。**每块 4 行数据**，
+    所以字段数正好是 nblocks * 4。
+    """
+    width = 5 + (nblocks - 1) * 3 + 1
+    hdr = ["条目序号", "待填写条目", "功能设置", "选项"] + [None] * (width - 4)
+    title = [None] * width
+    title[1] = "块1"
+    for k in range(2, nblocks + 1):
+        title[5 + (k - 2) * 3] = f"块{k}"
+    rows = [hdr, title]
+    for i in range(1, 5):
+        r = [i, f"块1字段{i}", "手动输入文本", None] + [None] * (width - 4)
+        for k in range(2, nblocks + 1):
+            base = 5 + (k - 2) * 3
+            r[base] = f"块{k}字段{i}"
+            r[base + 1] = "手动输入文本"
+        rows.append(r)
+    return rows
+
+
+@case("BO77", "bo", "并列块 ≥5 个时块标题行不许被当成「另一张表的表头」", "P0",
+      ["块数 ≥5 时块标题行有 ≥5 个非空格，不能命中截断判据",
+       "截断必须同时满足：已收集 ≥3 个字段 + 连续 ≥2 行像表头 + 本块功能设置不是控件词",
+       "5/6/7 个并列块都正常识别，不再整表回退 table"])
+def _():
+    from pp6kit import ai_sheet
+
+    for n in (2, 3, 4, 5, 6, 7):
+        s = ai_sheet.summarize(_raw_xlsx(_variant_d(n)))
+        sh = s["sheets"][0]
+        assert sh["kind"] == "form", (n, sh.get("kind"))
+        # 每块 4 行 → 字段数必须正好 n*4（>=6 太松，n=2 丢 2 个也过）
+        assert len(sh["fields"]) == n * 4, (n, len(sh["fields"]), n * 4)
+        assert not s.get("notices"), (n, s.get("notices"))
+
+
+@case("BO78", "bo", "字段数核对用多重集：模型输出重名字段不塌缩、不静默丢", "P0",
+      ["模型输出两次同名（两块各一个）时 Counter 不塌缩",
+       "label 与 alias 任一命中即算已输出，且每命中一次扣减一次",
+       "扣不上的才算缺失 → 补齐分支真的被触发",
+       "老链路没有 alias 时缺省兼容"])
+def _():
+    import json as _json
+
+    from pp6kit import ai_bo, ai_sheet
+    from pp6kit.nlq import llm as _llm
+
+    c_rows = [
+        ["条目序号", "待填写条目", "功能设置", "选项", None, None, None, None, None],
+        [1, "批件类型*（必填）", "下拉选项，单选", "生产批件，临床批件",
+         None, None, None, None, None],
+        ["若为生产批件，则", None, None, None, None, "若为临床批件，则", None, None, None],
+        [2, "批件附件*（必填）", "上传附件，jpg、png、tiff、pdf等格式。", None,
+         None, 2, "批件附件*（必填）", "上传附件，jpg、png、tiff、pdf等格式。", None],
+        [3, "产品名称*（必填）",
+         "文本（根据上传的文件AI自动识别，识别完成后请填报人核验）", None,
+         None, 3, "通知书编号*（必填）",
+         "文本（根据上传的文件AI自动识别，识别完成后请填报人核验）", None],
+        [4, "类别*（必填）",
+         "单选（根据上传的文件AI自动识别，识别完成后请填报人核验）",
+         "中药/化药/生物药",
+         None, 4, "规格",
+         "文本（根据上传的文件AI自动识别，识别完成后请填报人核验）", None],
+    ]
+    summary = ai_sheet.summarize(_raw_xlsx(c_rows))
+    labels = [f["label"] for f in summary["sheets"][0]["fields"]]
+    assert "若为临床批件，则·批件附件" in labels, labels
+
+    calls: list[str] = []
+
+    def fake_chat(cfg, msgs, timeout=120, max_tokens=0):
+        calls.append(msgs[-1]["content"])
+        if len(calls) == 1:
+            # 模型只输出原名「批件附件」两次（两块各一个）
+            return _json.dumps({"name": "批件", "fields": [
+                {"code": "a", "name": "批件附件", "type": "attachment"},
+                {"code": "b", "name": "批件附件", "type": "attachment"},
+            ]}, ensure_ascii=False), {"model": "mock"}
+        return _json.dumps({"fields": []}, ensure_ascii=False), {"model": "mock"}
+
+    class _Bo:
+        fields: list = []
+        code = "pp"
+        name = "批件"
+
+    orig = (_llm.chat_any, ai_bo._pick_provider, ai_bo.build_bo,
+            ai_bo.fix_cascade_groups, ai_bo.fill_table_columns)
+    _llm.chat_any = fake_chat
+    ai_bo._pick_provider = lambda cfg: {"name": "mock"}
+    ai_bo.build_bo = lambda spec, pool, strict_objects=True: (_Bo(), [])
+    ai_bo.fix_cascade_groups = lambda bo, cfg: []
+    ai_bo.fill_table_columns = lambda bo, cfg, hint="": []
+    try:
+        ai_sheet.analyze(summary, {}, known_objects=[])
+    finally:
+        (_llm.chat_any, ai_bo._pick_provider, ai_bo.build_bo,
+         ai_bo.fix_cascade_groups, ai_bo.fill_table_columns) = orig
+
+    assert len(calls) == 2, f"补齐分支没被触发（只调了 {len(calls)} 次）"
+    assert "===== 补充任务 =====" in calls[1]
+    # 只看「补充任务」那一段（前半段是表格概要，里面本来就有全部字段名）
+    task = calls[1].split("===== 补充任务 =====")[1]
+    # 两个「批件附件」都被 alias 命中扣掉，剩下 5 个才是真缺失
+    for name in ("批件类型", "产品名称", "类别", "通知书编号", "规格"):
+        assert name in task, name
+    assert "若为临床批件，则·批件附件" not in task
+    assert "批件附件" not in task
+
+
+@case("BO79", "bo", "候选值切分：顿号只在「全短」或「≥3 段且短段 ≥2」时才切", "P0",
+      ["对产品、方法或者其改进所提出的新的技术方案 → 整段一个值",
+       "甲、乙、丙、对产品方法…方案 → 4 段 3 短 → 切",
+       "甲、乙 丙、丁 → 全短 → 切，剩余带空白的段再按空白补一刀",
+       "真实样本 新增专有技术/专有技术类型 正好 3 个值"])
+def _():
+    from pathlib import Path
+
+    from pp6kit import ai_sheet as A
+    from tests._harness import skip
+
+    assert A._split_option_values("对产品、方法或者其改进所提出的新的技术方案") == [
+        "对产品、方法或者其改进所提出的新的技术方案"]
+    assert A._split_option_values(
+        "甲、乙、丙、对产品方法或者其改进所提出的新的技术方案") == [
+        "甲", "乙", "丙", "对产品方法或者其改进所提出的新的技术方案"]
+    assert A._split_option_values("甲、乙 丙、丁") == ["甲", "乙", "丙", "丁"]
+    # 括号里的分隔符仍然不动
+    assert A._split_option_values("成果转让、技术开发（委托研发/合作研发）、人才培养") == [
+        "成果转让", "技术开发（委托研发/合作研发）", "人才培养"]
+
+    real = Path("/Users/asaki/Downloads/科技创新成果数据配置项.xlsx")
+    if not real.is_file():
+        skip("缺少真实样本 科技创新成果数据配置项.xlsx")
+    from openpyxl import load_workbook
+
+    import io as _io
+    wb = load_workbook(_io.BytesIO(real.read_bytes()), data_only=True, read_only=True)
+    ws = wb["新增专有技术"]
+    grid, _ = A._read_grid_info(ws, A.ITEMLIST_READ_ROWS, A.ITEMLIST_READ_COLS)
+    got = A._itemlist_from_grid(grid, "新增专有技术")
+    f = {x["label"]: x for x in got["fields"]}["专有技术类型"]
+    assert len(f["values"]) == 3, f["values"]
+
+
+@case("BO80", "bo", "疑似粘连的提示放在候选值外面，不许写进值里", "P0",
+      ["render_summary 输出成 候选值：a、b、c〔其中 c 疑似粘连，请核对〕",
+       "值本身不带任何标记",
+       "SHEET_EXTRA 写清〔…〕里的内容不要写进 values"])
+def _():
+    from pp6kit import ai_sheet
+
+    vals = ["国家重点研发计划", "创新联合体成果其他省部级重大科技项目研发成果", "其他"]
+    text = ai_sheet._render_option_values(vals)
+    assert text.startswith("、".join(vals))
+    assert text.endswith("〔其中 创新联合体成果其他省部级重大科技项目研发成果 疑似粘连，请核对〕")
+    for v in vals:
+        assert "疑似粘连" not in v
+
+    extra = ai_sheet.SHEET_EXTRA
+    assert "绝对不要写进" in extra
+    assert "疑似粘连" in extra
+
+
+@case("BO81", "bo", "表头信息块（编制单位/版本/密级）不许把真规格表整张误拒", "P0",
+      ["门槛提到 ≥3 行 × ≥3 格，且这些行的非空格子数彼此一致",
+       "1~2 行的键值信息块不再触发回退 table"])
+def _():
+    from pp6kit import ai_sheet
+
+    items = [[i, f"字段{chr(64 + i)}", "手动输入文本", None] for i in range(1, 7)]
+    rows = [["编制单位", "华润集团", "编制日期", "2026-01-01"],
+            ["版本", "V1.0", "密级", "内部"],
+            ["条目序号", "待填写条目", "功能设置", "选项"]] + items
+    s = ai_sheet.summarize(_raw_xlsx(rows))
+    sh = s["sheets"][0]
+    assert sh["kind"] == "form", sh.get("kind")
+    assert len(sh["fields"]) == 6, len(sh["fields"])
+
+    # 真数据表在上（3 行 × 5 格且列数一致）→ 仍然不劫持
+    data3 = [[f"物料{i}", f"WL{i:03d}", i * 10, i * 100.5, f"2026-01-0{i}"]
+             for i in range(1, 4)]
+    a = [["物料", "编码", "数量", "金额", "日期"]] + data3
+    a += [["条目序号", "待填写条目", "功能设置", "选项"]] + items
+    sa = ai_sheet.summarize(_raw_xlsx(a))
+    assert sa["sheets"][0]["kind"] == "table", sa["sheets"][0].get("kind")
+
+
+@case("BO82", "bo", "下半部分是 3~4 列数据表时也要截断并出 notice", "P0",
+      ["HEADERLIKE_CELLS 降到 3，配合「连续 ≥2 行像表头」",
+       "3 列数据表在下 → 截断 + notice，不再产出垃圾字段"])
+def _():
+    from pp6kit import ai_sheet
+
+    items = [[i, f"字段{chr(64 + i)}", "手动输入文本", None] for i in range(1, 7)]
+    rows = [["条目序号", "待填写条目", "功能设置", "选项"]] + items
+    rows += [["编码", "数量", "金额"], ["WL001", 10, 100.5], ["WL002", 20, 200.5]]
+    s = ai_sheet.summarize(_raw_xlsx(rows))
+    sh = s["sheets"][0]
+    assert sh["kind"] == "form", sh.get("kind")
+    assert [f["label"] for f in sh["fields"]] == [f"字段{chr(64 + i)}"
+                                                  for i in range(1, 7)], \
+        [f["label"] for f in sh["fields"]]
+    assert any("另一张数据表" in n for n in s.get("notices") or []), s.get("notices")
+
+
+@case("BO83", "bo", "只读口径写进提示词：含「核验/确认/修改」时不要设只读", "P1",
+      ["SHEET_EXTRA 出现「核验」二字",
+       "自动计算也算只读触发词",
+       "同时给出「不要设只读」的例外"])
+def _():
+    from pp6kit import ai_sheet
+
+    extra = ai_sheet.SHEET_EXTRA
+    for kw in ("核验", "自动计算", "不要**设只读"):
+        assert kw in extra, f"SHEET_EXTRA 缺少只读口径关键词：{kw}"
+
+
+@case("BO84", "bo", "强弱控件词门槛：基础 0.5 计强弱一起算，0.8 只在弱表头时生效", "P0",
+      ["功能设置列只有弱词（文本/数字/日期）的真条目清单恢复成 form",
+       "名称｜类型｜选项 的字典定义表仍然是 table",
+       "0.8 强词门槛只在「弱字段名 + 无硬词 + 无序号列」时生效"])
+def _():
+    from pp6kit import ai_sheet
+
+    # J1：弱词功能设置 + 有选项列
+    j1 = [["条目序号", "待填写条目", "功能设置", "选项"]]
+    j1 += [[i, f"字段{i}", "文本", None] for i in range(1, 7)]
+    assert ai_sheet.summarize(_raw_xlsx(j1))["sheets"][0]["kind"] == "form"
+
+    # J2：弱词功能设置 + 硬表头无选项列
+    j2 = [["条目序号", "待填写条目", "功能设置"]]
+    j2 += [[i, f"字段{i}", "数字", None] for i in range(1, 7)]
+    assert ai_sheet.summarize(_raw_xlsx(j2))["sheets"][0]["kind"] == "form"
+
+    # A6：名称｜类型｜选项 字典定义表（弱表头 + 无硬词 + 无序号列）→ 仍 table
+    a6 = [["名称", "类型", "选项"]]
+    a6 += [[f"字段{i}", ["文本", "数字", "日期"][i % 3], "男/女"] for i in range(1, 9)]
+    assert ai_sheet.summarize(_raw_xlsx(a6))["sheets"][0]["kind"] == "table"
+
+
+@case("BO85", "bo", "条目清单的兜底：并列块无空列分隔、尾部空行不报截断、notices 只跟被选中的表", "P0",
+      ["两块之间没有整列全空时，第二块也要识别出来并出 notice",
+       "尾部全是空行不算截断（不误导用户去分批）",
+       "summary['notices'] 只保留被选中 sheet 的提示",
+       "24 列之外的内容用 64 列重读一次再判定 empty",
+       "values 存在且选项列原文还有剩余内容时，追加「选项列原文：」"])
+def _():
+    import io as _io
+
+    from openpyxl import Workbook
+
+    from pp6kit import ai_sheet
+
+    # ---- R10：两块之间没有整列全空
+    rows = [["条目序号", "待填写条目", "功能设置", "选项", "字段名2", "功能设置2"]]
+    for i in range(1, 7):
+        rows.append([i, f"字段{chr(64 + i)}", "手动输入文本", None,
+                     f"块2字段{i}", "手动输入文本"])
+    s = ai_sheet.summarize(_raw_xlsx(rows))
+    sh = s["sheets"][0]
+    assert sh["kind"] == "form", sh.get("kind")
+    assert len(sh["fields"]) == 12, len(sh["fields"])
+    assert any("没有整列全空" in n for n in s.get("notices") or []), s.get("notices")
+
+    # ---- R11：6 行数据 + 1500 行空行 → 不报截断
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Sheet1"
+    for r in [["条目序号", "待填写条目", "功能设置", "选项"]] + [
+            [i, f"字段{chr(64 + i)}", "手动输入文本", None] for i in range(1, 7)]:
+        ws.append(list(r))
+    for _ in range(1500):
+        ws.append([None, None, None, None])
+    buf = _io.BytesIO()
+    wb.save(buf)
+    s2 = ai_sheet.summarize(buf.getvalue())
+    assert len(s2["sheets"][0]["fields"]) == 6
+    assert not s2.get("notices"), s2.get("notices")
+
+    # ---- R12：only= 只保留被选中 sheet 的提示
+    wb2 = Workbook()
+    big = wb2.active
+    big.title = "大表"
+    big.append(["条目序号", "待填写条目", "功能设置", "选项"])
+    for i in range(1, ai_sheet.ITEMLIST_READ_ROWS + 100):
+        big.append([i, f"字段{i}", "手动输入文本", None])
+    small = wb2.create_sheet("小表")
+    small.append(["条目序号", "待填写条目", "功能设置", "选项"])
+    for i in range(1, 7):
+        small.append([i, f"小字段{i}", "手动输入文本", None])
+    buf2 = _io.BytesIO()
+    wb2.save(buf2)
+    s3 = ai_sheet.summarize(buf2.getvalue(), only="小表")
+    assert not s3.get("notices"), s3.get("notices")
+    s4 = ai_sheet.summarize(buf2.getvalue(), only="大表")
+    assert any("只读到前" in n for n in s4.get("notices") or []), s4.get("notices")
+
+    # ---- R14：values 存在且原文还有剩余 → 追加「选项列原文：」
+    assert ai_sheet._opt_has_leftover("甲/乙/丙 说明：这是解释", ["甲", "乙", "丙"]) is True
+    # 子串关系不能误判（「标准」是「标准化指导性技术文件」的子串）
+    assert ai_sheet._opt_has_leftover(
+        "标准、技术规范（TS）、标准化指导性技术文件",
+        ["标准", "技术规范（TS）", "标准化指导性技术文件"]) is False
+    rows14 = [["条目序号", "待填写条目", "功能设置", "选项"],
+              [1, "字段A", "下拉选项，单选", "甲/乙/丙 说明：这是解释"],
+              [2, "字段B", "手动输入文本", None],
+              [3, "字段C", "手动输入文本", None],
+              [4, "字段D", "上传附件", None],
+              [5, "字段E", "手动输入文本", None],
+              [6, "字段F", "手动输入文本", None]]
+    s5 = ai_sheet.summarize(_raw_xlsx(rows14))
+    text = ai_sheet.render_summary(s5)
+    assert "选项列原文：甲/乙/丙 说明：这是解释" in text, text
+
+
+# ---------------------------------------- 第四轮：边界稳健性（BO86+，QA 第三轮）
+@case("BO86", "bo", "块标题豁免必须同时要求「每个块的字段名格都有值」", "P0",
+      ["外部表头行的字段名格是它自己的列名、未必落在每个块的字段名列上",
+       "两块条目清单 + 下半表头占 col0/1/3/4 → 必须截断 + notice",
+       "不再产出「编码」「WL001」这种垃圾字段"])
+def _():
+    from pp6kit import ai_sheet
+
+    rows = [["条目序号", "待填写条目", "功能设置", "选项", None,
+             "字段名2", "功能设置2"]]
+    for i in range(1, 7):
+        rows.append([i, f"字段{chr(64 + i)}", "手动输入文本", None, None,
+                     f"块2字段{i}", "手动输入文本"])
+    rows.append(["编码", "数量", None, "金额", "日期", None, None])
+    rows.append(["WL001", "10", None, "100.5", "2026-01-01", None, None])
+    rows.append(["WL002", "20", None, "200.5", "2026-01-02", None, None])
+
+    s = ai_sheet.summarize(_raw_xlsx(rows))
+    sh = s["sheets"][0]
+    assert sh["kind"] == "form", sh.get("kind")
+    labels = [f["label"] for f in sh["fields"]]
+    assert len(labels) == 12, labels
+    for junk in ("编码", "数量", "金额", "日期", "WL001", "WL002"):
+        assert junk not in labels, (junk, labels)
+    assert any("另一张数据表" in n for n in s.get("notices") or []), s.get("notices")
+
+
+@case("BO87", "bo", "右侧还有内容没读进来时必须出 notice（不强求锚点词）", "P0",
+      ["下半数据表在最后一块右侧（编码|数量 不命中控件词）",
+       "字段数正确，但必须提示「右侧还有内容没读进来」"])
+def _():
+    from pp6kit import ai_sheet
+
+    rows = [["条目序号", "待填写条目", "功能设置", "选项", None,
+             "字段名2", "功能设置2", None, "编码", "数量"]]
+    for i in range(1, 7):
+        rows.append([i, f"字段{chr(64 + i)}", "手动输入文本", None, None,
+                     f"块2字段{i}", "手动输入文本", None, f"WL00{i}", i * 10])
+
+    s = ai_sheet.summarize(_raw_xlsx(rows))
+    sh = s["sheets"][0]
+    assert sh["kind"] == "form", sh.get("kind")
+    assert len(sh["fields"]) == 12, len(sh["fields"])
+    assert any("还有内容没读进来" in n for n in s.get("notices") or []), s.get("notices")
+
+
+@case("BO88", "bo", "表头信息块（3 行键值交替）不许误拒，真数据表仍不劫持", "P0",
+      ["3 行 × 4 格的编制/版本/审核信息块 → 必须 form",
+       "3 行 × 5 格的真数据表在上 → 必须仍是 table",
+       "反向判据：控件词 + 首列纯数字 + 键值交替"])
+def _():
+    from pp6kit import ai_sheet
+
+    items = [[i, f"字段{chr(64 + i)}", "手动输入文本", None] for i in range(1, 7)]
+
+    # 3 行表头信息块（键值交替）→ 不能被当成数据表
+    info = [["编制单位", "华润集团", "编制日期", "2026-01-01"],
+            ["版本", "V1.0", "密级", "内部"],
+            ["审核人", "张三", "审核日期", "2026-01-02"],
+            ["条目序号", "待填写条目", "功能设置", "选项"]] + items
+    s = ai_sheet.summarize(_raw_xlsx(info))
+    sh = s["sheets"][0]
+    assert sh["kind"] == "form", sh.get("kind")
+    assert len(sh["fields"]) == 6, len(sh["fields"])
+
+    # 3 行 × 5 格的真数据表在上 → 仍然不许劫持
+    data3 = [[f"物料{i}", f"WL{i:03d}", i * 10, i * 100.5, f"2026-01-0{i}"]
+             for i in range(1, 4)]
+    real = [["物料", "编码", "数量", "金额", "日期"]] + data3
+    real += [["条目序号", "待填写条目", "功能设置", "选项"]] + items
+    s2 = ai_sheet.summarize(_raw_xlsx(real))
+    assert s2["sheets"][0]["kind"] == "table", s2["sheets"][0].get("kind")
+
+    # 键值交替判据本身
+    assert ai_sheet._above_rows_are_kv(
+        [["编制单位", "华润集团", "编制日期", "2026-01-01"],
+         ["版本", "V1.0", "密级", "内部"]]) is True
+    assert ai_sheet._above_rows_are_kv(
+        [["物料1", "WL001", "10", "100.5", "2026-01-01"]]) is False
+
+
+@case("BO89", "bo", "候选值切分：2~3 个子段、其中 1 个超长时也要切", "P0",
+      ["甲、乙、某某…（20 字）→ 3 子段 2 短 → 切",
+       "2 个子段含长段（对产品、方法…方案）仍然不切",
+       "真实样本 专有技术类型 仍正好 3 个值"])
+def _():
+    from pathlib import Path
+
+    from pp6kit import ai_sheet as A
+    from tests._harness import skip
+
+    assert A._split_option_values("甲、乙、" + "某" * 20) == ["甲", "乙", "某" * 20]
+    # 2 个子段 + 长段 → 仍然整段保留
+    assert A._split_option_values("对产品、方法或者其改进所提出的新的技术方案") == [
+        "对产品、方法或者其改进所提出的新的技术方案"]
+
+    real = Path("/Users/asaki/Downloads/科技创新成果数据配置项.xlsx")
+    if not real.is_file():
+        skip("缺少真实样本 科技创新成果数据配置项.xlsx")
+    import io as _io
+
+    from openpyxl import load_workbook
+
+    wb = load_workbook(_io.BytesIO(real.read_bytes()), data_only=True, read_only=True)
+    ws = wb["新增专有技术"]
+    grid, _ = A._read_grid_info(ws, A.ITEMLIST_READ_ROWS, A.ITEMLIST_READ_COLS)
+    got = A._itemlist_from_grid(grid, "新增专有技术")
+    f = {x["label"]: x for x in got["fields"]}["专有技术类型"]
+    assert len(f["values"]) == 3, f["values"]

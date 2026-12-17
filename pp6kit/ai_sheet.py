@@ -119,8 +119,9 @@ SHEET_EXTRA = """
 - 「下拉选项：…」→ dic，冒号后面的值填进 `values`
 - 字段名括号后缀「（必填）」→ 字段 JSON `required: true`；「（非必填）」→
   `required: false`；字段名没带这类后缀就**不要**设 required（没依据不要猜）；
-  「自动识别 / 自动带出」→ `readonly: true`，且这类只读字段**一律不得**再设
-  required（系统带出的字段谈不上必填）；
+  「自动识别 / 自动带出 / 自动生成 / 自动计算」→ `readonly: true`，且这类只读字段
+  **一律不得**再设 required（系统带出的字段谈不上必填）；
+  但说明里**同时**出现 核验 / 确认 / 修改 / 补充 / 更正 时**不要**设只读（人要能改）；
   其余括号内容（如「（编号+名称）」）是字段语义的一部分，保留在字段名里
 - 说明里出现「数组 / 多个 / 清单」（如「userId 数组」「部门 ID 数组」「姓名数组」）
   且该字段判成 user / department 时，输出 `"options": {"isMultiple": true}`——
@@ -128,6 +129,56 @@ SHEET_EXTRA = """
   没提数组/多个的字段保持单选，其他类型不要写 isMultiple
 - 说明里混着的补充解释（「PMS 侧按此去重」「推送前建议转部门名」这类）
   不是类型也不是候选值，只参考、不要把它们当成取值填进 `values`
+
+============ 第四种输入：条目清单型规格表（条目序号｜待填写条目｜功能设置｜选项） ============
+
+如果概要里每个字段写成 `字段名｜功能设置：…｜候选值：…｜必填`，
+说明这是**条目清单型规格表**：表格每一行是一个字段（不是一条数据），
+`功能设置` 那一列写的是这个字段该怎么填。请按下面口径映射：
+
+1. **类型完全由「功能设置」决定**（输出仍然只能用字段层那 14 种类型代码）：
+   - 「下拉选项 / 单选 / 多选」→ dic，`values` 用概要里「候选值」给出的那些
+   - 「手动输入 / 手动文字输入 / 文本」→ varchar
+   - 「无需限制字数 / 长段落 / 概况 / 描述」→ clob
+   - 「弹出日历 / 日期 / 20XX-XX-XX」→ datetime
+   - 「限定输入数字 / 金额 / 数量 / 万元」→ number
+   - 「上传附件 / 上传证书附件 / 上传证明文件」→ attachment
+   - 「自动带出 / 自动识别 / 自动生成 / 自动计算」→ 类型照常判断，**额外**给
+     `readonly: true`；但如果说明里**同时**出现 核验 / 确认 / 修改 / 补充 / 更正
+     （例如「AI自动识别，识别完成后请填报人核验」），说明人必须能改，
+     **不要**设只读
+   - 「关联其它对象」且对象名能在对象清单里找到 → object，否则 dic
+   - 「关联上一选项」「若选择"是"，带出下方两条目」这类是**联动/条件显示**说明，
+     只作参考：**不要**当类型、**不要**当候选值、也不要凭它新建字段
+2. **候选值是文档给定的固定取值，原样填进 `values`**——不要改写、不要增删、
+   不要自己补充「其他」这类文档里没有的值。
+3. **概要里给的是「选项列：<原文>」时，由你判断它是不是候选值**（功能设置写的是
+   「手动输入文本 / AI自动识别」时，枚举常常就写在选项列里）：
+   - 选项列内容是**固定取值**（是/否、国家级/省部级/其他、原始取得/继受取得、
+     未发表/具体日期、全部权利、第一/第二/…… 这类枚举）→ 判 `dic`，
+     把这些值**原样**填进 `values`；
+   - 选项列内容是**示例或格式提示**（`如张XX`、`例如，1、2`、`如：20xx年…`、
+     `如无可填"/"`、`填写，如张XX`、`20xx-xx-xx`）→ **不是**候选值，只作参考，
+     不要填进 `values`；
+   - **拿不准就判 `dic` 并把原文里的值填进 `values`**，让用户在预览里改——
+     宁可多给，不要丢；
+   - 有时候枚举直接写在「功能设置」里（如 `X年/长期`、`是/否`），选项列是空的：
+     这时同样按固定取值判 `dic`，把功能设置里列出的值填进 `values`。
+4. 概要里候选值后面跟着 `〔其中 XX 疑似粘连，请核对〕` 的，说明源文档可能漏了分隔符
+   把两个值粘在了一起：把 `XX` **原样**填进 `values`，不要自己猜着切开。
+   **`〔…〕` 里的内容是给人看的提示，绝对不要写进 `values` 或字段名。**
+5. **字段名清洗口径**：
+   - 剥掉必填标记（`*`、`*（必填）`、`（必填）`、`（必填项）`、`*（必填，…）`），
+     概要里已经剥好了，不要自己再往字段名里加「必填」；
+   - **保留语义括号**：「（万元）」「（签约时间）」「（高校、医院…）」是字段语义的一部分；
+   - 「XX：包括但不限于…」这种前面是字段名、后面是解释的，字段名只取「XX」；
+   - 概要里的「原写法：…」只用来判断 required / readonly，不要当字段名。
+6. `required`：概要里标了「必填」→ `required: true`；标了「只读」的字段
+   **一律不得**再设 required（系统带出的字段谈不上必填）。
+7. 概要里带〔分组名〕的字段，同组排相邻，顺序按文档；并列多块（生产批件/临床批件）
+   的同名字段按分组区分，不要合并成一个。
+8. **文档里每个条目都要输出，一个都不能少**；字段多时宁可写得紧凑
+   （不写 note、不加解释），也不要截断。
 """
 
 
@@ -148,26 +199,53 @@ def _cell_text(v) -> str:
     return s[:CELL_CHARS]
 
 
-def _read_grid(ws, max_rows: int = 60) -> list[list[str]]:
-    """读一张表的前若干行。
+# 数行时最多再往后数这么多行（只为数出总行数，不存内容）
+_SCAN_EXTRA_ROWS = 5000
+
+
+def _read_grid_info(ws, max_rows: int = 60, max_cols: int = MAX_COLS) -> tuple[list[list[str]], dict]:
+    """读一张表的前若干行，并如实报告**有没有被截断**。
 
     坑：WPS / 部分三方工具导出的 xlsx 会把工作表尺寸写成 `A1:A1`，
     openpyxl 的 read_only 模式**信任这个声明**，于是整张表只读出 1 行。
     「三九蝶变项目表单及流程图搜集表.xlsx」26 张表全是这样，
     表现就是「一张有效表格都没读到」。reset_dimensions() 让它重新扫描。
+
+    返回 (grid, info)，info 里 rowTruncated / colTruncated 说明是否还有内容没读进来。
+    条目清单把每一行当字段，静默截断 = 静默丢字段，所以必须如实报告。
     """
     try:
         ws.reset_dimensions()
     except Exception:
         pass
     grid: list[list[str]] = []
+    col_truncated = False
+    total_rows = 0
+    beyond_has_content = False   # 上限之外**确实**还有非空内容（尾部空行不算）
     for row in ws.iter_rows(values_only=True):
-        grid.append([_cell_text(v) for v in (row or [])[:MAX_COLS]])
+        total_rows += 1
         if len(grid) >= max_rows:
-            break
+            # 只数不存：尾部全是空行时不该报「截断」，否则用户会被误导去分批
+            if any(v is not None and str(v).strip() for v in (row or [])):
+                beyond_has_content = True
+            if total_rows > max_rows + _SCAN_EXTRA_ROWS:
+                break
+            continue
+        cells = [_cell_text(v) for v in (row or [])]
+        if len(cells) > max_cols:
+            col_truncated = True
+            cells = cells[:max_cols]
+        grid.append(cells)
     while grid and not any(grid[-1]):
         grid.pop()
-    return grid
+    info = {"rowTruncated": beyond_has_content, "colTruncated": col_truncated,
+            "totalRows": total_rows, "readRows": len(grid), "readCols": max_cols}
+    return grid, info
+
+
+def _read_grid(ws, max_rows: int = 60, max_cols: int = MAX_COLS) -> list[list[str]]:
+    """读一张表的前若干行（不关心截断信息时用这个）。"""
+    return _read_grid_info(ws, max_rows, max_cols)[0]
 
 
 def _form_score(grid: list[list[str]]) -> int:
@@ -495,6 +573,746 @@ def _fieldlist_from_grid(grid: list[list[str]]) -> dict | None:
             "kind": "form", "dropped": 0}
 
 
+# --------------------------------------------------------------- 条目清单型规格表
+# 「科技创新成果数据配置项.xlsx」这类规格表：表头是
+# 「条目序号 | 待填写条目 | 功能设置 | 选项」，**每行一个字段**。
+# 它没有【】标记、也不是「字段|字段类型」两列清单，三个老识别器全不命中，
+# 过去直接掉进数据表分支——AI 只看到 4 个「列」，把「待填写条目」这一列的
+# 样例值当字段，于是既没有字段也没有选项。
+#
+# 判别靠的是**功能设置列**：这一列写的是控件口径（下拉选项/手动输入/上传附件…），
+# 真数据表里不会有这么一列，更不会有 ≥50% 的行都命中**强**控件词汇。
+
+# 字段名列 / 序号列 / 功能设置列 / 选项列 的表头关键词
+ITEMLIST_NAME_WORDS = ("待填写条目", "条目", "字段名", "字段", "数据项", "项目名称", "名称")
+ITEMLIST_SEQ_WORDS = ("序号", "编号")
+ITEMLIST_FUNC_WORDS = ("功能设置", "功能", "控件类型", "控件", "填写方式", "类型", "说明")
+# 这几个词单独出现就足够硬（数据表的「类型/说明」列不算）
+ITEMLIST_FUNC_STRONG = ("功能设置", "功能", "控件", "填写方式")
+ITEMLIST_OPT_WORDS = ("选项", "候选值", "取值", "枚举", "可选项")
+# 字段名列的弱词：只说明「这一列放的是名字」，不足以证明这是规格表
+ITEMLIST_NAME_WEAK = ("名称", "项目", "字段")
+# 数据区里某格的取值**恰好等于**这些词 → 这一行是另一张表的表头
+ITEMLIST_HEADER_TOKENS = frozenset(
+    ITEMLIST_NAME_WORDS + ITEMLIST_FUNC_WORDS + ITEMLIST_OPT_WORDS
+    + ITEMLIST_SEQ_WORDS
+    + ("字段名称", "字段类型", "条目序号", "数据项名称"))
+
+# 功能设置列的控件词汇，分两级。
+# 强词：只有控件/规格表才会写（下拉/单选/上传/弹出日历/自动带出…）。
+# 弱词：普通数据表的「类型」列也会写（文本/数字/日期/格式…），不能单独作判据。
+ITEMLIST_CTRL_STRONG = ("下拉", "选项", "单选", "多选", "手动输入", "手动文字",
+                        "手动选择", "上传", "附件", "弹出", "日历", "自动带出",
+                        "自动识别", "自动生成", "自动计算", "关联", "检索",
+                        "限定输入", "无需填写", "带出", "按钮", "文本框")
+ITEMLIST_CTRL_WEAK = ("文本", "文字", "数字", "日期", "格式", "固定", "显示",
+                      "计算", "选择", "填写", "输入", "字数", "字符", "无需", "限定")
+# 找并列块时用的词表：强词去掉「附件/关联」——这两个词在**字段名**里也常见
+# （批件附件 / 关联企业内项目名称），留着会把「序号列+字段名列」误认成一块。
+ITEMLIST_ANCHOR_WORDS = tuple(w for w in ITEMLIST_CTRL_STRONG
+                              if w not in ("附件", "关联"))
+# 功能设置里出现这些词 → 这一行是选项字段，选项列就是候选值
+ITEMLIST_CHOICE_WORDS = ("下拉", "单选", "多选")
+
+# 选项列里「解释/示例」开始的标记。原文层截断用，**不依赖具体样本的措辞**。
+ITEMLIST_EXPLAIN_MARKS = ("文本框后备注：", "文本框后备注:", "备注：", "备注:",
+                          "说明：", "说明:", "注：", "注:", "例如：", "例如:",
+                          "如：", "如:", "详见", "参考附件")
+# 选项值开头的示例性前缀
+ITEMLIST_EXAMPLE_PREFIX = re.compile(r"^(?:例如|示例|例|如|填写)[：:，,\s]*")
+# 字段名里的必填标记（剥标记用）
+ITEMLIST_REQUIRED_MARK = re.compile(r"\*?\s*[（(]\s*必填[^）)]*[）)]")
+# 判 required 用的括号组：裸「必填」两字不算（是否必填 / 必填说明 / 必填项清单）
+ITEMLIST_REQUIRED_BRACKET = re.compile(r"[（(]\s*必填[^）)]*[）)]")
+# 字段名截断（「XX：解释」）时前半段的长度上限
+ITEMLIST_LABEL_COLON_MAX = 20
+ITEMLIST_COLON_TAIL_WORDS = ("包括但不限于", "例如", "如", "即", "指", "说明")
+# 这些名字且功能设置/选项列都空 → 是备注行，不是字段
+ITEMLIST_NOTE_LABELS = frozenset({"备注", "说明", "注", "注意事项", "填写说明"})
+# 只读判定：命中前者、且**不**命中后者（人要能改）
+ITEMLIST_READONLY_WORDS = ("自动带出", "自动识别", "自动生成", "自动计算")
+ITEMLIST_EDITABLE_WORDS = ("核验", "确认", "修改", "补充", "更正")
+
+# ---- 阈值（全部提成语义化常量，不留魔法值）
+ITEMLIST_MIN_FIELDS = 5
+# 表头是「功能设置/控件/填写方式」硬词、且强控件词命中率 ≥0.8 时放宽到 3
+# （「国产产品应用」那张表确实只有 3 个条目）
+ITEMLIST_MIN_FIELDS_STRONG = 3
+ITEMLIST_CTRL_HIT_MIN = 0.5          # 功能设置列强控件词命中率下限
+ITEMLIST_CTRL_HIT_STRONG = 0.8       # 放宽最小条目数 / 弱表头时要求的命中率
+ITEMLIST_DISTINCT_MIN = 0.8          # 第一块字段名 distinct 比例下限
+ITEMLIST_NUMERIC_RATIO = 0.5         # 一列里数字占比 ≥ 这个值就算序号/数量列
+ITEMLIST_ANCHOR_MIN_PAIRS = 3        # 并列块：c 与 c+1 同时有值的行数下限
+ITEMLIST_ANCHOR_HIT_MIN = 0.5        # 并列块：c+1 命中锚点词的比例下限
+ITEMLIST_MIN_ROWS_ABOVE = 3          # 表头行之上 ≥3 行「像数据行」→ 不许劫持
+ITEMLIST_MIN_CELLS_ABOVE = 3         # 「像数据行」= 非空格子 ≥3
+# 表头之上那些行的非空格子数必须**彼此一致**：真数据表每行列数稳定，
+# 「编制单位|华润集团|编制日期|2026-01-01」这种信息块/图例列数往往不齐。
+ITEMLIST_HEADERLIKE_CELLS = 3        # 某行 ≥3 个非空格 + 不像条目行 → 疑似另一张表的表头
+ITEMLIST_HEADERLIKE_RUN = 2          # 必须**连续** ≥2 行都像表头（单行块标题行绝不截断）
+ITEMLIST_MIN_FIELDS_BEFORE_CUT = 3   # 截断前必须已经收集到 ≥3 个字段（第二张表一定在数据之后）
+ITEMLIST_VALUE_MAX = 60              # 候选值长度上限：超长的基本是解释句
+ITEMLIST_SUBPIECE_MAX = 15           # 顿号二次切分时，单段超过这个长度就算「长段」
+ITEMLIST_SUBPIECE_MIN_COUNT = 3      # 子段数 ≥3 …
+ITEMLIST_SUBPIECE_MIN_SHORT = 2      # …且短段（≤15）≥2 时，仍然切
+ITEMLIST_SUSPECT_VALUE_LEN = 20      # 候选值长度 >它 且自身无分隔符 → 标疑似粘连
+ITEMLIST_READ_ROWS = 1000            # 条目清单路径的行上限（每行一个字段，不能截）
+ITEMLIST_READ_COLS = 64              # 条目清单路径的列上限（并列块可能在 24 列外）
+
+_NUM_RE = re.compile(r"^\d+(?:\.\d+)?$")
+_BRACKET_OPEN = "（(《【「"
+_BRACKET_CLOSE = "）)》】」"
+
+
+def _is_num(text: str) -> bool:
+    return bool(_NUM_RE.match((text or "").strip()))
+
+
+def _col_mostly_numeric(grid: list[list[str]], rows, ci: int) -> bool:
+    vals = [_cell(grid, ri, ci) for ri in rows]
+    vals = [v for v in vals if v]
+    if not vals:
+        return False
+    return (sum(1 for v in vals if _is_num(v)) / len(vals)) >= ITEMLIST_NUMERIC_RATIO
+
+
+def _ctrl_hit(text: str, words=ITEMLIST_CTRL_STRONG) -> bool:
+    """功能设置格是否命中控件词。默认只认**强**词。"""
+    return any(w in (text or "") for w in words)
+
+
+def _solid_count(row: list[str]) -> int:
+    return sum(1 for c in row if c)
+
+
+def _itemlist_header(grid: list[list[str]]) -> tuple[int, dict] | None:
+    """在前 HEADER_SCAN 行里找「字段名列 + 功能设置列」的表头行。
+
+    列归类顺序：序号 → 选项 → 功能设置 → 字段名。
+    「条目序号」含「条目」，必须先被序号规则吃掉，否则会被当成字段名列。
+    """
+    for ri in range(min(HEADER_SCAN, len(grid))):
+        row = grid[ri]
+        seq = name = func = opt = -1
+        extras: list[int] = []
+        for ci, h in enumerate(row):
+            if not h:
+                continue
+            if seq < 0 and any(w in h for w in ITEMLIST_SEQ_WORDS):
+                seq = ci
+            elif opt < 0 and any(w in h for w in ITEMLIST_OPT_WORDS):
+                opt = ci
+            elif func < 0 and any(w in h for w in ITEMLIST_FUNC_WORDS):
+                func = ci
+            elif name < 0 and any(w in h for w in ITEMLIST_NAME_WORDS):
+                name = ci
+            else:
+                extras.append(ci)
+        if name < 0 or func < 0:
+            continue
+        # 变体 B：字段名列与功能设置列之间「表头为空」的那一列是子字段名列
+        sub = -1
+        lo, hi = sorted((name, func))
+        between = [c for c in range(lo + 1, hi) if not _cell(grid, ri, c)]
+        if len(between) == 1:
+            sub = between[0]
+        return ri, {"seq": seq, "name": name, "sub": sub,
+                    "func": func, "opt": opt, "extras": extras}
+    return None
+
+
+def _itemlist_suspect(grid: list[list[str]]) -> bool:
+    """这张表**看起来**像条目清单（表头有字段名列 + 功能设置列）。
+
+    只做便宜判断，用来决定要不要为它重读整张表（行/列上限放宽）。
+    """
+    return _itemlist_header(grid) is not None
+
+
+def _above_rows_are_kv(rows: list[list[str]]) -> bool:
+    """这些行是不是「键值交替」的信息块（编制单位|华润集团|编制日期|2026-01-01）。
+
+    判据：每行非空格子数为偶数，奇数位（0/2/4…）是短标签词、且标签词互不相同。
+    真数据表每一列是同一类数据，不会呈现这种「标签、值、标签、值」的形态。
+    """
+    labels: list[str] = []
+    for row in rows:
+        cells = [c for c in row if c]
+        if len(cells) < 2 or len(cells) % 2 != 0:
+            return False
+        labels.extend(cells[0::2])
+    if not labels or len(set(labels)) != len(labels):
+        return False
+    return all(len(x) <= 8 and not _is_num(x) for x in labels)
+
+
+def _itemlist_above_guard(grid: list[list[str]], hr: int) -> bool:
+    """表头行之上如果还有一张数据表 → 不许劫持（混合表 A）。
+
+    只有上面那些行**同时**满足下面全部条件才判成数据表：
+    - ≥ITEMLIST_MIN_ROWS_ABOVE 行、每行 ≥ITEMLIST_MIN_CELLS_ABOVE 个非空格；
+    - 非空格子数彼此一致（真数据表每行列数稳定）；
+    - 行内**没有任何单元格命中控件词**（强+弱）——规格表特有的口径；
+    - 首列不是纯数字；
+    - **不是**「键值交替」形态（编制单位|华润集团|编制日期|2026-01-01 这种
+      信息块每行都是「标签、值、标签、值」，标签词互不相同）。
+
+    只靠「≥N 行 × ≥M 格」会把真规格表整张误拒：信息块换成 3 行以后同样中招，
+    必须有反向判据。
+    """
+    rows = [grid[ri] for ri in range(0, hr)]
+    rows = [r for r in rows if _solid_count(r) >= ITEMLIST_MIN_CELLS_ABOVE]
+    if len(rows) < ITEMLIST_MIN_ROWS_ABOVE:
+        return False
+    if len({_solid_count(r) for r in rows}) != 1:
+        return False
+    # 控件词判据只查**最上面那一行以下**的部分：最上面一行是那张表自己的表头，
+    # 表头里出现「日期 / 文本 / 数字 / 类型」是正常的列名，不算控件口径。
+    all_ctrl = ITEMLIST_CTRL_STRONG + ITEMLIST_CTRL_WEAK
+    if any(_ctrl_hit(c, all_ctrl) for r in rows[1:] for c in r if c):
+        return False
+    firsts = [r[0] for r in rows if r and r[0]]
+    if firsts and all(_is_num(x) for x in firsts):
+        return False
+    if _above_rows_are_kv(rows):
+        return False
+    return True
+
+
+def _row_is_headerlike(grid: list[list[str]], ri: int, cols: dict,
+                       blocks: list[dict]) -> bool:
+    """这一行像不像「另一张表的表头」。
+
+    必须同时满足：
+    - 整行 ≥ITEMLIST_HEADERLIKE_CELLS 个非空格；
+    - 本块功能设置格**不是**控件词、字段名格有值、序号格不是数字
+      （真正的条目行要么功能设置是控件口径、要么序号是数字）；
+    - 或者整行 ≥2 个格子的取值**恰好等于**表头词（字段名称/功能设置/选项…）。
+
+    块标题行一律放行——它的语义就是分组，变体 D 在块数 ≥5 时标题行会有 ≥5 个
+    非空格，不能当表头。放行条件必须是「**所有块**的功能设置格都为空」**且**
+    「**每个块的字段名格都有值**」（真正的块标题行字段名格是块名；外部表头行的
+    字段名格是它自己的列名、未必落在每个块的字段名列上）。
+    """
+    row = grid[ri]
+    if (all(not _cell(grid, ri, b["func"]) for b in blocks)
+            and all(_cell(grid, ri, b["name"]) for b in blocks)):
+        return False
+    if sum(1 for c in row if c.strip() in ITEMLIST_HEADER_TOKENS) >= 2:
+        return True
+    if _solid_count(row) < ITEMLIST_HEADERLIKE_CELLS:
+        return False
+    name = _cell(grid, ri, cols["name"])
+    if not name:
+        return False
+    if _ctrl_hit(_cell(grid, ri, cols["func"]),
+                 ITEMLIST_CTRL_STRONG + ITEMLIST_CTRL_WEAK):
+        return False
+    seq = _cell(grid, ri, cols["seq"]) if cols["seq"] >= 0 else ""
+    if _is_num(seq):
+        return False
+    return True
+
+
+def _itemlist_cut_row(grid: list[list[str]], hr: int, cols: dict,
+                      blocks: list[dict]) -> int | None:
+    """数据区里「另一张表的表头」的起始行号（混合表 B）。没有则 None。
+
+    三条同时满足才截断：
+    1. 已经收集到 ≥ITEMLIST_MIN_FIELDS_BEFORE_CUT 个字段（第二张表一定在数据之后）；
+    2. **连续** ≥ITEMLIST_HEADERLIKE_RUN 行都像表头（单行的块标题行/分组行绝不截断）；
+    3. 每行都满足 `_row_is_headerlike`。
+
+    刻意**不**用「比典型行宽」判据：并列多块（变体 C/D）的行天然就宽，
+    变体 B 的行也会同时填满序号/分组/子字段/功能设置/选项五列。
+    """
+    data_rows = [ri for ri in range(hr + 1, len(grid)) if any(grid[ri])]
+    if not data_rows:
+        return None
+    collected = 0
+    run = 0
+    run_start = -1
+    for ri in data_rows:
+        row = grid[ri]
+        if _solid_count(row) <= 1:
+            continue  # 备注行
+        if _row_is_headerlike(grid, ri, cols, blocks):
+            if run == 0:
+                run_start = ri
+            run += 1
+            if (run >= ITEMLIST_HEADERLIKE_RUN
+                    and collected >= ITEMLIST_MIN_FIELDS_BEFORE_CUT):
+                return run_start
+            continue
+        run = 0
+        run_start = -1
+        if _cell(grid, ri, cols["name"]) or (
+                cols["sub"] >= 0 and _cell(grid, ri, cols["sub"])):
+            collected += 1
+    return None
+
+
+def _scan_blocks(grid: list[list[str]], rows: list[int], start_col: int,
+                 ncols: int, require_gap: bool) -> list[dict]:
+    """从 start_col 往右找并列块。
+
+    require_gap=True：必须隔至少一个整列全空的列才认（原来的逻辑）；
+    require_gap=False：只要锚点条件成立就认（两块之间没有空列时的兜底）。
+    """
+    found_blocks: list[dict] = []
+    used_end = start_col - 1
+    pos = start_col
+    while pos < ncols:
+        if require_gap:
+            j = pos
+            while j < ncols and any(_cell(grid, ri, j) for ri in rows):
+                j += 1
+            if j >= ncols:
+                break
+            scan_from = j + 1
+        else:
+            scan_from = pos
+        found = -1
+        for c in range(scan_from, ncols - 1):
+            if c <= used_end:
+                continue
+            if _col_mostly_numeric(grid, rows, c):
+                continue
+            pairs = [ri for ri in rows
+                     if _cell(grid, ri, c) and _cell(grid, ri, c + 1)]
+            if len(pairs) < ITEMLIST_ANCHOR_MIN_PAIRS:
+                continue
+            if _col_mostly_numeric(grid, rows, c + 1):
+                continue
+            hit = sum(1 for ri in pairs
+                      if _ctrl_hit(_cell(grid, ri, c + 1), ITEMLIST_ANCHOR_WORDS))
+            if hit / len(pairs) < ITEMLIST_ANCHOR_HIT_MIN:
+                continue
+            found = c
+            break
+        if found < 0:
+            break
+        opt = -1
+        if found + 2 < ncols:
+            vals = [_cell(grid, ri, found + 2) for ri in rows
+                    if _cell(grid, ri, found + 2)]
+            if vals and (sum(1 for v in vals
+                             if _ctrl_hit(v, ITEMLIST_ANCHOR_WORDS)) / len(vals)
+                         < ITEMLIST_ANCHOR_HIT_MIN):
+                opt = found + 2
+        seq = -1
+        if found - 1 > used_end and _col_mostly_numeric(grid, rows, found - 1):
+            seq = found - 1
+        found_blocks.append({"seq": seq, "name": found, "sub": -1,
+                             "func": found + 1, "opt": opt, "extras": []})
+        used_end = opt if opt >= 0 else found + 1
+        pos = used_end + 1
+    return found_blocks
+
+
+def _itemlist_blocks(grid: list[list[str]], hr: int, cols: dict,
+                     rows: list[int]) -> tuple[list[dict], list[str]]:
+    """找并列块（变体 C/D）。返回 (blocks, notices)。
+
+    两轮扫描：
+    1. 先按「隔一个整列全空的列」找（最稳）；
+    2. 找不到再用**不要求空列**的锚点条件扫一遍——两块之间没有整列全空时，
+       原来的逻辑会把第二块静默丢掉。
+
+    扫完还有「看起来像块但没认出来」的列 → 出 notice，绝不静默丢。
+    """
+    ncols = max((len(r) for r in grid), default=0)
+    blocks = [dict(cols)]
+    notices: list[str] = []
+    used_end = max(c for c in (cols["seq"], cols["name"], cols["sub"],
+                               cols["func"], cols["opt"]) if c >= 0)
+    extra = _scan_blocks(grid, rows, used_end + 1, ncols, require_gap=True)
+    if not extra:
+        extra = _scan_blocks(grid, rows, used_end + 1, ncols, require_gap=False)
+        if extra:
+            notices.append("检测到并列块，但两块之间没有整列全空的列，已按控件词锚点识别，"
+                           "请核对列对齐是否正确")
+    blocks.extend(extra)
+
+    # 兜底提示：还有「c 与 c+1 同时有值 ≥3 行、c+1 大多命中控件词」却没进块的列
+    taken = set()
+    for b in blocks:
+        for key in ("seq", "name", "sub", "func", "opt"):
+            if b.get(key, -1) >= 0:
+                taken.add(b[key])
+    # 兜底：右侧还有「c 与 c+1 同时有值 ≥3 行」的列却没进块 → 出 notice。
+    # 不强求锚点词：下半部分那张数据表（编码|数量）本来就不命中控件词，
+    # 静默忽略会让用户以为概要已经覆盖了整张表。
+    for c in range(used_end + 1, ncols - 1):
+        if c in taken:
+            continue
+        pairs = [ri for ri in rows
+                 if _cell(grid, ri, c) and _cell(grid, ri, c + 1)]
+        if len(pairs) >= ITEMLIST_ANCHOR_MIN_PAIRS:
+            notices.append(f"第 {c + 1} 列起还有内容没读进来，"
+                           f"请核对这张表右侧是否还有第二块内容")
+            break
+    return blocks, notices
+
+
+def _split_outside(text: str, seps: str) -> list[str]:
+    """按 seps 切，但括号（（）《》【】「」）里的分隔符不动。
+
+    「技术开发（委托研发/合作研发）」里的 / 是语义的一部分，切开就废了。
+    """
+    out: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in text or "":
+        if ch in _BRACKET_OPEN:
+            depth += 1
+        elif ch in _BRACKET_CLOSE:
+            depth = max(0, depth - 1)
+        if depth == 0 and ch in seps:
+            out.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    out.append("".join(buf))
+    return [x.strip() for x in out if x.strip()]
+
+
+def _strip_explain_tail(text: str) -> str:
+    """原文层按解释标记截掉尾巴。
+
+    「是/否 文本框后备注：国家级包含…」→ 只留「是/否」；
+    整格就是「如：20xx年…」→ 返回空串（整格都是解释，丢弃）。
+    截断后多出来的开括号（「甲/乙/丙（备注：…」）一并去掉。
+    """
+    s = (text or "").strip()
+    cut = -1
+    for mark in ITEMLIST_EXPLAIN_MARKS:
+        i = s.find(mark)
+        if i >= 0 and (cut < 0 or i < cut):
+            cut = i
+    if cut < 0:
+        return s
+    head = s[:cut].strip()
+    while head and head[-1] in _BRACKET_OPEN:
+        head = head[:-1].strip()
+    return head
+
+
+def _split_option_values(text: str) -> list[str]:
+    """选项列原文 → 候选值片段。
+
+    1. 先按强分隔符 / ； ; | 在**括号深度 0** 切；
+    2. 每个段再按 、，切，但**只在下列任一条件成立时才切**（主理人 2026-12 定死）：
+       - 切出的**所有**子段都 ≤ ITEMLIST_SUBPIECE_MAX(15)；**或**
+       - 子段数 ≥ ITEMLIST_SUBPIECE_MIN_COUNT(3) **且** 短段（≤15）≥
+         ITEMLIST_SUBPIECE_MIN_SHORT(2)。
+       否则整段保留成一个值——「对产品、方法或者其改进所提出的新的技术方案」
+       里的顿号是标点，不是候选值分隔符（它只有 2 个子段，天然不切）；
+    3. 任何一段里还留着空白 → 再按空白切（补「乙 丙」这种漏网）；
+    4. 一个分隔符都没有时整体按空白切（「国家重点研发计划 国家自然科学基金…」）。
+    """
+    parts = _split_outside(text, "/；;|")
+    out: list[str] = []
+    for seg in parts:
+        subs = _split_outside(seg, "、，")
+        if len(subs) <= 1:
+            out.append(seg)
+            continue
+        short = sum(1 for x in subs if len(x) <= ITEMLIST_SUBPIECE_MAX)
+        if (short == len(subs)
+                or (len(subs) >= ITEMLIST_SUBPIECE_MIN_COUNT
+                    and short >= ITEMLIST_SUBPIECE_MIN_SHORT)):
+            out.extend(subs)
+        else:
+            out.append(seg)
+    # 还带空白的段（乙 丙）→ 按空白补一刀
+    flat: list[str] = []
+    for seg in out:
+        if " " in seg or "\t" in seg:
+            flat.extend(_split_outside(seg, " \t"))
+        else:
+            flat.append(seg)
+    if len(flat) <= 1:
+        flat = _split_outside(text, " \t")
+    return flat
+
+
+def _clean_option_values(text: str) -> list[str]:
+    """选项列原文 → 候选值。
+
+    先在原文层截掉解释尾巴（F4），再切分，最后**只按长度丢单个超长段**，
+    不再按样本专属短语整段过滤（F12）——解释句由原文层截断 + optRaw 兜底。
+    """
+    head = _strip_explain_tail(text)
+    if not head:
+        return []
+    out: list[str] = []
+    for raw in _split_option_values(head):
+        v = ITEMLIST_EXAMPLE_PREFIX.sub("", raw).strip()
+        v = v.strip("；;，,、|/ ").strip()
+        if not v:
+            continue
+        if len(v) > ITEMLIST_VALUE_MAX:
+            continue
+        if v not in out:
+            out.append(v)
+    return out
+
+
+def _is_choice_func(func: str) -> bool:
+    """功能设置是不是下拉/单选/多选。
+
+    「关联上一选项；若是，则手动输入文本」里也有「选项」，但它是联动说明，
+    不是候选值来源，必须排除。
+    """
+    text = func or ""
+    if any(w in text for w in ITEMLIST_CHOICE_WORDS):
+        return True
+    if "选项" in text and "上一选项" not in text and "关联" not in text:
+        return True
+    return False
+
+
+def _is_required(raw: str) -> bool:
+    """只认标记形态：带 *，或命中括号组（必填）/（必填项）/（必填，…）。
+
+    裸「必填」两字不算——「是否必填」「必填说明」「必填项清单」是字段名本身。
+    """
+    text = raw or ""
+    return "*" in text or bool(ITEMLIST_REQUIRED_BRACKET.search(text))
+
+
+def _is_readonly(note: str) -> bool:
+    """自动带出/识别/生成/计算 → 只读；但含 核验/确认/修改/补充/更正 时人要能改。"""
+    text = note or ""
+    if any(w in text for w in ITEMLIST_EDITABLE_WORDS):
+        return False
+    return any(w in text for w in ITEMLIST_READONLY_WORDS)
+
+
+def _cut_label_at_colon(text: str) -> str:
+    """「XX：包括但不限于…」→ XX。只在**括号深度为 0** 时生效，且前半段 ≤20 字。"""
+    depth = 0
+    for i, ch in enumerate(text):
+        if ch in _BRACKET_OPEN:
+            depth += 1
+        elif ch in _BRACKET_CLOSE:
+            depth = max(0, depth - 1)
+        elif depth == 0 and ch in "：:":
+            head, tail = text[:i].strip(), text[i + 1:].strip()
+            if (head and len(head) <= ITEMLIST_LABEL_COLON_MAX and tail
+                    and any(w in tail for w in ITEMLIST_COLON_TAIL_WORDS)):
+                return head
+            return text
+    return text
+
+
+def _clean_label(raw: str) -> str:
+    """剥掉必填标记，保留语义括号（「（万元）」「（签约时间）」）。"""
+    s = (raw or "").strip()
+    s = ITEMLIST_REQUIRED_MARK.sub("", s)
+    s = re.sub(r"[\s*]+$", "", s)
+    s = re.sub(r"^[\s*]+", "", s)
+    s = s.rstrip("：:").strip()
+    # 「合作模式（合作各方出资类型、比例、方式)*（必填）」剥完会多一个右括号
+    while (s and s[-1] in _BRACKET_CLOSE
+           and s.count("（") + s.count("(") < s.count("）") + s.count(")")):
+        s = s[:-1].strip()
+    return _cut_label_at_colon(s)
+
+
+def _itemlist_from_grid(grid: list[list[str]], title: str = "") -> dict | None:
+    """识别「条目序号 | 待填写条目 | 功能设置 | 选项」的条目清单型规格表。
+
+    产物与 _extract_form / _fieldlist_from_grid 同构（kind="form"），
+    让 analyze 的字段数核对、render_summary、cross_sheet_dupes 全部自然工作。
+
+    防误判护栏（真数据表不能被劫持）：
+    - 表头必须同时有字段名列与功能设置列；
+    - 表头行之上有另一张数据表（混合表 A）→ 不认；
+    - 表头只是泛泛的「类型/说明」且没有选项列 → 不认；
+    - 功能设置列 ≥50% 的字段行命中**强**控件词汇（最强信号）；
+    - 有效字段行 ≥5（硬表头 + 强命中率 ≥0.8 时放宽到 3）；
+    - 第一块的字段名 distinct 比例 ≥0.8、且不是纯数字列。
+    """
+    head = _itemlist_header(grid)
+    if head is None:
+        return None
+    hr, cols = head
+    # 护栏：表头行之上还有一张数据表 → 不劫持（混合表 A）
+    if _itemlist_above_guard(grid, hr):
+        return None
+    # 护栏：表头只是泛泛的「类型/说明」时必须有选项列
+    func_head = _cell(grid, hr, cols["func"])
+    strong_head = any(w in func_head for w in ITEMLIST_FUNC_STRONG)
+    if cols["opt"] < 0 and not strong_head:
+        return None
+
+    # 护栏：数据区中途出现「像另一张表的表头」→ 在那一行截断（混合表 B）
+    notices: list[str] = []
+    all_rows = [ri for ri in range(hr + 1, len(grid)) if any(grid[ri])]
+    blocks, block_notes = _itemlist_blocks(grid, hr, cols, all_rows)
+    notices.extend(block_notes)
+    cut = _itemlist_cut_row(grid, hr, cols, blocks)
+    data_rows = list(range(hr + 1, len(grid)))
+    if cut is not None:
+        data_rows = [ri for ri in data_rows if ri < cut]
+        notices.append(f"这张表下半部分是另一张数据表（从第 {cut + 1} 行起），已忽略")
+
+    fields: list[dict] = []
+    sections: list[str] = []
+    seen: set[str] = set()
+    first_block_names: list[tuple[str, str]] = []
+    first_block_rows = 0
+    first_block_hits = 0
+    func_hits_all = 0        # 强 + 弱控件词
+    func_hits_strong = 0     # 只有强控件词
+    func_rows = 0
+    all_ctrl = ITEMLIST_CTRL_STRONG + ITEMLIST_CTRL_WEAK
+
+    def _add_section(text: str) -> None:
+        if text and text not in sections:
+            sections.append(text)
+
+    for bi, b in enumerate(blocks):
+        cur_title = ""
+        cur_group = ""
+        for ri in data_rows:
+            row = grid[ri]
+            if not any(row):
+                continue
+            # 整行只有一格 = 备注行，不是字段（也不是块标题）
+            if _solid_count(row) <= 1:
+                continue
+            name = _cell(grid, ri, b["name"])
+            sub = _cell(grid, ri, b["sub"]) if b["sub"] >= 0 else ""
+            func = _cell(grid, ri, b["func"])
+            opt = _cell(grid, ri, b["opt"]) if b["opt"] >= 0 else ""
+            seq = _cell(grid, ri, b["seq"]) if b["seq"] >= 0 else ""
+
+            if not func and not opt and not sub:
+                # 块标题行：落在序号格（变体 C）或字段名格（变体 D）
+                if name and (not seq or not _is_num(seq)):
+                    cur_title = name
+                    _add_section(name)
+                    continue
+                if seq and not _is_num(seq):
+                    cur_title = seq
+                    _add_section(seq)
+                    continue
+                if not name:
+                    continue
+            if not name and not sub:
+                continue
+
+            if sub:
+                if name:
+                    cur_group = name
+                    _add_section(name)
+                raw = sub
+                section = cur_group or cur_title
+            else:
+                raw = name
+                section = cur_title
+
+            label = _clean_label(raw)
+            if not label:
+                label = raw.strip()
+            if not label:
+                continue
+            # 「备注」这类行且功能设置/选项列都空 → 拿不到任何信息，不当字段
+            if (label in ITEMLIST_NOTE_LABELS and not func and not opt):
+                continue
+
+            parts: list[str] = []
+            if func:
+                parts.append(func)
+            for c in b.get("extras") or []:
+                t = _cell(grid, ri, c)
+                if t:
+                    parts.append(t)
+            note = "；".join(parts)
+
+            f = {"label": label, "rawLabel": raw, "note": note,
+                 "section": section, "alias": label}
+            if opt:
+                # 选项列原文**永远**单独给出去：解析层不替模型判断它是不是候选值
+                f["optRaw"] = opt
+                if _is_choice_func(func):
+                    values = _clean_option_values(opt)
+                    if values:
+                        f["values"] = values
+            if _is_required(raw):
+                f["required"] = True
+            if _is_readonly(note):
+                f["readonly"] = True
+
+            func_rows += 1
+            if func and _ctrl_hit(func, all_ctrl):
+                func_hits_all += 1
+                if _ctrl_hit(func):
+                    func_hits_strong += 1
+            if bi == 0:
+                first_block_rows += 1
+                # distinct 按「分组+字段名」算：变体 B 里同一个子字段名
+                # （输出技术/吸纳技术/合计）会在不同分组下各出现一次，
+                # 它们是不同字段，不能因为重名就判成数据表
+                first_block_names.append((section, label))
+                if func and _ctrl_hit(func, all_ctrl):
+                    first_block_hits += 1
+
+            # 跨块重名（生产批件/临床批件两块的字段名一模一样）→ 带上分组名，
+            # alias 保留不含分组前缀的原名，补齐链路比对时不误判成缺失
+            if label in seen:
+                merged = f"{section}·{label}" if section and section != label else label
+                n = 2
+                while merged in seen:
+                    merged = f"{section or label}（{n}）"
+                    n += 1
+                f["label"] = merged
+            seen.add(f["label"])
+            fields.append(f)
+
+    if not fields or not func_rows:
+        return None
+    # 基础门槛：强 + 弱控件词一起算（功能设置列只写「文本/数字/日期」的真表也要认）
+    ratio_all = func_hits_all / func_rows
+    if ratio_all < ITEMLIST_CTRL_HIT_MIN:
+        return None
+    ratio_strong = func_hits_strong / func_rows
+    name_head = _cell(grid, hr, cols["name"])
+    weak_name = any(w in name_head for w in ITEMLIST_NAME_WEAK)
+    if weak_name and not strong_head and cols["seq"] < 0:
+        # 弱表头 + 无硬词 + 无序号列：必须靠**强**词高命中率才认
+        # （「名称｜类型｜选项」的字典定义表就是被这条挡住的）
+        if ratio_strong < ITEMLIST_CTRL_HIT_STRONG:
+            return None
+    min_fields = (ITEMLIST_MIN_FIELDS_STRONG
+                  if (strong_head and ratio_strong >= ITEMLIST_CTRL_HIT_STRONG)
+                  else ITEMLIST_MIN_FIELDS)
+    if len(fields) < min_fields:
+        return None
+    if first_block_rows:
+        if _col_mostly_numeric(grid, data_rows, cols["name"]):
+            return None
+        if len(set(first_block_names)) / len(first_block_names) < ITEMLIST_DISTINCT_MIN:
+            return None
+        if first_block_hits / first_block_rows < ITEMLIST_CTRL_HIT_MIN:
+            return None
+
+    _cascade_hints(fields)
+    # _cascade_hints 是给【表单规格】写的：说明里出现「如：第三、第五」这种
+    # 示例时，它会当成「父：子」分组。条目清单的 note 是功能设置原文，
+    # 只有真出现「随"XX"联动」才认，否则把抽出来的分组丢掉。
+    for f in fields:
+        note = f.get("note") or ""
+        if "联动" not in note:
+            f.pop("groups", None)
+            f.pop("parentLabel", None)
+    return {"title": title, "sections": sections, "fields": fields,
+            "kind": "form", "dropped": 0, "notices": notices}
+
+
 def _table_from_grid(grid: list[list[str]]) -> dict | None:
     """数据表：前几行里非空格子最多的那行当表头（跳过标题行/空行）。"""
     best, best_n = 0, -1
@@ -534,6 +1352,9 @@ def summarize(data: bytes, only: str | None = None) -> dict:
     还有第三种：「字段 | 字段类型」的字段清单表（无【】标记，每行一个字段、
     说明是自然语言），也按表单规格处理——见 _fieldlist_from_grid。
 
+    第四种：「条目序号 | 待填写条目 | 功能设置 | 选项」的条目清单型规格表，
+    同样每行一个字段——见 _itemlist_from_grid。
+
     传 only 只分析指定那张（26 张表单的表，一次只生成一个对象才合理）。
     """
     wb = load_workbook(io.BytesIO(data), data_only=True, read_only=True)
@@ -541,9 +1362,15 @@ def summarize(data: bytes, only: str | None = None) -> dict:
     inventory: list[dict] = []
     parsed: list[dict] = []
 
+    sheet_notices: dict[str, list[str]] = {}
     for ws in wb.worksheets:
         grid = _read_grid(ws)
         if not grid:
+            # 表头在第 24 列之外时 24 列上限会读出空表 → 用条目清单的列上限重读一次
+            grid = _read_grid(ws, ITEMLIST_READ_ROWS, ITEMLIST_READ_COLS)
+        if not grid:
+            inventory.append({"name": ws.title, "kind": "empty",
+                              "fieldCount": 0, "title": ""})
             continue
         table = _table_from_grid(grid)
         if _form_score(grid) >= 3:
@@ -555,13 +1382,35 @@ def summarize(data: bytes, only: str | None = None) -> dict:
         else:
             # 没有【】标记：先试「字段 | 字段类型」的字段清单表（问题管理表单.xlsx），
             # 认不出再落回数据表。字段清单的护栏见 _fieldlist_from_grid。
-            got = _fieldlist_from_grid(grid) or table
+            got = _fieldlist_from_grid(grid)
+            if not got and _itemlist_suspect(grid):
+                # 条目清单把每一行当字段：60 行 / 24 列的上限会**静默丢字段**，
+                # 所以判成（或疑似）条目清单时必须重读整张表。
+                big, info = _read_grid_info(ws, ITEMLIST_READ_ROWS, ITEMLIST_READ_COLS)
+                got = _itemlist_from_grid(big, ws.title)
+                if got:
+                    if info["rowTruncated"]:
+                        got["truncated"] = {"rows": info["totalRows"],
+                                            "read": info["readRows"]}
+                        sheet_notices.setdefault(ws.title, []).append(
+                            f"「{ws.title}」有 {info['totalRows']} 行，"
+                            f"只读到前 {info['readRows']} 行，"
+                            f"后面的条目没进概要，请分批处理或精简这张表")
+                    if info["colTruncated"]:
+                        got["truncatedCols"] = {"cols": info["readCols"]}
+                        sheet_notices.setdefault(ws.title, []).append(
+                            f"「{ws.title}」超过 {info['readCols']} 列，"
+                            f"更右侧的并列块没读进来，请确认这张表没有第二块内容")
+            if not got:
+                got = table
         if not got:
             inventory.append({"name": ws.title, "kind": "empty", "fieldCount": 0, "title": ""})
             continue
         n = len(got["fields"]) if got["kind"] == "form" else len(got["columns"])
         inventory.append({"name": ws.title, "kind": got["kind"], "fieldCount": n,
                           "title": got.get("title") or ""})
+        for note in got.get("notices") or []:
+            sheet_notices.setdefault(ws.title, []).append(f"「{ws.title}」{note}")
         if n:
             parsed.append({"name": ws.title, **got})
     wb.close()
@@ -574,9 +1423,61 @@ def summarize(data: bytes, only: str | None = None) -> dict:
         forms = [p for p in parsed if p["kind"] == "form"]
         picked = forms[:1] if forms else parsed[:MAX_SHEETS]
 
+    # 只保留**被选中**的 sheet 的提示：分析小表却收到大表的截断警告会误导用户
+    notices = [n for p in picked for n in sheet_notices.get(p["name"], [])]
     return {"sheets": picked, "inventory": inventory, "sheetCount": len(inventory),
+            # 读表阶段的提示（截断 / 混合表下半部分被忽略），绝不允许静默丢数据
+            "notices": notices,
             # 跨 sheet 的疑似重复字段：一次只分析一张表时，靠这个提醒
             "crossDupes": cross_sheet_dupes(parsed)}
+
+
+# 候选值里「疑似粘连」的提示：解析层不猜切分，只提示模型/用户核对。
+# 标记必须放在候选值**外面**——写进值里面会被模型原样抄进 values，污染业务数据。
+_VALUE_SEPS = "、，；;|/"
+_LEFTOVER_STRIP = re.compile(r"[、，；;|/\s]")
+
+
+def _suspect_values(values: list[str]) -> list[str]:
+    """长度 >ITEMLIST_SUSPECT_VALUE_LEN 且自身不含任何分隔符的值。
+
+    多半是源文档漏了分隔符把两个值粘在一起——不在解析层猜切分。
+    """
+    return [v for v in values
+            if len(v) > ITEMLIST_SUSPECT_VALUE_LEN
+            and not any(ch in v for ch in _VALUE_SEPS)]
+
+
+def _render_option_values(values: list[str]) -> str:
+    """候选值 → 概要里的一行文本。
+
+    疑似粘连的提示放在**整段候选值外面**：`候选值：a、b、c〔其中 c 疑似粘连，请核对〕`，
+    绝不能写成 `c（疑似粘连，请核对）`——那样模型会原样抄进 values。
+    """
+    text = "、".join(values)
+    suspects = _suspect_values(values)
+    if suspects:
+        text += "〔其中 " + "、".join(suspects) + " 疑似粘连，请核对〕"
+    return text
+
+
+def _opt_has_leftover(raw: str, values: list[str]) -> bool:
+    """选项列原文去掉已切出的值之后，是否还有剩余内容。
+
+    有剩余说明原文里还有解析层没当成候选值的东西（指令句/解释），
+    这时必须把原文一并给模型，让它自己判断要不要剔掉。
+
+    必须用**单趟正则、按长度从长到短**交替替换：逐个 `str.replace` 会把
+    「标准化指导性技术文件」里的「标准」先吃掉，留下「化指导性技术文件」，
+    于是每个含子串关系的字段都被误判成「有剩余」。
+    """
+    if not raw or not values:
+        return bool((raw or "").strip())
+    alts = sorted({v for v in values if v}, key=len, reverse=True)
+    if not alts:
+        return bool(raw.strip())
+    rest = re.sub("|".join(re.escape(v) for v in alts), "", raw)
+    return bool(_LEFTOVER_STRIP.sub("", rest))
 
 
 def render_summary(summary: dict) -> str:
@@ -588,7 +1489,29 @@ def render_summary(summary: dict) -> str:
                          f"{len(sh['fields'])} 个字段")
             for f in sh["fields"]:
                 sec = f"〔{f['section']}〕" if f.get("section") else ""
-                lines.append(f"  - {f['label']}｜{f['note']}{sec}")
+                if f.get("rawLabel"):
+                    # 条目清单型规格表：把功能设置/候选值/选项列/必填/只读摊开给模型
+                    segs = [f["label"]]
+                    if f.get("note"):
+                        segs.append(f"功能设置：{f['note']}")
+                    if f.get("values"):
+                        segs.append("候选值：" + _render_option_values(f["values"]))
+                        if (f.get("optRaw")
+                                and _opt_has_leftover(f["optRaw"], f["values"])):
+                            # 原文里还有没切进候选值的内容 → 一并给出，让模型自己剔
+                            segs.append(f"选项列原文：{f['optRaw']}")
+                    elif f.get("optRaw"):
+                        # 解析层不替模型判断「这是不是候选值」，原文必须给出去
+                        segs.append(f"选项列：{f['optRaw']}")
+                    if f.get("required"):
+                        segs.append("必填")
+                    if f.get("readonly"):
+                        segs.append("只读（自动带出/自动识别）")
+                    if f.get("rawLabel") and f["rawLabel"] != f["label"]:
+                        segs.append(f"原写法：{f['rawLabel']}")
+                    lines.append("  - " + "｜".join(segs) + sec)
+                else:
+                    lines.append(f"  - {f['label']}｜{f['note']}{sec}")
                 if f.get("parentLabel"):
                     lines.append(f"      · 级联父字段：{f['parentLabel']}"
                                  f"（cascadeParent 必须填它的编码，值不要混进子字段）")
@@ -751,36 +1674,59 @@ def analyze(summary: dict, cfg: dict, known_objects: list | None = None,
         return {(f.get("name") or "").strip()
                 for f in (sp.get("fields") or (sp.get("bo") or {}).get("fields") or [])}
 
-    _got = _spec_names(spec)
-    if n_expect and len(_got) < n_expect:
-        _labels: list[str] = []
-        for sh in summary["sheets"]:
-            for f in sh.get("fields") or []:
-                _labels.append(f.get("label") or "")
-            for c in sh.get("columns") or []:
-                _labels.append(c.get("header") or "")
-        _missing = [x for x in _labels if x and x not in _got]
-        if _missing:
-            text3, _ = llm.chat_any(_fast_cfg(cfg), [
-                {"role": "system", "content": ai_bo.SYSTEM + SHEET_EXTRA + known},
-                {"role": "user", "content":
-                    user + "\n\n===== 补充任务 =====\n"
-                    f"你之前只输出了 {len(_got)} 个字段，下面这些字段漏掉了：\n"
-                    + "、".join(_missing)
-                    + "\n\n请**只**输出这些缺失字段，格式为 {\"fields\": [...]}，"
-                      "结构与之前一致（含 code/name/type/values/sourceColumn），"
-                      "不要重复已输出的字段。"},
-            ], timeout=timeout, max_tokens=min(16000, 2000 + len(_missing) * 240))
-            try:
-                extra = ai_bo._extract_json(text3)
-                extra_fields = extra.get("fields") or (extra.get("bo") or {}).get("fields") or []
-                have = _spec_names(spec)
-                added = [f for f in extra_fields
-                         if (f.get("name") or "").strip() not in have]
-                if added:
-                    (spec.setdefault("fields", []) or spec["fields"]).extend(added)
-            except json.JSONDecodeError:
-                pass
+    # 字段数核对 + 缺失补齐：截断修复后仍可能少字段（模型偷懒）。
+    #
+    # 用**多重集**比对而不是 set：模型输出两次 `批件附件`（两块各一个）在 set 里
+    # 会塌成 1 个，既会误判「少了字段」，又会在 alias 命中时把 `_missing` 变成空、
+    # 于是**根本不补**、第二块的字段静默丢失。
+    # 做法：Counter 统计模型已输出的名字（label 与 alias 都算命中），
+    # 按顺序遍历期望字段，每命中一次扣减一次，扣不上的才算缺失。
+    from collections import Counter as _Counter
+
+    _have = _Counter()
+    for _f in (spec.get("fields") or (spec.get("bo") or {}).get("fields") or []):
+        _have[str(_f.get("name") or "").strip()] += 1
+    _expected: list[tuple[str, str]] = []   # (label, alias)
+    for sh in summary["sheets"]:
+        for f in sh.get("fields") or []:
+            _expected.append((str(f.get("label") or ""),
+                              str(f.get("alias") or "")))
+        for c in sh.get("columns") or []:
+            _expected.append((str(c.get("header") or ""), ""))
+    _missing: list[str] = []
+    for _lb, _al in _expected:
+        if not _lb:
+            continue
+        _hit = False
+        for _cand in (_lb, _al):
+            if _cand and _have[_cand] > 0:
+                _have[_cand] -= 1
+                _hit = True
+                break
+        if not _hit:
+            _missing.append(_lb)
+    if n_expect and _missing:
+        _got = _spec_names(spec)
+        text3, _ = llm.chat_any(_fast_cfg(cfg), [
+            {"role": "system", "content": ai_bo.SYSTEM + SHEET_EXTRA + known},
+            {"role": "user", "content":
+                user + "\n\n===== 补充任务 =====\n"
+                f"你之前只输出了 {len(_got)} 个字段，下面这些字段漏掉了：\n"
+                + "、".join(_missing)
+                + "\n\n请**只**输出这些缺失字段，格式为 {\"fields\": [...]}，"
+                  "结构与之前一致（含 code/name/type/values/sourceColumn），"
+                  "不要重复已输出的字段。"},
+        ], timeout=timeout, max_tokens=min(16000, 2000 + len(_missing) * 240))
+        try:
+            extra = ai_bo._extract_json(text3)
+            extra_fields = extra.get("fields") or (extra.get("bo") or {}).get("fields") or []
+            have = _spec_names(spec)
+            added = [f for f in extra_fields
+                     if (f.get("name") or "").strip() not in have]
+            if added:
+                (spec.setdefault("fields", []) or spec["fields"]).extend(added)
+        except json.JSONDecodeError:
+            pass
 
     # 概要里已经抽出的「级联父字段 / 父→子分组」直接盖到 spec 上：
     # 模型拍平或漏写 cascadeParent 时，这一步仍然能把级联关系补回来。
@@ -789,7 +1735,8 @@ def analyze(summary: dict, cfg: dict, known_objects: list | None = None,
 
     # values（候选值）在 build_bo 里统一落到 choices，这里不再单独处理
     bo, notices = ai_bo.build_bo(spec, pool, strict_objects=True)
-    notices = _cascade_notes + notices
+    # 读表阶段就发现的问题（截断 / 混合表下半部分被忽略）不能等到出包才说
+    notices = list(summary.get("notices") or []) + _cascade_notes + notices
     notices.extend(_avoid_dict_key_clash(bo))
     # 级联字段的分组候选值若被模型拍平，单独补一轮归属映射
     notices.extend(ai_bo.fix_cascade_groups(bo, cfg))
