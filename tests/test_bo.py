@@ -431,6 +431,60 @@ def _():
     assert code_of("项目立项信息", "whatever_code", False) == "project_create"
 
 
+@case("BO91", "bo", "词典查不到的中文名不再静默退成拼音：AI 起的英文编码优先", "P0",
+      ["用户 2026-12-17：「业务对象又给我整成拼音的」",
+       "词典能完整翻出来 → 仍以词典为准（对齐线上真实对象）",
+       "词典缺词 + AI 给了合法英文 → 用 AI 的；没给才退回拼音并出提示"])
+def _():
+    """判定口径：`naming.has_pinyin(name)` 为真说明词典里有片段翻不出来。
+
+    以前 `_norm_code` 无条件用 `object_code(name)` 覆盖，词典里一个行业词都没有
+    （科技创新 26 张表：产学研合作 / 科技奖项 / 论文…），于是对象编码整批变成
+    `chanxueyanhezuo` `kejijiangxiang` `lunwen`。现在：
+      · 词典认得（has_pinyin 假）→ 照旧用 object_code（project_create 这类对齐线上）；
+      · 词典缺词 + AI 给了合法英文 → 用 AI 的（chanxueyan_hezuo 比拼音强）；
+      · 词典缺词 + AI 没给 → 才退回拼音，并在 notices 里点名说清楚。
+    """
+    from pp6kit import ai_bo, naming
+
+    # 词典能完整翻出来：仍以词典为准（哪怕 AI 给了别的）
+    bo, _ = ai_bo.build_bo({"name": "项目立项信息", "code": "whatever_code", "fields": []})
+    assert bo.code == "project_create", bo.code
+    bo, _ = ai_bo.build_bo({"name": "采购申请", "code": "purchase_apply_v2", "fields": []})
+    assert bo.code == "purchase_apply", bo.code
+
+    # 词典缺词（之前 26 张表全部走拼音）+ AI 给了英文 → 采信 AI，不能是整串拼音
+    # 用词典里**仍然查不到**的词：高科技（「高」「科技」单字/短语都不在词典）
+    assert naming.has_pinyin("高科技"), naming.pinyin_parts("高科技")
+    bo, _ = ai_bo.build_bo(
+        {"name": "高科技", "code": "high_tech_industry", "fields": []})
+    assert bo.code == "high_tech_industry", bo.code
+    assert not naming.has_pinyin(bo.code) and "chanxueyan" not in bo.code
+
+    # 词典收录了根词 → 空编码也出英文语义名，不再退拼音
+    bo, _ = ai_bo.build_bo({"name": "科技奖项", "code": "tech_award", "fields": []})
+    assert bo.code == "tech_award_item", bo.code   # 词典认得 → 以词典为准
+    bo, _ = ai_bo.build_bo({"name": "科技奖项", "code": "", "fields": []})
+    assert bo.code == "tech_award_item" and not naming.has_pinyin(bo.code), bo.code
+
+    # 词典缺词 + AI 没给任何编码 → 退回拼音（保底），但必须出声，不静默
+    bo, notes = ai_bo.build_bo({"name": "项目预算科目", "code": "", "fields": []})
+    assert bo.code == "project_budget_kemu", bo.code
+    said = [n for n in notes if "未收录英文词典" in n]
+    assert said and "科目" in said[0] and "kemu" in said[0], notes
+
+    # AI 给的是拼音长串（非法/不合规）→ 不采信，仍走词典生成
+    bo, _ = ai_bo.build_bo(
+        {"name": "产学研合作", "code": "liuxianglingshixinxibiaodan", "fields": []})
+    assert bo.code == "industry_academia_cooperation", bo.code
+
+    # 词典能完整翻出来时，不因为 AI 给得更好看就改掉（保持历史行为 / BO24 一致）
+    bo, _ = ai_bo.build_bo({"name": "设备点检记录", "code": "equipment_inspection", "fields": []})
+    assert bo.code == "equipment_inspection", bo.code   # 词典缺词 → 采信 AI
+    bo, _ = ai_bo.build_bo({"name": "采购申请", "code": "purchase_application", "fields": []})
+    assert bo.code == "purchase_apply", bo.code          # 词典认得 → 仍以词典为准
+
+
 @case("BO25", "bo", "微调改编码时列表/表单 key 不被改写", "P1",
       ["列表 key 沿用传入值（原地更新，不新建一套）",
        "表单 key 同理"])

@@ -7922,6 +7922,58 @@ body.v3 [data-set-panel="db"].db-off .db-switch-row .db-switch-copy b { color: v
    ========================================================================== */
 
 /* ---------- ① 对象勾选区 ---------- */
+/* —— 按钮可辨性修复（2026-12-17 用户：「你新做的那几个按钮 做的颜色那么浅 鬼看得见」）——
+   根因：v3 层（6567 / 7423 行）把 .btn.ghost 压回「透明底 + 无边框 + 灰字」，
+   L2「描边白底」的意图被后置规则吃掉。于是 #sbRun / #sbStop / 「改好重试」
+   看起来就是一段浅灰文字。这里按 L2 原意补回来（后写者赢），并给 .btn.sm
+   补最小宽度与字重——12px 细字再浅色，在小面板里根本认不出是按钮。 */
+body.v3 .btn.ghost {
+  background: #fff;
+  border-color: var(--btn-2nd-border);
+  color: var(--btn-2nd-text);
+  box-shadow: 0 1px 0 rgb(16 24 40 / .03);
+}
+body.v3 .btn.ghost:hover:not(:disabled) {
+  background: var(--btn-2nd-bg-hover);
+  border-color: var(--btn-2nd-border-hover);
+  color: var(--btn-2nd-text-hover);
+}
+body.v3 .btn.ghost:active:not(:disabled) {
+  background: var(--btn-2nd-bg-active);
+  color: var(--btn-2nd-text-hover);
+  transform: translateY(1px);
+}
+body.v3 .btn.ghost:disabled {
+  background: var(--btn-disabled-bg);
+  border-color: var(--btn-disabled-border);
+  color: var(--btn-disabled-text);
+  opacity: 1;
+}
+body.v3 .btn.sm {
+  min-width: 52px;
+  font-weight: 600;
+}
+/* 批量面板/对象区里的「全选 / 全不选」：原来是 .linkbtn（蓝字无底无边），
+   用户看不懂是控件。给一层浅底 + 细描边：像按钮但不抢主按钮的风头。 */
+body.v3 .ai-sheetlist-head .linkbtn,
+body.v3 .objpick-head .linkbtn {
+  height: 28px; padding: 0 10px; margin: 0;
+  border: 1px solid var(--border-strong); border-radius: 7px;
+  background: var(--surface); color: var(--btn-2nd-text);
+  font-size: 12px; font-weight: 600;
+}
+body.v3 .ai-sheetlist-head .linkbtn:hover,
+body.v3 .objpick-head .linkbtn:hover {
+  background: var(--btn-2nd-bg-hover);
+  border-color: var(--btn-2nd-border-hover);
+  color: var(--btn-2nd-text-hover);
+  text-decoration: none;
+}
+body.v3 .ai-sheetlist-head .linkbtn:active,
+body.v3 .objpick-head .linkbtn:active {
+  background: var(--btn-2nd-bg-active);
+  transform: translateY(1px);
+}
 body.v3 #objPick:empty { display: none; }
 body.v3 .objpick {
   margin: 0; padding: 0;

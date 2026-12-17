@@ -244,6 +244,14 @@ def _norm_code(raw: str, fallback: str = "biz", name: str = "",
     用 object_code 而不是拼音：对象编码会派生物理表名 pp_<code>，
     拼音出来的 pp_xiang_mu 在线上一个都找不到。
 
+    但有一个例外（2026-12-17 用户反馈「业务对象又给我整成拼音的」）：
+    词典**认识**这个对象名时，以词典为准（对齐线上真实对象）；
+    词典**不认识**（科技创新那 26 张表：产学研合作 / 科技奖项 / 论文…，一个词都没收录）
+    而 AI 给了合法英文编码时，采纳 AI 的——AI 按 SYSTEM 规范起的
+    `chanxueyan_hezuo` / `tech_award` 比词典退出来的 `chanxueyanhezuo` 强得多。
+    判据用 `naming.has_pinyin(name)`：词典能完整翻出来才走词典，
+    翻不出来的那一截谁给的英文都行，**别再默默退拼音**。
+
     prefer_explicit=True（微调场景）时反过来：raw 只要语法合法就照用。
     原因（2026-11-12 用户反馈「让 AI 改编码，每次都说改好了但页面还是旧编码」）：
     微调时模型会返回 {"code": "想改成的编码", "name": "对象名"}，而 name 非空时
@@ -260,6 +268,14 @@ def _norm_code(raw: str, fallback: str = "biz", name: str = "",
     if label:
         # 「XX表单」「XX表」这类尾巴对编码没意义
         clean = re.sub(r"(表单|表)$", "", label).strip() or label
+        # 词典完整认识 → 以词典为准；缺词（有拼音兜底）→ 先看 AI 给的英文编码
+        if not naming.has_pinyin(clean):
+            base = naming.object_code(clean)
+            if base:
+                return base
+        ai = _clean_code(raw)
+        if ai:
+            return ai
         base = naming.object_code(clean)
         if base:
             return base
@@ -442,9 +458,20 @@ def build_bo(spec: dict, known_objects: list | None = None,
     known = {it["code"] for it in pool}
 
     name = (spec.get("name") or "").strip()
-    code = _norm_code(spec.get("code") or name, name=name,
+    raw_code = (spec.get("code") or "").strip()
+    code = _norm_code(raw_code or name, name=name,
                       prefer_explicit=prefer_code)
     name = name or code
+    # 词典缺词 → 编码是拼音兜底来的（用户 2026-12-17：「又给我整成拼音的」）。
+    # 不静默：明确说出「哪个中文词退成了什么拼音、怎么改」，别让人自己发现。
+    from . import naming as _naming
+    if name and not prefer_code and _naming.has_pinyin(name):
+        parts = "、".join(f"「{cn}」（{py}）" for cn, py in _naming.pinyin_parts(name))
+        if not _clean_code(raw_code):
+            notices.append(
+                f"对象编码按名称推导为 {code}，但名称里的{parts}未收录英文词典、只能走拼音；"
+                f"AI 也没给英文编码，要英文只能手动改编码（可在 naming.WORDS 补词）"
+            )
     # 表名按手册规范取 PP_ + 编码。这里就补上，别等到 build 才发现为空——
     # 中间任何一步（预览/下载 Excel/直接出包）都要用到它。
     from .model import table_name_for

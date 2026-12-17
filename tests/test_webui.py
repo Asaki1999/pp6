@@ -2567,3 +2567,52 @@ def _():
     assert 'id="aiSheetPick"' not in app, "renderAiBo 卡片里还内嵌 #aiSheetPick（重复 id）"
     # renderBo 调用链上不要再清空容器本身
     assert 'box.innerHTML = ""' in app  # #aiResult 仍会被清空（多张表等待勾选）
+
+
+@case("WEB80", "webui", "按钮可辨性：新加的浅色按钮必须像控件（ghost 描边白底、全选全不选有框）", "P0",
+      ["用户 2026-12-17：「你新做的那几个按钮 做的颜色那么浅 鬼看得见」",
+       "v3 层把 .btn.ghost 压回透明无边框；v15 层必须把 L2 描边白底补回来（后写者胜）",
+       "批量面板/对象区的「全选 / 全不选」不再是纯蓝字，有描边和底色",
+       "小号按钮补最小宽度与字重，12px 细字在小面板里也认得出是按钮"])
+def _():
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    css = (root / "pp6kit" / "static" / "style.css").read_text(encoding="utf-8")
+    batch = (root / "pp6kit" / "static" / "ai_batch.js").read_text(encoding="utf-8")
+    app = (root / "pp6kit" / "static" / "app.js").read_text(encoding="utf-8")
+
+    # ① v15 层必须存在，且在文件末尾（后写者胜）
+    mark = "v15 设计补丁 · 对象级筛选 + 批量分析"
+    assert mark in css, "v15 层不见了"
+    seg = css[css.rindex(mark):]
+
+    # ② L2 描边白底被补回来：ghost 不再是透明无边框
+    assert "body.v3 .btn.ghost {" in seg
+    m = re.search(r"body\.v3 \.btn\.ghost \{([^}]*)\}", seg)
+    assert m, "v15 层没有给 .btn.ghost 补回描边样式"
+    body = m.group(1)
+    assert "background: #fff" in body, body
+    assert "border-color: var(--btn-2nd-border)" in body, body
+    assert "color: var(--btn-2nd-text)" in body, body
+    # 显示态显式给了 disabled / hover / active 三条，禁用别再是「看起来能点」
+    assert "body.v3 .btn.ghost:hover:not(:disabled)" in seg
+    assert "body.v3 .btn.ghost:disabled" in seg
+
+    # ③ 小号按钮补了最小宽度与字重（视觉上成块，不是几个浅字）
+    assert "body.v3 .btn.sm {" in seg
+    sm = re.search(r"body\.v3 \.btn\.sm \{([^}]*)\}", seg).group(1)
+    assert "min-width:" in sm and "font-weight: 600" in sm, sm
+
+    # ④ 全选 / 全不选有描边与浅底（原来 .linkbtn 是蓝字无底无边）
+    assert re.search(r"body\.v3 \.ai-sheetlist-head \.linkbtn,\s*\n?body\.v3 \.objpick-head \.linkbtn \{", seg) or \
+           ("body.v3 .ai-sheetlist-head .linkbtn" in seg and "body.v3 .objpick-head .linkbtn" in seg)
+    lb = re.search(r"body\.v3 \.ai-sheetlist-head \.linkbtn,[^{]*\{([^}]*)\}", seg)
+    assert lb and "border: 1px solid var(--border-strong)" in lb.group(1), lb.group(1) if lb else ""
+    assert "background: var(--surface)" in lb.group(1)
+
+    # ⑤ 新按钮在 DOM 里仍是 ghost/linkbtn 类名（零改类名，样式层收口）
+    assert 'class="btn ghost sm" id="sbStop"' in batch
+    assert 'class="btn ghost sm" id="sbRun"' in batch
+    assert 'id="objPickAll"' in app and 'id="objPickNone"' in app
