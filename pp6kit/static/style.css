@@ -8152,3 +8152,296 @@ body.v3 .ai-edit textarea.ai-in[data-k="name"] {
   line-height: 1.35; white-space: pre-wrap; word-break: break-word;
 }
 body.v3 .ai-edit td select.ai-in[data-k="type"] { min-width: 92px; }
+
+/* ==========================================================================
+   v17 「用文件生成」入口精修（2026-12-17）
+   ─────────────────────────────────────────────────────────────────────────
+   问题（用户截图）：v4 段的 .file-tile 被压得偏挤——
+   · 图标块 32px 贴着 14px 粗体标题，间距只有 10px，读成「图标+字糊在一起」；
+   · 副标题 12px #5f6b81 过长且偏深，和主标题抢主次；
+   · 描边 #cdd5e1 偏硬，白底上像线框不像卡片；
+   · 副标题 16px 行高 + 标题 20px = 36px，图标 32px 没对齐。
+   做法：整块高 48px、图标 34px、间距 14px、描边提浅 + 轻阴影、
+   副标题降到 #8a94a6 并精简文案，整块做成「按 Enter 触发」的提示。
+   ========================================================================== */
+body.v3 #aiChatLaunch .file-tile {
+  gap: 14px;
+  height: 48px;
+  padding: 5px 16px 5px 6px;
+  border-color: #e2e8f0;
+  border-radius: 12px;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, .04);
+  transition: border-color .15s ease, background-color .15s ease, box-shadow .15s ease;
+}
+body.v3 #aiChatLaunch .file-tile:hover {
+  border-color: #8fb8ff;
+  background: #f7faff;
+  box-shadow: 0 0 0 3px #edf4ff;
+}
+body.v3 #aiChatLaunch .file-tile:active {
+  transform: translateY(1px);
+  background: #eef5ff;
+  box-shadow: none;
+}
+body.v3 #aiChatLaunch .ft-ic {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: #edf4ff;
+  color: #126efa;
+}
+body.v3 #aiChatLaunch .ft-ic .i { width: 19px; height: 19px; }
+body.v3 #aiChatLaunch .ft-tx { gap: 1px; }
+body.v3 #aiChatLaunch .ft-title { font-size: 14px; font-weight: 600; line-height: 20px; color: #1b2437; }
+body.v3 #aiChatLaunch .ft-sub { font-size: 12px; line-height: 16px; color: #8a94a6; }
+
+/* 右侧 Enter 提示：原句整套描边会把提示做成第三个框（抢主角），
+   改为贴右对齐的安静灰字，不加边框——它在右栏只是操作暗示 */
+body.v3 #aiChatHint1 {
+  color: #98a2b3;
+  font-size: 12px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+body.v3 #aiChatLaunch .file-tile[disabled] { cursor: progress; }
+
+/* 高度对齐：底部栏 .cf-l/.cf-r 都 align-items:center，48px 卡片与右侧按钮
+   （36px）保留各自高度即可垂直居中；这里只补「提示」的基线不顶边 */
+body.v3 #aiChatLaunch .ai-chat-foot { padding-top: 10px; padding-bottom: 10px; }
+
+/* ==========================================================================
+   v18 UI 设计规范 · 统一层（2026-12-17）
+   ─────────────────────────────────────────────────────────────────────────
+   规范文档：docs/ui_design_spec.md
+   做法：整段追加在本文件末尾（后写者赢），不改上面任何一层；删掉本段即回退。
+   层序：v3 基础 → v6 按钮体系 → v13 浅色侧栏 + 交互手感 → v16 字段表 → v17 文件入口 → v18。
+   范围（补齐前几层留下的缺口，不重造已有样式）：
+     A. 六态收口：统一 focus-visible、active 下压加 :disabled 限定、加载态、别再把控件写成 text
+     B. 可访问性：命中区下限、输入控件焦点环不被旧层压掉、跳过链接、减弱动效
+     C. 细节硬伤：输入框缺 border-style、链接对比度、顶栏分隔、AI 控件加载态
+     D. 窄屏补齐：v18 自带全部 @media 分支，1040 断点重申 --side-w: 72px
+   纪律：字号只用 12/14/16/20/24；不出现旧主色字面量（用 var(--accent)）；不碰 DOM 结构。
+   ========================================================================== */
+
+/* ============================================================
+   A. 六态收口
+   ============================================================ */
+
+/* A1. 统一「按下」反馈：只有可用的按钮才下压 1px，禁用态不位移 */
+body.v3 .btn:active:not(:disabled),
+body.v3 .linkbtn:active:not(:disabled),
+body.v3 .link:active:not(:disabled),
+body.v3 .chip-btn:active:not(:disabled) { transform: translateY(1px); }
+
+/* A2. 键盘焦点：全站一个样。偏移 2px 保证描边按钮的环不贴边 */
+body.v3 :is(button, a, input, select, textarea, [tabindex]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+/* 输入控件被旧层 `:focus { outline: none }` 压掉可见焦点 —— 键盘聚焦时补回来。
+   鼠标点击不触发（:focus-visible 只在键盘等场景命中），不改变现有观感。
+   注意：`.v3-form .fctl input`（0,3,1）> 普通 :is()（0,1,1），这里连同它一起提权。 */
+body.v3 :is(input, select, textarea):focus-visible,
+body.v3 .v3-form .fctl input:focus-visible,
+body.v3 .v3-form .fctl select:focus-visible,
+body.v3 .v3-form .fctl textarea:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* A3. 加载态：按钮 aria-busy / .is-loading 时保留主色、文字可见、锁交互 */
+body.v3 .btn[aria-busy="true"],
+body.v3 .btn.is-loading {
+  cursor: progress;
+  opacity: .82;
+  pointer-events: none;
+}
+body.v3 .btn[aria-busy="true"]::before,
+body.v3 .btn.is-loading::before {
+  content: "";
+  flex: none;
+  width: 12px; height: 12px;
+  border: 2px solid rgb(255 255 255 / .45);
+  border-top-color: #fff;
+  border-radius: 50%;
+  animation: v18-spin .7s linear infinite;
+}
+body.v3 .btn:not(.primary)[aria-busy="true"]::before,
+body.v3 .btn:not(.primary).is-loading::before {
+  border-color: var(--border-strong);
+  border-top-color: var(--accent);
+}
+@keyframes v18-spin { to { transform: rotate(360deg); } }
+
+/* A4. 禁用态：aria-disabled 的语义禁用也灰化（JS 禁用用 .disabled 属性生效，这里兜底） */
+body.v3 .btn[aria-disabled="true"],
+body.v3 .linkbtn[aria-disabled="true"],
+body.v3 .link[aria-disabled="true"] {
+  opacity: .55;
+  pointer-events: none;
+}
+
+/* A5. 选中态统一：结构化选项（不是动作、是「我选了哪个」）浅蓝底 + 主色边 */
+body.v3 .pc-obj.on,
+body.v3 .q-act-item.on,
+body.v3 .pt-src-tabs button.on,
+body.v3 .q-mode button.on {
+  background: var(--accent-soft);
+  border-color: var(--btn-primary, #126efa);
+  color: var(--btn-text, #0958d9);
+}
+
+/* ============================================================
+   B. 可访问性
+   ============================================================ */
+
+/* B1. 命中区：图标按钮与行内小按钮的下限（鼠标好点、键盘好按） */
+body.v3 .pl-modal-close { min-width: 28px; min-height: 28px; }
+body.v3 .rh-refresh { min-width: 28px; min-height: 28px; }
+body.v3 .q-saved-del {
+  min-width: 24px; min-height: 24px;
+  display: inline-grid; place-items: center;
+}
+body.v3 .link-btn,
+body.v3 .q-saved .link-btn {
+  padding: 4px 8px; border-radius: 6px;
+  min-height: 24px; display: inline-flex; align-items: center;
+  transition: background var(--v13-dur) var(--v13-ease), color var(--v13-dur) var(--v13-ease);
+}
+body.v3 .link-btn:hover { background: var(--danger-soft); color: var(--btn-danger); }
+
+/* B2. 文本按钮对比度：`.link-btn` 已经是红；普通 `.link` 在浅底上保持 6.2:1 的 #0958d9 */
+body.v3 .link,
+body.v3 .linkbtn { color: var(--btn-text, #0958d9); }
+
+/* B3. 跳过到主内容（键盘用户第一下 Tab 能看到） */
+body.v3 .skip-link {
+  position: absolute; left: -999px; top: 0; z-index: 99;
+  padding: 8px 12px; border-radius: 0 0 8px 0;
+  background: var(--accent); color: #fff; font-size: 12px;
+}
+body.v3 .skip-link:focus { left: 0; }
+
+/* B4. 减弱动效：全站过渡与下压位移关掉（v18 补齐剩余选择器） */
+@media (prefers-reduced-motion: reduce) {
+  body.v3 .btn,
+  body.v3 .link, body.v3 .linkbtn, body.v3 .link-btn,
+  body.v3 .chip-btn, body.v3 .v5a-chip,
+  body.v3 .iconbtn, body.v3 .rh-refresh, body.v3 .pl-modal-close,
+  body.v3 .q-saved-del, body.v3 .ex,
+  body.v3 .btn[aria-busy="true"]::before,
+  body.v3 .btn.is-loading::before { transition: none; animation-duration: .01ms; }
+  body.v3 .btn:active:not(:disabled),
+  body.v3 .linkbtn:active:not(:disabled),
+  body.v3 .link:active:not(:disabled),
+  body.v3 .chip-btn:active:not(:disabled) { transform: none; }
+}
+
+/* ============================================================
+   C. 细节硬伤
+   ============================================================ */
+
+/* C2. 顶栏与侧栏的顺序：AI 状态胶囊在很窄的窗口下不把标题挤没 */
+body.v3 .topbar .ctx { min-width: 0; }
+body.v3 .topbar .ctx-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* C3. 页签键盘焦点：下划线式页签的环与下方分隔线保持 2px 间距 */
+body.v3 .tab:focus-visible { outline-offset: -2px; }
+
+/* C4. 折叠卡片的摘要行也给键盘焦点一个底 */
+body.v3 summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+/* C5. `dialog` 弹窗打开时锁住底层滚动（背景不跟着滚） */
+body.v3:has(.pl-mask:not([hidden])) .workspace { overflow: hidden; }
+
+/* ============================================================
+   D. 窄屏：本层自带全部 @media 分支（token 块无条件覆盖了 --side-w，必须重申）
+   ============================================================ */
+@media (max-width: 1240px) {
+  body.v3 .home { grid-template-columns: minmax(0, 1fr) 286px; gap: 20px; }
+  body.v3 .r3 { grid-template-columns: minmax(0, 1fr) 300px; gap: 20px; }
+  body.v3 .review { grid-template-columns: minmax(0, 1fr) 320px; gap: 20px; }
+}
+
+@media (max-width: 1120px) {
+  body.v3 .home, body.v3 .review, body.v3 .r3 { grid-template-columns: minmax(0, 1fr); }
+  body.v3 .home-rail { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  body.v3 .r3 > .rail3 { display: contents; }
+  body.v3 #checkCard { order: -1; }
+  body.v3 .ex-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  body.v3 .v3-form { grid-template-columns: 104px minmax(0, 1fr); }
+  body.v3 .v3-form .help { grid-column: 2 / -1; padding-top: 0; }
+}
+
+@media (max-width: 1040px) {
+  body.v3 { --side-w: 72px; }
+  body.v3 .sidebar { padding: 16px 8px 12px; }
+  body.v3 .side-brand { justify-content: center; padding: 2px 0 18px; }
+  body.v3 .side-brand-text,
+  body.v3 .sidebar .mode-label,
+  body.v3 .side-label,
+  body.v3 .side-env span:last-child { display: none; }
+  body.v3 .sidebar .mode { justify-content: center; padding: 0; }
+  body.v3 .sidebar .mode.active::before { left: -8px; }
+  body.v3 .side-env { justify-content: center; padding: 8px 0 2px; }
+  body.v3 .topbar { padding: 0 20px; }
+  body.v3 .workspace { padding: 20px 20px 48px; }
+}
+
+@media (max-width: 900px) {
+  body.v3 .workspace { padding: 20px 18px 48px; }
+  body.v3 .topbar { padding: 0 18px; }
+  body.v3 .step > span { display: none; }
+  body.v3 .home-rail, body.v3 .ex-grid, body.v3 .form-2 { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (max-width: 720px) {
+  body.v3 .ctx-desc { display: none; }
+  body.v3 .stats { gap: 4px 14px; }
+  body.v3 .ex-grid { grid-template-columns: minmax(0, 1fr); }
+  body.v3 .home-rail { grid-template-columns: minmax(0, 1fr); }
+  body.v3 .composer { padding: 18px 16px 14px; }
+  body.v3 .excelbar { flex-direction: column; align-items: flex-start; }
+}
+
+/* ==========================================================================
+   v19 模块勾选可见性（2026-12-18）
+   ─────────────────────────────────────────────────────────────────────────
+   用户反馈「批量导出不能只选一部分模块」：
+     · 模块区顶部加一条常驻的「本次打包」摘要（选中了哪几个模块、各几项）
+     · 底部 .mods-foot 的已选提示恢复可见（原来是 hidden 属性被 v3 遗留）
+     · 页头 #btnPackTop 在部分勾选时直接把模块名写进按钮
+   自带 @media 断点；只用语义变量与 12/14 字号，不写旧主色字面量。
+   ========================================================================== */
+
+body.v3 #modList .mod-selbar {
+  display: flex; align-items: flex-start; gap: 8px;
+  margin: 4px 12px 8px; padding: 8px 10px;
+  border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface-2, #f7f8fa);
+  font-size: 12px; line-height: 1.6;
+}
+body.v3 #modList .mod-selbar-k {
+  flex: none; font-weight: 600; color: var(--text-2, #3d4452);
+  padding-top: 1px; white-space: nowrap;
+}
+body.v3 #modList .mod-selbar-v { min-width: 0; color: var(--text, #1f2430); word-break: break-word; }
+body.v3 #modList .mod-selbar.is-none { border-color: #f2c9a0; background: #fff7ed; }
+body.v3 #modList .mod-selbar.is-none .mod-selbar-v { color: #a0420b; font-weight: 600; }
+
+/* 底部提示：与摘要同一行时允许换行，不让 .mods-foot 在窄屏竖成一条 */
+body.v3 .mods-foot { flex-wrap: wrap; }
+body.v3 .mods-foot #barHint,
+body.v3 .mods-foot #packHint { font-size: 12px; }
+
+@media (max-width: 1120px) {
+  body.v3 #modList .mod-selbar { margin: 4px 8px 8px; padding: 8px; }
+}
+@media (max-width: 720px) {
+  body.v3 #modList .mod-selbar { flex-direction: column; gap: 2px; }
+}

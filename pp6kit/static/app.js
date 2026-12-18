@@ -138,6 +138,10 @@ const state = {
   flowMode: false,             // 新建流程配置 = 新建业务配置同一套 UI，导出时附带固定三步 XML
   entryMode: "",               // 第 1 步先选入口："ai" / "excel"；空=还在选择页
   picked: new Set(), imported: new Set(), aiData: null, aiFile: null,
+  // 模块勾选沿用：同一份 Excel 重新解析（拨关联开关 / 按勾选覆盖 / 引入字段）
+  // 时保留用户勾的模块，不静默还原成全选。parseFileKey 在 handleFile 里按文件
+  // 指纹更新；modPickedEmpty 记「用户主动全不选」这一有效状态。
+  parseFileKey: "", pickedFileKey: "", modPickedEmpty: false,
 
   // 对象级筛选（批量导出）：默认全选、从未动过不发 X-Objects；
   // 动过（含「全选」「全不选」）即 objPickTouched=true → 发头。
@@ -318,6 +322,10 @@ async function handleFile(file, { fromAi = false, quiet = false } = {}) {
   }
   state.restoredObjectScope = null;
   state.file = file;
+  // 换了文件 → 模块勾选回默认全选（不沿用上一份文件的勾选）。mark 用 文件名 +
+  // 尺寸 + 修改时间：示例与 AI 回填每次 new File 对象都不同，没法用对象身份比。
+  state.parseFileKey = `${file.name}:${file.size}:${(file.lastModified || 0)}:${state.flowMode ? "wf" : "imp"}`;
+  state.modPickedEmpty = false;
   setLoading(true);
   try {
     const buf = await file.arrayBuffer();
@@ -920,15 +928,33 @@ function renderAll() {
   state.imported = new Set();
   // 流程模块不再作为可导出模块出现：流程对象走「新建流程配置」的对象包，
   // 固定三步，不生成流程 XML。
-  state.picked = new Set(
-    (d.modules || []).filter((m) => m.count > 0 && m.code !== "workflow")
-      .map((m) => m.code)
-  );
+  //
+  // 沿用同一份 Excel 上一次的模块勾选（拨关联项目开关、按勾选覆盖、引入字段、
+  // 切流程/普通模式都经过这里）。以前无条件重置成全选：用户只勾了「列表」，
+  // 拨一下关联开关勾选就被冲掉，再点下载就是全套包——用户说的「不能只选一部分」
+  // 多半就是这一步被静默还原了。只在换文件（parseFileKey 变了）或上次无勾选时
+  // 才回落全选；「全不选」是有效状态，也要保留。
+  const filledCodes = (d.modules || []).filter((m) => m.count > 0 && m.code !== "workflow")
+    .map((m) => m.code);
+  const sameFile = !!state.parseFileKey && state.parseFileKey === state.pickedFileKey;
+  if (sameFile && state.picked && state.picked.size) {
+    state.picked = new Set(Array.from(state.picked).filter((c) => filledCodes.includes(c)));
+  } else if (sameFile && state.modPickedEmpty) {
+    state.picked = new Set();
+  } else {
+    state.picked = new Set(filledCodes);
+  }
+  state.pickedFileKey = state.parseFileKey;
   // 对象区默认全选、从未动过（不发 X-Objects，老行为逐字节不变）
   state.pickedObjects = new Set((d.objects || []).map((o) => o.code));
   state.objPickTouched = false;
   state.scopeReport = null;
-  state.scopeStale = true;
+  state.scopeStale = false;
+  // 模块级提示也走预检（/api/build/preflight 带 X-Modules）：勾掉「选择器」
+  // 「业务对象」等模块时，页面要立刻说明会降级/挂不上，不必等 zip 注释。
+  // 没动过对象时也照样拉一次（预检只读、不写文件）；在全选状态下没有
+  // moduleNotices，结果与不请求一致。
+  scheduleScopeCheck(0);
   renderModules();
   renderObjectPick();
 
@@ -1024,14 +1050,14 @@ function objPickChanged() {
    失败/超时**不阻断**，但必须可见地说明「预检未完成」（绝不静默当成没有悬空引用）。 */
 function scheduleScopeCheck(delay = 400) {
   if (state.scopeTimer) clearTimeout(state.scopeTimer);
-  if (state.objPickTouched) { renderScopeNotices(); }
+  renderScopeNotices();
   state.scopeTimer = setTimeout(() => { runScopeCheck(); }, delay);
 }
 
 async function runScopeCheck() {
   if (state.scopeTimer) { clearTimeout(state.scopeTimer); state.scopeTimer = null; }
   state.scopeStale = false;
-  if (!state.file || !state.data || !state.objPickTouched) { renderScopeNotices(); return; }
+  if (!state.file || !state.data) { renderScopeNotices(); return; }
   const seq = ++state.scopeSeq;
   try {
     const buf = await state.file.arrayBuffer();
@@ -1084,9 +1110,19 @@ function renderScopeNotices(report) {
       lines.push({ level: "warn", text: rep.scopeNote });
     }
   }
+  // 模块级筛选的提示（服务端 preflight 的 moduleNotices）：没勾「选择器」→
+  // 值来源会降级；没勾「业务对象」→ 表单/列表可能挂不上。以前勾掉模块后
+  // 要在 zip 注释里才看得到这些说明，页面上一条提示都没有。
+  if (rep && (rep.moduleNotices || []).length) {
+    (rep.moduleNotices || []).forEach((t) => lines.push({ level: "warn", text: t }));
+  }
   if (!lines.length) { box.innerHTML = ""; return; }
+  // 标题按内容来源给：只有模块级提示时别写「对象筛选提示」（用户没动对象）
+  const hasObj = state.objPickTouched && (n < total || (rep && rep.source === "zip"));
+  const hasMod = !!(rep && (rep.moduleNotices || []).length);
+  const title = hasObj && hasMod ? "筛选提示" : hasMod ? "模块筛选提示" : "对象筛选提示";
   box.innerHTML = `<div class="scope-notices">
-    <div class="scope-notices-title">对象筛选提示</div>
+    <div class="scope-notices-title">${title}</div>
     <ul>${lines.map((l) => `<li class="scope-line ${l.level}">${esc(l.text)}</li>`).join("")}</ul>
   </div>`;
 }
@@ -1118,24 +1154,41 @@ function updateBar() {
     summary.textContent =
       `${d.objects.length} 个对象 · ${d.forms.length} 个表单 · ${d.lists.length} 个列表 · ${d.datasets.length} 个数据集`;
   }
+  // 底部提示「已选 N 个对象 · M 个模块（模块名列表）」与导入路径提示。
+  // 两者在 index.html 里带着 hidden（v3 重做时从旧 actionbar 搬进 .mods-foot 留下的），
+  // 以前只写 textContent、从不解 hidden → 用户永远看不到「已选了哪些模块 / 只打包勾选的模块」。
   const hint = $("#barHint");
   if (hint) {
+    hint.hidden = false;
     hint.textContent = scopeErrors.length
       ? "存在错误，已禁用生成"
       : !state.pickedObjects.size
         ? "未选择对象或模块"
         : picked.length
-          ? `已选 ${state.pickedObjects.size} 个对象 · ${picked.length} 个模块；也可单独导出某一模块。`
+          ? `已选 ${picked.length} 个模块：${picked.map((m) => m.label).join(" / ")}；也可单独导出某一模块。`
           : "未选择模块";
   }
+  const packHint = $("#packHint");
+  if (packHint) packHint.hidden = false;
   btn.textContent = "下载导入包";
   // 页头那个下载按钮跟着勾选状态走：禁用态与提示文案保持一致
   const topBtn = $("#btnPackTop");
   if (topBtn) {
     topBtn.disabled = btn.disabled;
-    topBtn.title = picked.length === mods.length
-      ? "把全部模块打成一个导入包"
-      : `只打包勾选的 ${picked.length} 个模块`;
+    if (picked.length) {
+      // 页头按钮里直接写出本次导出哪几个模块（不悬停也看得见）；
+      // 全选时仍是一句「下载导入包」，只有部分勾选才换文案
+      topBtn.title = picked.length === mods.length
+        ? "把全部模块打成一个导入包"
+        : `只打包勾选的 ${picked.length} 个模块`;
+      const label = picked.length === mods.length
+        ? "下载导入包"
+        : `下载导入包（${picked.map((m) => m.label).join(" · ")}）`;
+      topBtn.innerHTML = `<svg class="i"><use href="#i-gen"/></svg>${esc(label)}`;
+    } else {
+      topBtn.title = "先勾选要导出的模块";
+      topBtn.innerHTML = `<svg class="i"><use href="#i-gen"/></svg>下载导入包`;
+    }
   }
   if (xmlBtn) {
     xmlBtn.hidden = !state.flowMode;
@@ -1874,7 +1927,13 @@ function renderModules() {
   // 有内容的模块逐行列出；空模块压成一条「无内容」，别让 0 项的行占满整屏
   const filled = mods.filter((m) => m.count > 0);
   const empty = mods.filter((m) => !m.count);
-  box.innerHTML = filled.map(rowHtml).join("")
+  const pickedCount = filled.filter((m) => state.picked.has(m.code)).length;
+  // 顶部「本次打包」条 + 各行 —— 一次 write 完毕
+  box.innerHTML = `<div class="mod-selbar ${pickedCount ? "" : "is-none"}" id="modSelBar">
+      <span class="mod-selbar-k">本次打包</span>
+      <span class="mod-selbar-v">${esc(modSelLine(filled, state.picked))}</span>
+    </div>`
+    + filled.map(rowHtml).join("")
     + (empty.length
       ? `<div class="mod-empty"><b>无内容</b><span>${empty.map((m) => esc(m.label)).join(" · ")}</span></div>`
       : "");
@@ -1883,7 +1942,14 @@ function renderModules() {
     cb.onchange = () => {
       if (cb.checked) state.picked.add(cb.dataset.mod);
       else state.picked.delete(cb.dataset.mod);
+      // 「全不选后同文件重解析」也要保留空集：picked 清空时把 modPickedEmpty 置位
+      state.modPickedEmpty = state.picked.size === 0;
+      paintModSelBar();               // 只刷「本次打包」那一条，不重绘整张模块表（保住点击焦点）
       updateBar();
+      // 模块勾选变了 → 重拉预检：没勾「选择器」/「业务对象」时立刻出提示
+      state.scopeReport = null;
+      state.scopeStale = true;
+      scheduleScopeCheck();
     };
   });
   // 整行可点：勾选框只有 14px，鼠标要瞄准；点标题/菜单/字段名都算勾选
@@ -1901,6 +1967,30 @@ function renderModules() {
       importOne(btn.dataset.mod, btn);
     };
   });
+}
+
+/* 模块勾选摘要的行文（「本次打包」条与底部提示共用一份，免得两处口径漂移）：
+   全选 → 「全部 4 个：业务对象 1 项 · 选择器 2 项 · 表单 3 项 · 列表 1 项」
+   部分 → 「1 个：列表 1 项」；空 → 「未勾选任何模块」 */
+function modSelLine(filled, picked) {
+  const got = filled.filter((m) => picked.has(m.code));
+  if (!got.length) return "未勾选任何模块";
+  const allOn = got.length === filled.length;
+  return `${allOn ? "全部 " : ""}${got.length} 个：${got.map((m) => `${m.label} ${m.count} 项`).join(" · ")}`;
+}
+
+/* 「本次打包」结构条：按当前 state.picked 重算文案并就地刷新。
+   抽成独立函数是为了勾选变化时只改这一条（renderModules 重绘会把焦点弄丢）。
+   modAll / modNone 也要调它 —— 否则全选/全不选后条上还显示旧选择。 */
+function paintModSelBar() {
+  const bar = $("#modSelBar");
+  if (!bar) return;
+  const filled = ((state.data && state.data.modules) || [])
+    .filter((m) => m.code !== "workflow" && m.count > 0);
+  const n = filled.filter((m) => state.picked.has(m.code)).length;
+  bar.classList.toggle("is-none", n === 0);
+  const v = bar.querySelector(".mod-selbar-v");
+  if (v) v.textContent = modSelLine(filled, state.picked);
 }
 
 const MOD_LABEL = {};
@@ -2351,6 +2441,19 @@ async function buildZip(codes, trigger) {
   const btn = trigger || $("#btnPack") || $("#btnBuild");
   const label = btn ? btn.textContent : "";
   if (btn) { btn.disabled = true; btn.textContent = "正在生成…"; }
+  // 本次导出哪几个模块：写进底部导入路径提示（出问题回看截图/记录能分辨），
+  // 失败时由 catch 还原成默认文案，不残留上一轮的「本次导出」
+  const packHintEl = $("#packHint");
+  const packHintDefault = packHintEl ? packHintEl.textContent : "";
+  const pickedNow = ((state.data && state.data.modules) || [])
+    .filter((m) => list.includes(m.code) && m.count > 0 && m.code !== "workflow");
+  const filledNow = ((state.data && state.data.modules) || [])
+    .filter((m) => m.count > 0 && m.code !== "workflow");
+  if (packHintEl && pickedNow.length) {
+    packHintEl.textContent = pickedNow.length === filledNow.length
+      ? `本次导出：全部 ${pickedNow.length} 个模块 → 系统管理 › 发布管理 › 导入同步包`
+      : `本次导出：${pickedNow.map((m) => m.label).join(" / ")}（${pickedNow.length} 个模块）→ 系统管理 › 发布管理 › 导入同步包`;
+  }
   setZipPhase("build", "busy");
   /* 门禁 10：勾选变化后旧 preflight 结果立即失效；点「下载导入包」前若结果
      还没拿到（debounce 未到点 / 在途），先就地强制拉一次，别让面板停在
@@ -2423,6 +2526,7 @@ async function buildZip(codes, trigger) {
   } finally {
     btn.disabled = false;
     btn.textContent = label;
+    if (packHintEl && packHintDefault) packHintEl.textContent = packHintDefault;
     updateBar();
   }
 }
@@ -4938,12 +5042,19 @@ function bind() {
   bindProjectSnapshotModal();
 
   $("#modAll").onclick = () => {
-    state.picked = new Set((state.data.modules || []).filter((m) => m.count > 0).map((m) => m.code));
+    // 与模块列表/摘要条同口径：排除已下线的 workflow（它没有勾选框，进来只会把
+    // 「本次打包 N 项」算多）——只收有内容、可勾选的模块
+    state.picked = new Set((state.data.modules || [])
+      .filter((m) => m.count > 0 && m.code !== "workflow").map((m) => m.code));
+    state.modPickedEmpty = false;
     renderModules(); updateBar();
+    state.scopeReport = null; state.scopeStale = true; scheduleScopeCheck();
   };
   $("#modNone").onclick = () => {
     state.picked = new Set();
+    state.modPickedEmpty = true;
     renderModules(); updateBar();
+    state.scopeReport = null; state.scopeStale = true; scheduleScopeCheck();
   };
 
   $("#btnDemo").onclick = loadDemo;
@@ -5034,9 +5145,87 @@ window.PP6TaskBridge = {restore: async (record, file) => {
   Object.entries(link.objects||{}).forEach(([code,value])=>{if ('linked' in value) state.plLinked[code]=value.linked;state.plAlign[code]=value.align||{};if (Array.isArray(value.add) && value.add.length) state.plAdd[code]=value.add.slice();});
   state.plTargetKind=link.target?'other':'project';state.plTarget=link.target||null;
   state.buildReport=null;state.packageMode='predict';
+  // 历史记录里的 X-Modules 才是当时导出的模块：存成「历史恢复」的独立
+  // 解析指纹，并从存档值起算，这样 renderAll 里的沿用逻辑不会拿上一次的
+  // 勾选（或默认全选）顶替它
+  state.parseFileKey = 'hist:' + (record.id || '') + ':' + (state.flowMode ? 'wf' : 'imp');
+  state.picked = new Set(headers['X-Modules'] ? JSON.parse(headers['X-Modules'])
+    : (data.modules||[]).filter(m=>m.count&&m.code!=='workflow').map(m=>m.code));
+  state.modPickedEmpty = state.picked.size === 0;
   renderAll();
-  state.picked = new Set(headers['X-Modules'] ? JSON.parse(headers['X-Modules']) : (data.modules||[]).filter(m=>m.count&&m.code!=='workflow').map(m=>m.code));
   if (window.Relations?.restore) Relations.restore('parse', JSON.parse(headers['X-Relations']||'{}').decisions||{});
   renderModules();updateBar();goStep(3);
   toast('已恢复输入与出包设置；环境请核对历史记录，旧记录缺失参数采用协议默认值。',9000);
 }};
+
+/* ---------------- 页签与分段控件的可访问性（v18） ----------------
+ * 目标：
+ *   1) role=tab 的页签同步 aria-selected，仅当前页签 tabindex=0（roving tabindex）；
+ *   2) ←/→/Home/End 在页签之间移动焦点并激活（WAI-ARIA tabs 模式）；
+ *   3) 由 MutationObserver 驱动，不改任何渲染函数，对动态重绘的面板天然生效。
+ */
+(function a11yTabs() {
+  // node 探针（最小 DOM stub）没有 MutationObserver —— 不是浏览器环境就不挂
+  if (typeof MutationObserver === 'undefined' || typeof document === 'undefined') return;
+  const SELECTORS = ['#tabs .tab', '#patchEditTabs .tab', '.set-tabs .set-tab', '#qActTabs [role="tab"]'];
+
+  function paint(bar) {
+    const tabs = bar.querySelectorAll('[role="tab"]');
+    const active = bar.querySelector('[role="tab"].active, [role="tab"].on');
+    tabs.forEach((t) => {
+      const on = t === active;
+      t.setAttribute('aria-selected', on ? 'true' : 'false');
+      t.setAttribute('tabindex', on ? '0' : '-1');
+    });
+  }
+
+  function paintAll() {
+    SELECTORS.forEach((sel) => {
+      const first = document.querySelector(sel);
+      if (first && first.parentElement) paint(first.parentElement);
+    });
+  }
+
+  document.addEventListener('keydown', (e) => {
+    const cur = e.target.closest ? e.target.closest('[role="tab"]') : null;
+    if (!cur) return;
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+    const bar = cur.parentElement;
+    const tabs = Array.from(bar.querySelectorAll('[role="tab"]')).filter((t) => t.offsetParent !== null);
+    if (!tabs.length) return;
+    let i = tabs.indexOf(cur);
+    if (i < 0) return;
+    if (e.key === 'ArrowLeft') i = (i - 1 + tabs.length) % tabs.length;
+    else if (e.key === 'ArrowRight') i = (i + 1) % tabs.length;
+    else if (e.key === 'Home') i = 0;
+    else if (e.key === 'End') i = tabs.length - 1;
+    e.preventDefault();
+    const next = tabs[i];
+    if (next) next.focus();
+  });
+
+  const obs = new MutationObserver((mutations) => {
+    let need = false;
+    for (const m of mutations) {
+      if (m.type === 'attributes' && m.attributeName === 'class') {
+        const el = m.target;
+        if (el && el.matches && el.matches('[role="tab"]')) need = true;
+      } else if (m.type === 'childList') {
+        for (const n of m.addedNodes) {
+          if (n.nodeType === 1 && (n.matches?.('[role="tab"]') || n.querySelector?.('[role="tab"]'))) need = true;
+        }
+      }
+    }
+    if (need) paintAll();
+  });
+  const start = () => {
+    if (!document.body) return;
+    paintAll();
+    obs.observe(document.body, {
+      subtree: true, childList: true,
+      attributes: true, attributeFilter: ['class'],
+    });
+  };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
+  else start();
+})();

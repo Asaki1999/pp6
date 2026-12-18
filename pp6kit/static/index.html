@@ -8,6 +8,7 @@
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body class="v3">
+<a class="skip-link" href="#workspace">跳过导航，直达主内容</a>
 
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
   <symbol id="i-gen" viewBox="0 0 24 24"><path d="M12 3v11m0 0 4-4m-4 4-4-4"/><path d="M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></symbol>
@@ -108,14 +109,14 @@
       </div>
     </header>
 
-    <div class="workspace" id="workspace">
+    <div class="workspace" id="workspace" tabindex="-1">
 
 <main id="mode-settings" hidden>
   <div class="set-wrap">
-    <aside class="set-nav set-tabs" aria-label="设置分区">
-      <button class="set-tab active" data-set="llm">大模型</button>
-      <button class="set-tab" data-set="db">数据库连接</button>
-      <button class="set-tab" data-set="about">关于<span class="ai-dot up" id="tabUpdateDot" hidden></span></button>
+    <aside class="set-nav set-tabs" aria-label="设置分区" role="tablist">
+      <button role="tab" class="set-tab active" data-set="llm">大模型</button>
+      <button role="tab" class="set-tab" data-set="db">数据库连接</button>
+      <button role="tab" class="set-tab" data-set="about">关于<span class="ai-dot up" id="tabUpdateDot" hidden></span></button>
     </aside>
 
     <section class="set-main">
@@ -367,7 +368,7 @@
                     <button type="button" class="btn file-tile" id="btnPickSheet"
                             title="支持 Excel（.xlsx / .xlsm）、文字版 PDF、Word（.docx）；也可把文件直接拖进这个输入框">
                       <span class="ft-ic"><svg class="i"><use href="#i-sheet"/></svg></span>
-                      <span class="ft-tx"><b class="ft-title">用文件生成</b><span class="ft-sub">Excel / PDF / Word，自动识别字段</span></span>
+                      <span class="ft-tx"><b class="ft-title">用文件生成</b><span class="ft-sub">Excel / PDF / Word 自动识别</span></span>
                     </button>
                   </div>
                   <div class="cf-r">
@@ -589,14 +590,14 @@
     <div class="r3">
       <div class="stack">
         <div class="card tabs-card" id="tabsCard">
-          <nav class="tabs" id="tabs" aria-label="核对内容">
-            <button class="tab active" data-panel="mods">导出模块</button>
-            <button class="tab" data-panel="objects">业务对象</button>
-            <button class="tab" data-panel="forms">表单预览</button>
-            <button class="tab" data-panel="lists">列表 / 数据集</button>
-            <button class="tab" data-panel="link">关联 <span class="badge" id="relBadge">0</span></button>
-            <button class="tab" data-panel="check">校验 <span class="badge" id="issueBadge">0</span></button>
-            <button class="tab" data-panel="package">同步包结构</button>
+          <nav class="tabs" id="tabs" aria-label="核对内容" role="tablist">
+            <button role="tab" class="tab active" data-panel="mods">导出模块</button>
+            <button role="tab" class="tab" data-panel="objects">业务对象</button>
+            <button role="tab" class="tab" data-panel="forms">表单预览</button>
+            <button role="tab" class="tab" data-panel="lists">列表 / 数据集</button>
+            <button role="tab" class="tab" data-panel="link">关联 <span class="badge" id="relBadge">0</span></button>
+            <button role="tab" class="tab" data-panel="check">校验 <span class="badge" id="issueBadge">0</span></button>
+            <button role="tab" class="tab" data-panel="package">同步包结构</button>
           </nav>
 
           <div class="panel" data-panel="mods">
@@ -605,8 +606,8 @@
             <div class="mods" id="modList"></div>
             <div class="mods-foot">
               <span class="hint" id="barSummary"></span>
-              <span class="hint" id="barHint" hidden></span>
-              <span class="hint" id="packHint" hidden>导入：系统管理 › 发布管理 › 导入同步包</span>
+              <span class="hint" id="barHint"></span>
+              <span class="hint" id="packHint">导入：系统管理 › 发布管理 › 导入同步包</span>
               <span class="grow"></span>
               <button class="linkbtn" id="modAll">全选</button>
               <button class="linkbtn" id="modNone">全不选</button>
@@ -776,9 +777,9 @@
             <div class="sub">只改名称或加字段，不删除、不改类型；编码与已有字段重复时只应用「名称」。</div>
           </div>
         </div>
-        <nav class="tabs" id="patchEditTabs" aria-label="修改方式">
-          <button class="tab active" data-tab="rename">已有字段改名 <span class="badge" id="patchRenameBadge">0</span></button>
-          <button class="tab" data-tab="add">新增字段</button>
+        <nav class="tabs" id="patchEditTabs" aria-label="修改方式" role="tablist">
+          <button role="tab" class="tab active" data-tab="rename">已有字段改名 <span class="badge" id="patchRenameBadge">0</span></button>
+          <button role="tab" class="tab" data-tab="add">新增字段</button>
         </nav>
 
         <div class="panel" id="patchExistingCard" data-ptab="rename" hidden>
@@ -1104,7 +1105,7 @@
         <h3 id="psTitle">导入业务对象 zip</h3>
         <div class="sub" id="psSub">关联项目需要「项目」对象的字段定义</div>
       </div>
-      <button class="pl-modal-close" id="psClose" title="关闭（Esc）">×</button>
+      <button class="pl-modal-close" id="psClose" title="关闭（Esc）" aria-label="关闭">×</button>
     </div>
     <div class="pl-modal-body">
       <p class="ps-lead" id="psLead1">未配置数据库连接，无法读取系统中「项目」对象的字段。</p>
@@ -1128,7 +1129,7 @@
         <h3 id="pcTitle">克隆现有对象</h3>
         <div class="sub" id="pcSub">选择 zip 里的对象，起个新名字；字段会原样复制到新对象。</div>
       </div>
-      <button class="pl-modal-close" id="pcClose" title="关闭（Esc）">×</button>
+      <button class="pl-modal-close" id="pcClose" title="关闭（Esc）" aria-label="关闭">×</button>
     </div>
     <div class="pl-modal-body">
       <div class="pc-objects" id="pcObjects"></div>
@@ -1159,7 +1160,7 @@
         <h3 id="ptTitle">移植字段</h3>
         <div class="sub" id="ptSub"></div>
       </div>
-      <button class="pl-modal-close" id="ptClose" title="关闭（Esc）">×</button>
+      <button class="pl-modal-close" id="ptClose" title="关闭（Esc）" aria-label="关闭">×</button>
     </div>
     <div class="pl-modal-body pt-body" id="ptBody"></div>
     <div class="pl-modal-foot">
@@ -1184,7 +1185,7 @@
         <h3 id="plAddTitle">从「合同」引入字段到「采购申请」</h3>
         <div class="sub" id="plAddSub"></div>
       </div>
-      <button class="pl-modal-close" id="plAddClose" title="关闭（Esc）">×</button>
+      <button class="pl-modal-close" id="plAddClose" title="关闭（Esc）" aria-label="关闭">×</button>
     </div>
     <div class="pl-modal-body" id="plAddBody"></div>
     <div class="pl-modal-foot">
@@ -1207,7 +1208,7 @@
         <h3 id="plModalTitle">以下字段与「项目」定义相近，是否覆盖？</h3>
         <div class="sub pl-step2">第 2 步 / 共 3 步 · 确认相近字段</div>
       </div>
-      <button class="pl-modal-close" id="plModalClose" title="关闭（Esc）">×</button>
+      <button class="pl-modal-close" id="plModalClose" title="关闭（Esc）" aria-label="关闭">×</button>
     </div>
     <div class="pl-modal-body" id="plModalBody"></div>
     <div class="pl-modal-foot">

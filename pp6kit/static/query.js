@@ -838,7 +838,7 @@ function paintSaved() {
   list.innerHTML = (Q.saved || []).map((h, i) =>
     `<span class="q-saved-item" data-i="${i}" title="${qEsc(h.ts + " · " + h.question)}">` +
     `<button type="button" class="q-hist-item">${qEsc(shortQ(h.question))}</button>` +
-    `<button type="button" class="q-saved-del" data-del="${i}" title="删除这条常用">×</button></span>`
+    `<button type="button" class="q-saved-del" data-del="${i}" title="删除这条常用" aria-label="删除这条常用">×</button></span>`
   ).join("");
   list.querySelectorAll("[data-i] .q-hist-item").forEach((btn) => {
     btn.onclick = () => {

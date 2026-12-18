@@ -907,7 +907,8 @@ def build_preflight(data: bytes, relations_header: str | None = None,
                     object_scope: str = "all",
                     projlink_header: str | None = None,
                     workflow_all: bool = False,
-                    objects_header: str | None = None) -> dict:
+                    objects_header: str | None = None,
+                    codes: list[str] | None = None) -> dict:
     """出包前预检（护栏 B 的**主通道**）：只算不出包，JSON 返回。
 
     为什么必须有这条通道：护栏 B 的提示如果只走 ``res.notices`` → zip comment，
@@ -917,10 +918,32 @@ def build_preflight(data: bytes, relations_header: str | None = None,
     **刻意不跑 validate()**：护栏 C 的 n/m 由前端用 ``issues[].boCode`` 自己算
     （零额外请求），这里只做「悬空扫描 + resolve 比对」这一件轻活。
     不写文件、不出包、不落 history；400 与 /api/build 同口径。
+
+    codes：X-Modules（用户勾的模块）。只为把「按模块导时才会出现的提示」算进去
+    （例如没勾「选择器」→ 值来源控件会降级、列表/表单的依赖缺失），
+    结果放在 ``moduleNotices`` 里，与对象级 ``notices`` 分开——
+    对象那次筛选（悬空引用）的口径不受影响。
     """
     got = _load_and_align(data, relations_header, object_scope,
                           projlink_header, workflow_all)
     rep = _scope_report(got["proj"], _parse_objects_header(objects_header))
+    module_notices: list[str] = []
+    if codes is not None:
+        mod_codes = [c for c in dict.fromkeys(codes) if c in mod_def.BY_CODE]
+        for c in mod_codes:
+            if c == "workflow":
+                module_notices.append("流程不再单独导出：请到「流程模式」导出流程对象包；本工具不生成流程 XML")
+        if mod_codes:
+            if "value" not in mod_codes:
+                module_notices.append(
+                    "没勾选「选择器」模块：本次包里不含任何值来源"
+                    "（data_template 下只有列表 / 数据集 / 筛选器），"
+                    "编辑态里挂值来源的控件会降级为对象选择器")
+            if "bo" not in mod_codes and any(
+                    m in mod_codes for m in ("form", "list", "dataset", "value")):
+                module_notices.append(
+                    "没勾选「业务对象」模块：本次包里不含 bo/ 建表 XML；"
+                    "导入前请确认系统里已有对应业务对象与字段，否则表单/列表可能挂不上")
     return {
         "ok": True,
         "selected": rep["selected"],
@@ -929,6 +952,7 @@ def build_preflight(data: bytes, relations_header: str | None = None,
         "filterLine": rep["filterLine"],
         "dangling": rep["dangling"],
         "notices": rep["notices"],
+        "moduleNotices": module_notices,
         "canBuild": rep["canBuild"],
     }
 
@@ -1097,6 +1121,14 @@ def build_zip(data: bytes, codes: list[str] | None = None,
                     if bo is not None and bo.flow_driven:
                         mark = "  (流程模式)"
                 lines.append(f"       · {a.kind} {a.key}{mark}")
+        # 用户 2026-12-18：「批量导出不能只选一部分模块」——只勾了「列表」时，
+        # 不写清「本次只导了哪几个」的话，再看「怎么导入」里列的 bo/ form/
+        # data_template/ 示例目录、以及「读取概况」里的全量数字，会以为带上了全套。
+        # 只在**部分勾选**时加这一行；全选时 zip 保持与旧版逐字节一致。
+        if codes and res.codes and set(res.codes) != {m.code for m in mod_def.MODULES}:
+            sel_labels = "、".join(mod_def.label(c) for c in res.codes)
+            all_n = sum(1 for m in mod_def.MODULES if m.zipped)
+            lines.insert(6, f"本次只导出：{sel_labels}（共 {len(res.codes)} / {all_n} 个模块，其余未勾选）")
         if any(d.module == "workflow" for d in res.deliverables):
             lines.append("")
             lines.append("  ⚠ 流程固定为 开始 → 审核 → 通过；本工具不再生成流程 XML。")
@@ -4777,7 +4809,8 @@ class Handler(BaseHTTPRequestHandler):
                     _object_scope(self.headers),
                     _projlink_header(self.headers),
                     _workflow_all(self.headers),
-                    _objects_header(self.headers)))
+                    _objects_header(self.headers),
+                    _codes(self.headers)))
             elif self.path == "/api/build":
                 environment = environments.snapshot(self.headers.get("X-Environment-Id"))
                 source = self._body()

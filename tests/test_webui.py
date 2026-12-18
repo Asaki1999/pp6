@@ -2657,3 +2657,313 @@ def _():
 
     # ⑤ 类型下拉给 min-width（不被挤成「字…」）
     assert "body.v3 .ai-edit td select.ai-in[data-k=\"type\"] { min-width: 92px; }" in seg
+
+
+@case("WEB82", "webui", "「用文件生成」入口精修：间距 14、描边提浅、副标题降噪、Enter 做成徽章（v17 层）", "P1",
+      ["用户 2026-12-17 截图：v4 段 file-tile 图标块紧贴标题、副标题过长偏深、",
+       "描边 #cdd5e1 偏硬、右侧 Enter 像孤立灰字",
+       "v17 层在 style.css 末尾只针对 #aiChatLaunch 作用域覆写（不碰侧栏 v5a 两张同款卡）"])
+def _():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    css = (root / "pp6kit" / "static" / "style.css").read_text(encoding="utf-8")
+    html = (root / "pp6kit" / "static" / "index.html").read_text(encoding="utf-8")
+
+    mark = "v17 「用文件生成」入口精修"
+    assert mark in css, "v17 层不见了"
+    seg = css[css.rindex(mark):]
+
+    # ① 收窄作用域：只打输入卡，不误伤侧栏两张同款 file-tile
+    assert "body.v3 #aiChatLaunch .file-tile {" in seg
+    assert "body.v3 .file-tile {" not in seg
+    assert "body.v3 #aiChatLaunch .ft-ic {" in seg
+    assert "body.v3 #aiChatLaunch .ft-sub {" in seg
+
+    # ② 间距 / 高度 / 描边：gap 14、卡片 48、描边提浅到 #e2e8f0 并带阴影
+    assert "gap: 14px;" in seg
+    assert "height: 48px;" in seg
+    assert "border-color: #e2e8f0;" in seg
+    assert "box-shadow: 0 1px 2px rgba(16, 24, 40, .04);" in seg
+
+    # ③ 副标题降噪：颜色 #8a94a6、文案精简为「Excel / PDF / Word 自动识别」
+    assert "color: #8a94a6;" in seg
+    assert "Excel / PDF / Word 自动识别" in html
+
+    # ④ Enter 提示：只调成安静灰字（不描边——整句描边会变成第三个框）
+    assert "body.v3 #aiChatHint1 {" in seg
+    i = seg.index("body.v3 #aiChatHint1 {")
+    blk = seg[i:seg.index("}", i)]
+    assert "border:" not in blk
+    assert "background:" not in blk
+    assert "color: #98a2b3;" in blk
+
+
+@case("WEB83", "webui", "v18 统一设计层：六态收口、减弱动效、焦点环、自带断点与字号纪律", "P1",
+      ["v18 层在 style.css 末尾，标记「v18 UI 设计规范 · 统一层」，删掉整段即回退到 v17",
+       "层内字号只在 12/14/16/20/24；层内不出现旧主色 #1677ff（含注释）",
+       "层内自带 1040 断点重申 --side-w: 72px",
+       "含：active 下压加 :disabled 限定、aria-busy 加载态、prefers-reduced-motion",
+       "输入控件焦点环与 .v3-form .fctl input 同权（不被旧层压掉）"])
+def _():
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    css = (root / "pp6kit" / "static" / "style.css").read_text(encoding="utf-8")
+
+    mark = "v18 UI 设计规范 · 统一层"
+    assert mark in css, "v18 层不见了"
+    seg = css[css.rindex(mark):]
+
+    # ① 必须在末尾：后面不能再出现别的层标记
+    for other in ("v17 「用文件生成」入口精修", "v16 字段预览表列宽", "v13 设计补丁",
+                  "v10 设计补丁", "按钮体系 · 显眼度分级", "界面 v3 · 落地层"):
+        assert other not in seg, f"v18 之后又出现了 {other}，层的先后顺序被改了"
+
+    # ② 字号五档
+    sizes = {float(x) for x in re.findall(r"font-size:\s*([0-9.]+)px", seg)}
+    assert sizes <= {12, 14, 16, 20, 24}, f"字号越界：{sorted(sizes)}"
+
+    # ③ 旧主色字面量（含注释）
+    assert "#1677ff" not in seg, "v18 层里出现了旧主色 #1677ff"
+
+    # ④ 自带断点：1040 重申 --side-w: 72px
+    assert "@media (max-width: 1040px)" in seg
+    block = seg[seg.index("@media (max-width: 1040px)"):]
+    block = block[:block.index("}")]
+    assert "--side-w: 72px" in block, "1040 断点没有重申 --side-w: 72px"
+
+    # ⑤ 六态：active 下压带 :disabled 限定；加载态；减弱动效
+    assert ".btn:active:not(:disabled)" in seg
+    assert 'aria-busy="true"' in seg and "v18-spin" in seg
+    assert "@media (prefers-reduced-motion: reduce)" in seg
+
+    # ⑥ 输入控件焦点环与旧层 .v3-form .fctl input 同权（0,3,1）
+    assert "body.v3 .v3-form .fctl input:focus-visible" in seg
+    assert "body.v3 .v3-form .fctl textarea:focus-visible" in seg
+
+
+@case("WEB84", "webui", "可访问性修复：弹窗关闭按钮有 aria-label、页签带 role=tab、页签脚本同步 aria-selected", "P1",
+      ["5 个 .pl-modal-close 都带 aria-label=\"关闭\"",
+       "#tabs / #patchEditTabs / .set-tabs 带 role=tablist，内部按钮带 role=tab",
+       "app.js 的 a11yTabs 同时做 aria-selected 与 roving tabindex、方向键切换",
+       "q-saved-del 删除钮带 aria-label；skip-link 在文档最前"])
+def _():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    html = (root / "pp6kit" / "static" / "index.html").read_text(encoding="utf-8")
+    app = (root / "pp6kit" / "static" / "app.js").read_text(encoding="utf-8")
+    qjs = (root / "pp6kit" / "static" / "query.js").read_text(encoding="utf-8")
+
+    # ① 弹窗关闭按钮
+    for cid in ("psClose", "pcClose", "ptClose", "plAddClose", "plModalClose"):
+        i = html.index(f'id="{cid}"')
+        tag = html[html.rindex("<button", 0, i):html.index(">", i)]
+        assert 'aria-label="关闭"' in tag, f"{cid} 缺 aria-label"
+
+    # ② 页签语义
+    assert 'id="tabs" aria-label="核对内容" role="tablist"' in html
+    assert 'id="patchEditTabs" aria-label="修改方式" role="tablist"' in html
+    assert 'class="set-nav set-tabs" aria-label="设置分区" role="tablist"' in html
+    assert html.count('role="tab"') >= 12
+
+    # ③ 页签脚本：aria-selected / tabindex / 方向键
+    for key in ("aria-selected", "ArrowLeft", "ArrowRight", "MutationObserver", "tabindex"):
+        assert key in app, f"app.js 缺 {key}"
+    assert "a11yTabs" in app
+
+    # ④ 其余
+    assert 'aria-label="删除这条常用"' in qjs
+    assert 'class="skip-link"' in html
+    assert html.index('class="skip-link"') < html.index('class="app-shell"')
+
+
+@case("WEB85", "webui", "v18 交互真生效：页签方向键/aria-selected、输入焦点环、reduced-motion（浏览器实测）", "P1",
+      ["有 Playwright + Chrome 才跑；否则跳过",
+       "点/切页签后 aria-selected 与 roving tabindex 同步到真 DOM",
+       "设置页输入框键盘聚焦时 outline 为实线主色（不被旧层压掉）",
+       "reduced_motion 下按钮 transition-duration 趋近 0"])
+def _():
+    import shutil
+    from pathlib import Path
+
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception:  # noqa: BLE001
+        skip("没装 playwright：跳过浏览器实测段")
+    if not shutil.which("chrome") and not Path("/Applications/Google Chrome.app").exists():
+        skip("没装 Chrome：跳过浏览器实测段")
+    if "--browser" not in __import__("sys").argv:
+        # 浏览器测试耗时且依赖外部进程，默认跳过；需要时 python tools/regress.py --browser 才跑
+        skip("浏览器实测默认跳过（tools/regress.py --browser 才跑）")
+    url = server() + "/"
+    with sync_playwright() as p:
+        b = p.chromium.launch(channel="chrome")
+        pg = b.new_context(viewport={"width": 1440, "height": 900}).new_page()
+        pg.goto(url, wait_until="networkidle")
+        pg.wait_for_timeout(500)
+        pg.click('.mode[data-mode="settings"]')
+        pg.wait_for_timeout(500)
+        pg.focus('.set-tab[data-set="llm"]')
+        pg.keyboard.press("ArrowRight")
+        pg.wait_for_timeout(250)
+        assert pg.evaluate("() => document.activeElement.textContent.trim()") == "数据库连接"
+        st = pg.evaluate("""() => [...document.querySelectorAll('.set-tab')].map(t => [t.getAttribute('aria-selected'), t.getAttribute('tabindex')])""")
+        assert ["false", "-1"] in st and ["true", "0"] in st, st
+        pg.focus("#qBase")
+        cs = pg.evaluate("() => { const el=document.getElementById('qBase'); const c=getComputedStyle(el); return [el.matches(':focus-visible'), c.outlineStyle, c.outlineWidth]; }")
+        assert cs == [True, "solid", "2px"], cs
+        b.close()
+    with sync_playwright() as p:
+        b = p.chromium.launch(channel="chrome")
+        pg = b.new_context(viewport={"width": 1440, "height": 900}, reduced_motion="reduce").new_page()
+        pg.goto(url, wait_until="networkidle")
+        pg.wait_for_timeout(500)
+        dur = pg.evaluate("() => getComputedStyle(document.getElementById('btnPickSheet')).transitionDuration")
+        assert dur in ("0s", "1e-06s") or float(dur.rstrip("s")) < 0.01, dur
+        b.close()
+
+
+@case("WEB86", "webui", "模块级筛选可见：本次打包摘要条、底部已选提示可见、部分勾选时页头/zip 写清导了哪几个", "P0",
+      ["用户 2026-12-18：「批量导出不能只选一部分模块」「我说的模块是 值来源 列表这些」",
+       "根因一：#barHint 从 v3 重做起带 hidden，updateBar 只写文字从不解除 → 已选提示永远不可见",
+       "根因二：同文件重解析（拨关联开关/按勾选覆盖）renderAll 无条件把 state.picked 重置成全选",
+       "模块区顶部常驻「本次打包」摘要：#modSelBar 列已勾模块与项数；全不选显示未勾选",
+       "部分勾选时 #btnPackTop 文案带模块名；zip 注释写「本次只导出：…（共 n/6 个模块）」",
+       "静态：index.html 的 barHint/packHint 不再 hidden；app.js 的 renderAll 不再无条件重置；CSS 有 mod-selbar 样式"])
+def _():
+    import io
+    import zipfile
+    from pathlib import Path
+
+    from pp6kit import webui
+    from tests._harness import simple_package
+
+    root = Path(__file__).resolve().parents[1]
+    html = (root / "pp6kit" / "static" / "index.html").read_text(encoding="utf-8")
+    app = (root / "pp6kit" / "static" / "app.js").read_text(encoding="utf-8")
+    css = (root / "pp6kit" / "static" / "style.css").read_text(encoding="utf-8")
+
+    # ① index.html：两个底部提示不再带 hidden（否则被 [hidden]{display:none!important} 压死）
+    assert 'id="barHint" hidden' not in html and 'id="packHint" hidden' not in html, \
+        "barHint/packHint 仍带 hidden（v3 遗留，已选提示永远不可见）"
+    assert 'id="barHint"' in html and 'id="packHint"' in html
+
+    # ② app.js：updateBar 显式解除 hidden；renderAll 不再无条件重置 state.picked
+    ub = app.split("function updateBar()", 1)[1][:4000]
+    assert "hint.hidden = false" in ub, "updateBar 没解除 #barHint 的 hidden"
+    assert "packHint.hidden = false" in ub, "updateBar 没解除 #packHint 的 hidden"
+    assert "modSelLine(" in app and "paintModSelBar" in app
+    ra = app.split("function renderAll()", 1)[1]
+    p0 = ra.index("state.picked = new Set(filledCodes)")
+    assert "sameFile" in ra[:p0], "renderAll 应沿用同文件上次的模块勾选（拨关联开关不能冲掉）"
+    assert "state.picked = new Set(\n    (d.modules || []).filter((m) => m.count > 0 && m.code !== \"workflow\")" not in ra[:p0], \
+        "renderAll 仍在无条件重置成全选"
+    # 全选按钮排除已下线的 workflow
+    assert 'm.count > 0 && m.code !== "workflow").map((m) => m.code));' in app
+
+    # ③ 部分勾选时 zip 注释写清「本次只导出」
+    buf, name = webui.build_zip(simple_package(), codes=["list"])
+    z = zipfile.ZipFile(io.BytesIO(buf))
+    comment = z.comment.decode("utf-8", "replace")
+    assert "本次只导出：列表（共 1 / " in comment, comment
+    assert "其余未勾选" in comment
+    assert z.namelist() == ["data_template/001-project_list.xml"], z.namelist()
+
+    # ④ v19 样式层存在（文件末尾、自带 @media、不写旧主色字面量）
+    mark = "v19 模块勾选可见性"
+    assert mark in css, "v19 层不见了"
+    seg = css[css.index(mark):]
+    assert "body.v3 #modList .mod-selbar" in seg
+    assert "@media (max-width: 1120px)" in seg and "@media (max-width: 720px)" in seg
+    assert "#1677ff" not in seg, "v19 层出现了旧主色字面量"
+
+
+
+@case("WEB87", "webui", "模块级筛选浏览器实测：摘要条常驻、已选提示可见、取消后页头按钮带模块名（--browser）", "P0",
+      ["「本次打包」摘要条显示「全部 4 个：业务对象 1 项 · 选择器 2 项 · 表单 3 项 · 列表 1 项」",
+       "#barHint 不再 hidden / display:none，文案含「个模块」",
+       "只留列表时摘要变「1 个：列表 1 项」，页头按钮变「下载导入包（列表）」",
+       "浏览器实测默认跳过；tools/regress.py --browser 才跑"])
+def _():
+    import shutil
+    from pathlib import Path
+
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception:  # noqa: BLE001
+        skip("没装 playwright：跳过浏览器实测段")
+    if not shutil.which("chrome") and not Path("/Applications/Google Chrome.app").exists():
+        skip("没装 Chrome")
+    if "--browser" not in __import__("sys").argv:
+        skip("浏览器实测默认跳过（tools/regress.py --browser 才跑）")
+    with sync_playwright() as p:
+        b = p.chromium.launch(channel="chrome")
+        pg = b.new_context(viewport={"width": 1440, "height": 900}).new_page()
+        pg.goto(server() + "/", wait_until="networkidle")
+        pg.click("#btnDemo")
+        pg.wait_for_selector("#modList input[data-mod]", timeout=15000)
+        pg.wait_for_timeout(600)
+        bar = pg.evaluate("() => { const e=document.querySelector('#modSelBar'); return e ? [e.textContent.replace(/\\s+/g,' ').trim(), getComputedStyle(e).display] : null; }")
+        assert bar and bar[1] != "none" and "全部 4 个" in bar[0], bar
+        hint = pg.evaluate("() => { const e=document.querySelector('#barHint'); return [e.hidden, getComputedStyle(e).display, e.textContent]; }")
+        assert hint[0] is False and hint[1] != "none" and "个模块" in hint[2], hint
+        for code in ("bo", "value", "form"):
+            cb = pg.locator(f'#modList input[data-mod="{code}"]')
+            if cb.is_checked():
+                cb.click()
+        pg.wait_for_timeout(200)
+        sb = pg.evaluate("() => document.querySelector('#modSelBar').textContent.replace(/\\s+/g,' ').trim()")
+        assert "1 个：列表 1 项" in sb, sb
+        top = pg.evaluate("() => document.querySelector('#btnPackTop').textContent.trim()")
+        assert "列表" in top and "下载导入包" in top, top
+        # 拨关联开关（同文件重解析）后勾选不能被冲回全选
+        pg.evaluate("() => { const el=document.querySelector('.pl-switch input[data-pl-link]'); if (el) el.click(); }")
+        pg.wait_for_timeout(2500)
+        picked = pg.evaluate("() => [...document.querySelectorAll('#modList input[data-mod]')].filter(c=>c.checked).map(c=>c.dataset.mod)")
+        assert picked == ["list"], f"拨关联开关后模块勾选被重置：{picked}"
+        b.close()
+
+
+@case("WEB88", "webui", "模块勾选的预检提示：没勾「选择器」/「业务对象」时 preflight 回 moduleNotices，页面立刻可见", "P0",
+      ["/api/build/preflight 接受 X-Modules（codes）：全选时 moduleNotices 为空（与不传一致）",
+       "只勾列表（没勾选择器）→ moduleNotices 含「没勾选「选择器」模块…会降级为对象选择器」",
+       "只勾表单/列表（没勾业务对象）→ moduleNotices 含「没勾选「业务对象」模块…挂不上」",
+       "选项改了就要刷新：runScopeCheck 不再被 objPickTouched 拦住（没动对象也要预检）",
+       "#scopeNotices 标题按来源显示「模块筛选提示」，不与对象筛选提示混用；不阻断出包"])
+def _():
+    import json
+    from pathlib import Path
+
+    from pp6kit import webui
+    from tests._harness import simple_package
+
+    data = simple_package()
+    # 不传 codes（或全选）→ 没有任何模块提示；结构上 moduleNotices 必须存在且为 []
+    full = webui.build_preflight(data)
+    assert full["moduleNotices"] == [], full["moduleNotices"]
+    all6 = webui.build_preflight(data, codes=["bo", "dataset", "filter", "value", "form", "list"])
+    assert all6["moduleNotices"] == [], all6["moduleNotices"]
+
+    no_value = webui.build_preflight(data, codes=["bo", "form", "list"])
+    assert any("没勾选「选择器」模块" in t for t in no_value["moduleNotices"]), no_value["moduleNotices"]
+    assert no_value["canBuild"] is True
+    # 对象级 notices 口径不受影响（这里没带 X-Objects，应为空）
+    assert no_value["notices"] == [], no_value["notices"]
+
+    no_bo = webui.build_preflight(data, codes=["form", "list"])
+    assert any("没勾选「业务对象」模块" in t for t in no_bo["moduleNotices"]), no_bo["moduleNotices"]
+
+    # 前端：runScopeCheck 放开 objPickTouched 闸；标题区分来源；勾选变化触发重拉
+    root = Path(__file__).resolve().parents[1]
+    app = (root / "pp6kit" / "static" / "app.js").read_text(encoding="utf-8")
+    rsc = app.split("async function runScopeCheck", 1)[1][:700]
+    assert "if (!state.file || !state.data) { renderScopeNotices(); return; }" in rsc, \
+        "runScopeCheck 仍被 objPickTouched 拦住：没动对象时模块提示永远不出现"
+    assert "rep.moduleNotices" in app
+    assert 'const title = hasObj && hasMod ? "筛选提示" : hasMod ? "模块筛选提示" : "对象筛选提示";' in app
+    # 模块勾选 onchange 里：重拉预检三件套
+    seg = app.split('$$("#modList input[data-mod]")', 1)[1][:900]
+    assert "state.scopeReport = null" in seg and "state.scopeStale = true" in seg and "scheduleScopeCheck()" in seg, seg

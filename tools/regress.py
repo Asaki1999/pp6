@@ -243,7 +243,11 @@ def main() -> int:
     ap.add_argument("--level", default="", help="只跑某级别：P0/P1/P2")
     ap.add_argument("-x", "--fail-fast", action="store_true", help="首个失败即停")
     ap.add_argument("--report", default="", help="把用例清单写成 markdown")
+    ap.add_argument("--browser", action="store_true",
+                    help="附带跑需要真浏览器的用例（WEB85）")
     args = ap.parse_args()
+    if args.browser and "--browser" not in sys.argv:
+        sys.argv.append("--browser")
 
     load()
     try:
