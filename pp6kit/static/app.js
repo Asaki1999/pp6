@@ -146,6 +146,8 @@ const state = {
   // 对象级筛选（批量导出）：默认全选、从未动过不发 X-Objects；
   // 动过（含「全选」「全不选」）即 objPickTouched=true → 发头。
   pickedObjects: new Set(), objPickTouched: false,
+  // 「业务对象」页签只看某一个对象（v22）：由第 3 步对象区的「查看」设置，空 = 全部
+  objOnlyCode: "",
   // 护栏 B 主通道（/api/build/preflight）的结果 {source:"preflight"|"zip", ...}
   scopeReport: null,
   scopeSeq: 0, scopeTimer: null, scopeStale: true,
@@ -491,10 +493,58 @@ function plPreDecisions(objects) {
 }
 
 /* AI 预览的「下一步」按钮：只有选了关联才需要核对字段；
-   不关联时就是生成预览，别让用户以为还要做字段确认。 */
+   不关联时就是生成预览，别让用户以为还要做字段确认。
+   批量（多张表）时这个按钮不再是一个「点了只 toast」的裸按钮：
+     - 分析运行中 → 禁用 + 「正在分析 N/M 张表…」
+     - 有勾选的表还没分析/未跑完 → 主按钮变成「开始分析」（点了真去跑，不 toast）
+     - 已有 ≥1 张成功 → 「合并为底稿并出包（N 张）→」（点了真去合并 → 出包）
+   字面量「核对字段并出包 →」「核对完成，去出包 →」保留给单张/已有预览的老路。 */
 function syncAiNextLabel() {
   const btn = $("#btnToPack");
   if (!btn) return;
+  const batch = (typeof aiBatch !== "undefined" && aiBatch && aiBatch.loaded
+    && aiBatch.inventory.length >= 2) ? aiBatch : null;
+  if (batch) {
+    const c = (typeof aiBatchCounts === "function") ? aiBatchCounts() : null;
+    const s = batch.items.length ? aiBatchSummary() : null;
+    if (batch.running) {
+      btn.disabled = true;
+      btn.textContent = `正在分析 ${c ? (c.ok + c.failed) : 0}/${c ? c.total : 0} 张表…`;
+      btn.title = "逐张分析中；已完成的表会立刻显示预览";
+      return;
+    }
+    const okN = c ? c.ok : 0;
+    const unrunN = c ? c.unrun : 0;
+    // 全不选：没有成功的表也没有勾选 → 必须落到「请先勾选要分析的表」并禁用。
+    // 之前只看 okN > 0，全不选后 items 已清空但 okN 仍按旧数据算（c 为 null 时 0），
+    // 这里显式兜底，避免顶栏按钮停在旧文案上还能点。
+    if (batch.selected.size === 0) {
+      btn.disabled = true;
+      btn.textContent = "请先勾选要分析的表";
+      btn.title = "在表清单里至少勾选一张表";
+      return;
+    }
+    if (okN > 0) {
+      btn.disabled = false;
+      btn.textContent = `合并为底稿并出包（${okN} 张）→`;
+      btn.title = unrunN
+        ? `把 ${okN} 张已成功的表合并成一份底稿并出包；还有 ${unrunN} 张未跑`
+        : `把 ${okN} 张已成功的表合并成一份底稿并出包`;
+      return;
+    }
+    // 还没有任何成功项：勾选里有表要分析 → 主按钮直接引导「开始分析」
+    if (batch.selected.size > 0) {
+      btn.disabled = false;
+      btn.textContent = `开始分析（${batch.selected.size} 张）→`;
+      btn.title = "先分析勾选的表，再合并出包";
+      return;
+    }
+    btn.disabled = true;
+    btn.textContent = "请先勾选要分析的表";
+    btn.title = "在表清单里至少勾选一张表";
+    return;
+  }
+  btn.disabled = false;
   const check = state.plPre === "on";
   // 这一步已经预览完了，点它真正做的是「按当前预览重新出一份 Excel → 解析 → 出包」，
   // 所以不能再写「下一步：生成预览」——那是第 1 步的动作。
@@ -831,6 +881,10 @@ function renderAll() {
   // 用户上传完 Excel 直接点左侧「流程」就能看到，不用再手动刷新
   $("#result").hidden = false;
   window.__importHasResult = true;
+  // 结果页藏在 #mode-import 里的子步骤（goStep 控制）：如果此刻人在别的
+  // 工作区（数据查询 / 系统设置 / 存量包修订），解析完成也不能把它翻出来 ——
+  // 那会让旧结果页叠在新工作区上。回到新建工作区时 switchMode 会恢复步骤。
+  window.__pp6SyncSubSteps && window.__pp6SyncSubSteps();
   // 旧版这里是 #actionbar / #dropzone 显隐，现在改成步骤条控制：
   // 出包区由 goStep(3) 负责显示，输入区自然隐藏
   $("#fileName").textContent = state.file.name;
@@ -948,6 +1002,10 @@ function renderAll() {
   // 对象区默认全选、从未动过（不发 X-Objects，老行为逐字节不变）
   state.pickedObjects = new Set((d.objects || []).map((o) => o.code));
   state.objPickTouched = false;
+  // 「只看一个对象」：换文件/重解析后回到显示全部；同一个对象仍在才保留
+  if (state.objOnlyCode && !(d.objects || []).some((o) => o.code === state.objOnlyCode)) {
+    state.objOnlyCode = "";
+  }
   state.scopeReport = null;
   state.scopeStale = false;
   // 模块级提示也走预检（/api/build/preflight 带 X-Modules）：勾掉「选择器」
@@ -987,7 +1045,12 @@ function droppedErrorStats() {
 
 /* 对象区：按业务对象勾选要进包的对象（与模块勾选同级，在「导出模块」页签顶部）。
    一个 26 张表的文件，用户只想出其中 3 个对象时，这里一勾就切；后端先切后校验。
-   「全选」「全不选」也算触碰（发 X-Objects）；「全不选」空选禁用主按钮。 */
+   「全选」「全不选」也算触碰（发 X-Objects）；「全不选」空选禁用主按钮。
+   用户 2026-12-18 反馈「合着我验证完只能看一个业务对象的数据呗」：
+   这里原来每个对象只有一行「勾选框 + 名称」，合并 26 个对象后页面上没有
+   逐个查看的入口（只有「业务对象」页签里一长串卡片）。所以每行加一个
+   「查看」按钮：点开在「业务对象」页签只显示这一个对象（带「显示全部」回来），
+   勾选框照旧只负责进不进包。 */
 function renderObjectPick() {
   const box = $("#objPick");
   if (!box) return;
@@ -999,14 +1062,19 @@ function renderObjectPick() {
   const rows = objects.map((bo) => {
     const on = picked.has(bo.code);
     const errs = (d.issues || []).filter((i) => i.level === "error" && i.boCode === bo.code).length;
-    return `<label class="objpick-row${on ? " is-on" : ""}">
-      <input type="checkbox" data-obj="${esc(bo.code)}" ${on ? "checked" : ""}>
-      <span class="objpick-name">${esc(bo.name)}</span>
-      <span class="chip">${esc(bo.code)}</span>
-      <span class="muted">${bo.fields.length} 个字段</span>
-      ${bo.flowDriven ? '<span class="chip">新建流程配置</span>' : ""}
-      ${errs ? `<span class="chip warn" title="这个对象有 ${errs} 个错误，勾选时才会拦出包">${errs} 个错误</span>` : ""}
-    </label>`;
+    const forms = ((d.forms || []).filter((f) => f.boCode === bo.code)).length;
+    return `<div class="objpick-row${on ? " is-on" : ""}">
+      <label class="objpick-pick">
+        <input type="checkbox" data-obj="${esc(bo.code)}" ${on ? "checked" : ""}>
+        <span class="objpick-name">${esc(bo.name)}</span>
+        <span class="chip">${esc(bo.code)}</span>
+        <span class="muted">${bo.fields.length} 个字段${forms ? ` · ${forms} 个表单` : ""}</span>
+        ${bo.flowDriven ? '<span class="chip">新建流程配置</span>' : ""}
+        ${errs ? `<span class="chip warn" title="这个对象有 ${errs} 个错误，勾选时才会拦出包">${errs} 个错误</span>` : ""}
+      </label>
+      <button type="button" class="linkbtn objpick-view" data-obj-view="${esc(bo.code)}"
+              title="只看这个对象的字段（在「业务对象」页签）">查看</button>
+    </div>`;
   }).join("");
   box.innerHTML = `
     <div class="objpick-head">
@@ -1024,6 +1092,9 @@ function renderObjectPick() {
       objPickChanged();
     };
   });
+  $$("#objPick [data-obj-view]").forEach((btn) => {
+    btn.onclick = () => viewObjectOnly(btn.dataset.objView);
+  });
   const all = $("#objPickAll");
   if (all) all.onclick = () => {
     state.pickedObjects = new Set(objects.map((o) => o.code));
@@ -1034,6 +1105,19 @@ function renderObjectPick() {
     state.pickedObjects = new Set();
     objPickChanged();
   };
+}
+
+/* 第 3 步「只看一个对象」：切到「业务对象」页签、只渲染这一个对象的字段卡片。
+   state.objOnlyCode 为空 = 显示全部（「业务对象」页签的「显示全部 N 个对象」回来）。
+   只影响展示，不影响出包范围；切回「导出模块」页签时仍可看到全部对象勾选。 */
+function viewObjectOnly(code) {
+  state.objOnlyCode = code || "";
+  showResultTab("objects");
+  renderObjects();
+  const panel = document.querySelector('.panel[data-panel="objects"]');
+  if (panel && typeof panel.scrollIntoView === "function") {
+    panel.scrollIntoView({ block: "start" });
+  }
 }
 
 /* 勾选一变：立刻作废旧结果（先清空再拉，不留过期内容）→ 重渲染 → 重新预检 */
@@ -2002,6 +2086,19 @@ function renderObjects() {
     panel.innerHTML = `<div class="card"><div class="empty">还没有业务对象，请先在 1_业务对象 表里填写。</div></div>`;
     return;
   }
+  // 「只看一个对象」（v22）：从「导出模块」的对象区点「查看」进来时只显示
+  // 这一个对象，标题栏给「显示全部 N 个对象」回来；显示的是全部对象里的一
+  // 个，不影响出包勾选。
+  const only = state.objOnlyCode
+    ? objects.find((o) => o.code === state.objOnlyCode) : null;
+  const shown = only ? [only] : objects;
+  const onlyBar = only
+    ? `<div class="obj-only-bar" role="status">
+         <span>只看 <b>${esc(only.name)}</b> <span class="chip accent">${esc(only.code)}</span>
+           · ${only.fields.length} 个字段</span>
+         <button type="button" class="btn ghost sm" id="objOnlyAll">显示全部 ${objects.length} 个对象</button>
+       </div>`
+    : "";
   // 开关是「拨了就重新解析」，所以没有文件（理论上不会发生，示例也走 handleFile）
   // 时禁用并说清原因，而不是让人点了没反应
   const canToggle = !!state.file;
@@ -2010,9 +2107,9 @@ function renderObjects() {
   const linkTip = canToggle
     ? `勾选后自动补「${linkLabel}」链接字段，并把与${tName}对象同名/近义/相似的字段照${tName}定义覆盖（差异会汇总成一个对照弹窗）`
     : `示例数据请先上传 Excel，再在对象卡片上勾「关联${tName}」`;
-  panel.innerHTML = `<div class="obj-tip">这里勾选即可，不用改 Excel；
+  panel.innerHTML = onlyBar + `<div class="obj-tip">这里勾选即可，不用改 Excel；
       Excel 的关联列仍然有效（以勾选为准）。</div>`
-    + objects.map((bo) => `
+    + shown.map((bo) => `
     <div class="card">
       <div class="card-head">
         <div>
@@ -2044,6 +2141,10 @@ function renderObjects() {
         : ""}
     </div>
   `).join("");
+
+  // 「只看一个对象」的顶部条：回全量
+  const onlyAll = $("#objOnlyAll");
+  if (onlyAll) onlyAll.onclick = () => { state.objOnlyCode = ""; renderObjects(); };
 
   // 「关联项目」开关：改变即重新解析，所以只挂 change（不挂 click，
   // 避免和 label 的默认行为重复触发一次请求）
@@ -2314,18 +2415,37 @@ async function blobToB64(blob) {
   return btoa(bin);
 }
 
-/* 保存：桌面壳用系统保存对话框；浏览器用 a[download] */
+/* 保存：桌面壳用系统保存对话框；浏览器用 a[download]
+ *
+ * 返回值语义（改之前是「只要有 pywebview 就当成功」，save_file 返回 null 也
+ * 当成功 → 界面说「已导出」文件却没落盘，2026-12-18 用户反馈「点了确认没
+ * 下载下来」）：
+ *   true  → 已落盘（桌面）/ 已触发浏览器下载（浏览器）
+ *   false → 没存成（保存失败 / 系统写盘失败）：调用方不要弹「已导出」
+ *   null  → 用户点了取消（或原生对话框被另一个对话框挡住）：不弹「已导出」，
+ *           但给一句「已取消保存」——这不是失败，重试即可
+ */
 async function saveBlob(blob, filename) {
   const api = native();
   if (api) {
+    let res;
     try {
-      const res = await api.save_file(filename, await blobToB64(blob));
-      if (res && res.path) toast("已保存到 " + res.path, 6000);
-      return true;
+      res = await api.save_file(filename, await blobToB64(blob));
     } catch (err) {
       toast("保存失败：" + err, 6000);
       return false;
     }
+    if (res && res.path) { toast("已保存到 " + res.path, 6000); return true; }
+    if (res && res.error) { toast("保存失败：" + res.error, 6000); return false; }
+    // res === null 是旧壳的「取消」；res.cancelled 是新壳显式返回的取消（带 reason 时如实说）
+    if (res && res.cancelled) {
+      toast(res.reason || "已取消保存，文件没有写入", 6000);
+    } else {
+      // 既没 path 也没 cancelled/error：旧壳 save_file 异常被吞成 null 的那种
+      toast("保存失败：系统没有返回保存路径，文件没有写入，请重试", 6000);
+      return false;
+    }
+    return null;
   }
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
@@ -3868,8 +3988,17 @@ async function handleAiSource(file) {
     // 多张表：先给清单面板，用户勾完再开始（见 ai_batch.js 的 renderSheetPanel）
     // #aiResult 清空 —— 它是分析结果的输出位，此刻还没有结果。
     // 面板在 #aiResult 之外（index.html 的 #aiSheetPick），不会被清掉。
-    renderSheetPanel();
-    if (box) box.innerHTML = "";
+    // 同一份文件（同名同大小）→ aiBatchLoadList 已自动装回上一批的成功结果：
+    // 这时要渲染第一张的预览、并把页脚统计/表切换条刷出来，否则看起来像什么都没恢复。
+    const okFirst = aiBatch.items.findIndex((it) => it.status === "ok" && it.data);
+    if (okFirst >= 0) {
+      aiBatchShowItem(okFirst);
+    } else {
+      renderSheetPanel();
+      if (box) box.innerHTML = "";
+    }
+    renderBatchFoot();
+    syncAiNextLabel();
     return;
   }
   await analyzeSheet(file);
@@ -4005,9 +4134,12 @@ function bindAiSheetPick(d) {
    thenBuild=true 时不下载，而是直接把这份 Excel 交给第 3 步出包。
    批量：aiBatch 有 ≥2 张成功项时走 applyAiBoBatch（items 合并）。 */
 async function applyAiBo(d, { thenBuild = false, workflow = false } = {}) {
-  // 批量优先：多张表的分析结果已经就绪（items 有 ≥2 张 ok）就合并，而不是只套用当前一张
-  if (typeof applyAiBoBatch === "function" && typeof aiBatch !== "undefined"
-      && aiBatchSummary().ok >= 2) {
+  // 批量优先：多张表勾选里有成功结果就走 applyAiBoBatch（items 合并），
+  // 而不是只套用当前一张。边界：只成功 1 张且还没有 state.aiData（还没预览过）时，
+  // 单张老路会拿到 null 报错 → 也走批量合并；已有 state.aiData 的单张预览则照旧。
+  const batchOk = (typeof applyAiBoBatch === "function" && typeof aiBatch !== "undefined")
+    ? aiBatchSummary().ok : 0;
+  if (batchOk >= 2 || (batchOk >= 1 && !d)) {
     return applyAiBoBatch({ thenBuild });
   }
   const btns = ["#aiApply", "#btnExportXlsx2", "#btnToPack"]
@@ -4087,10 +4219,16 @@ function renderEntry() {
 
 /* 步骤切换：1 输入 / 2 预览 / 3 出包 */
 function goStep(n, { scroll = true } = {}) {
+  // 第 1/2/3 步子步骤都在 #mode-import 里：只有当前工作区是「新建业务配置 / 新建流程配置」
+  // 时才显示。人在数据查询 / 系统设置时（如后台解析完成）不许把出的结果页翻出来叠在
+  // 别的页面下面；切回新建工作区时 switchMode 会按 .step.active 的步骤号恢复。
+  const inImport = () => window.__currentMode === "import" || window.__currentMode === "workflow"
+    || !window.__currentMode;
   const steps = { 1: "#stepInput", 2: "#stepPreview", 3: "#result" };
+  const show = inImport();
   Object.entries(steps).forEach(([k, sel]) => {
     const el = $(sel);
-    if (el) el.hidden = Number(k) !== n;
+    if (el) el.hidden = !(show && Number(k) === n);
   });
   if (n === 1) renderEntry();
   $$("#steps .step").forEach((el) => {
@@ -5075,13 +5213,31 @@ function bind() {
 
   // 预览底部：导出 Excel / 去出包
   $("#btnExportXlsx2").onclick = () => {
-    if (state.aiData) applyAiBo(state.aiData);
-    else toast("先点「生成预览」");
+    if (state.aiData) { applyAiBo(state.aiData); return; }
+    // 批量：勾选的表还没分析 → 先去分析；有成功结果 → 直接合并成底稿（下载 Excel）
+    if (typeof aiBatch !== "undefined" && aiBatch.loaded && aiBatch.inventory.length >= 2) {
+      if (aiBatch.running) { toast("正在分析中，跑完后再导出", 4000); return; }
+      const c = aiBatchCounts();
+      if (c.ok > 0) { applyAiBoBatch({ thenBuild: false }); return; }
+      if (aiBatch.selected.size > 0) { aiBatchStart(); return; }
+    }
+    toast("先点「生成预览」");
   };
   $("#btnToPack").onclick = () => {
-    if (!state.aiData) { toast("还没有预览内容，先生成"); return; }
-    // 预览里的改动要落成一份 Excel，再走原有的出包链路
-    applyAiBo(state.aiData, { thenBuild: true });
+    if (state.aiData) {
+      // 预览里的改动要落成一份 Excel，再走原有的出包链路
+      applyAiBo(state.aiData, { thenBuild: true });
+      return;
+    }
+    if (typeof aiBatch !== "undefined" && aiBatch.loaded && aiBatch.inventory.length >= 2) {
+      if (aiBatch.running) { toast("正在分析中，已完成的表会先显示预览", 4000); return; }
+      const c = aiBatchCounts();
+      if (c.ok > 0) { applyAiBoBatch({ thenBuild: true }); return; }
+      if (aiBatch.selected.size > 0) { aiBatchStart(); return; }
+      toast("先在表清单里勾选要分析的表", 4000);
+      return;
+    }
+    toast("还没有预览内容，先生成");
   };
   $("#aiSheetInput").onchange = async (e) => {
     const file = e.target.files[0];

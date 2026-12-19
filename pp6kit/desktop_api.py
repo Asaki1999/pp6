@@ -97,7 +97,17 @@ class DesktopApi:
         finally:
             _DIALOG_LOCK.release()
 
-    def _save(self, filename: str, data_b64: str, file_type: str) -> dict | None:
+    def _save(self, filename: str, data_b64: str, file_type: str) -> dict:
+        """把 base64 数据写到用户选定的路径。
+
+        返回值的约定（前端 saveBlob 依此判断「到底存没存」）：
+          {"path": "..."}     已落盘（path 是实际写出的文件）
+          {"cancelled": True} 用户在系统保存对话框里点了取消 / 被另一对话框挡住
+          {"error": "..."}    选完路径之后写盘失败（无权限、磁盘满…）
+        以前失败 / 取消一律返回 None，前端 `res && res.path` 判不出来时又
+        `return true`，于是界面说「已导出」、文件却没落盘 —— 用户看到的就是
+        「点了确认没下载下来」。现在每一种结局都有明确字段，前端必须如实提示。
+        """
         # 自动化自检：跳过对话框直接落盘，生产环境此变量不会存在
         forced = os.environ.get("PP6_SELFTEST_SAVE")
         if forced:
@@ -107,20 +117,25 @@ class DesktopApi:
             return {"path": str(path)}
 
         if not _DIALOG_LOCK.acquire(blocking=False):
-            return None
+            # 另一个原生对话框（选文件 / 保存）还在跑：不叠面板，并告诉前端
+            # 「是被挡住了」而不是「用户取消了」——前者可以重试，后者不该重试。
+            return {"cancelled": True, "reason": "另一个文件对话框还开着，请先关掉它再点一次"}
         try:
             picked = self.window.create_file_dialog(
                 _dialog("save"), save_filename=filename, file_types=(file_type,),
                 directory=_last_dir(),
             )
             if not picked:
-                return None
+                return {"cancelled": True}
             target = picked if isinstance(picked, str) else picked[0]
             path = Path(target)
             if path.suffix == "" and Path(filename).suffix:
                 path = path.with_suffix(Path(filename).suffix)
-            path.write_bytes(base64.b64decode(data_b64))
-            _remember_dir(path)
+            try:
+                path.write_bytes(base64.b64decode(data_b64))
+                _remember_dir(path)
+            except Exception as exc:      # 选完路径后写盘失败：把原因交回前端显示
+                return {"error": f"写入失败：{type(exc).__name__}: {exc}"}
             return {"path": str(path)}
         finally:
             _DIALOG_LOCK.release()
@@ -136,7 +151,7 @@ class DesktopApi:
     def pick_zip(self) -> dict | None:
         return self._open(ZIP_TYPES)
 
-    def save_file(self, filename: str, data_b64: str) -> dict | None:
+    def save_file(self, filename: str, data_b64: str) -> dict:
         suffix = Path(filename).suffix.lower()
         file_type = "ZIP 压缩包 (*.zip)" if suffix == ".zip" else "Excel 文件 (*.xlsx)"
         return self._save(filename, data_b64, file_type)

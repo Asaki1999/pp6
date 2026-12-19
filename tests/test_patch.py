@@ -398,3 +398,18 @@ def _():
     assert row_of(texts(body)[obj["file"]], "riskLevel")["fieldName"] == "risk_level_"
     warns = " ".join(report["changed"][obj["file"]]["warnings"])
     assert "尾下划线" in warns, warns
+
+
+@case("PAT25", "patch", "zip 注释只留短发布说明（≤500 字），完整补丁报告走 report，不再塞进 comment", "P0",
+      ["2026-12-18：26 对象主包 32KB comment 被导入端 zip4j 报「压缩文件不合法」",
+       "原生「发布说明」上限 500 字，原生样本 comment 只有 34–78 字节",
+       "补丁包同理：comment 以 CONFIG_SYNC_NOTE: 开头且不超过 500 字符，report 字段仍是全文"])
+def _():
+    _, body, _, report, _obj = add_field(
+        [{"code": "riskLevel", "name": "风险等级", "type": "varchar", "length": 50},
+         {"code": "purchaseNote", "name": "采购说明", "type": "clob"}])
+    note = zipfile.ZipFile(io.BytesIO(body)).comment.decode("utf-8", "replace")
+    assert note.startswith("CONFIG_SYNC_NOTE:"), note
+    assert len(note) <= 500, (len(note), note)
+    assert "PP6 包补丁报告" in note, note
+    assert "PP6 包补丁报告" in report["report"] and "riskLevel" in report["report"]

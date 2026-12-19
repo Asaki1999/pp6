@@ -14,6 +14,8 @@ import re
 from . import fieldtypes, objects
 from .nlq import llm
 from .model import (
+    NUMBER_DEFAULT_LEN,
+    NUMBER_MAX_LEN,
     TABLE_COLUMN_TYPES,
     Bo,
     BoField,
@@ -56,7 +58,7 @@ JSON 结构：
 | 类型代码 | 界面叫法 | 什么时候用 |
 |---|---|---|
 | varchar | 字符串 | 单行文本，默认（长度 200） |
-| number | 数字 | 金额、数量、百分比（长度 20） |
+| number | 数字 | 金额、数量、百分比（长度 20，别写 100 / 200） |
 | datetime | 日期时间 | 日期、截止时间 |
 | clob | 大文本 | 多行文本、备注、说明 |
 | user | 用户 | 指向「人」（负责人、审批人、经办人） |
@@ -146,6 +148,11 @@ JSON 结构：
    多选的 user / department 字段**不要给 length**（多选要存逗号分隔的多个 id，
    系统会自动放宽到 1000，显式给 20 这类小值反而会截断）。
    其他类型不要写 isMultiple；说明里没提数组/多个的 user/department 也保持单选。
+13. **省份/地区/城市/地址/名称/编号 这类字段一律 varchar（字符串）或 dic（选项），
+   绝不要判成 number。** 「所在地区(省份)」「所属单位」「项目地址」「行政区划」装的
+   是地名和文字，判成数字后目标系统会按 DECIMAL 建列，导入建表直接失败。
+   `number` 的 `length` 写 **20 就行**（别写 100 / 200；上限 38，再大系统会按默认 20 生成）——
+   这个 length 是数字位数（DECIMAL 精度），不是字符串长度。
 """
 
 
@@ -374,9 +381,188 @@ def _norm_field_code(raw: str, used: set[str], name: str = "") -> str:
 SYSTEM_CODES = {"id", "tenantId", "ip", "deleted", "createBy", "createTime",
                 "updateTime", "version", "updateBy"}
 
-_DEFAULT_LEN = {"varchar": 200, "number": 20, "clob": None, "datetime": None,
+_DEFAULT_LEN = {"varchar": 200, "number": NUMBER_DEFAULT_LEN, "clob": None, "datetime": None,
                 "user": 64, "department": 64, "autoNumber": 64, "attachment": None,
                 "object": 64, "dic": 32}
+
+
+# ---------------------------------------------------- 字段类型/长度的收敛口径（BO96）
+#
+# 两张语义词表**只在这里定义**，两条方向相反的纠正共用它：
+#   - ai_sheet._looks_numeric_field（BO93，方向 varchar → number）：功能设置写
+#     「手动输入文本」，但名字其实是数量/金额 → 纠正成 number；
+#   - _looks_text_field（BO96，方向 number → varchar）：AI 把「所在地区(省份)」
+#     这类明显的文本/地区语义名字判成了 number → 纠正回字符串。
+# 共用同一张表才不会出现「A 处判数字、B 处判文本」的自相矛盾。
+
+# 名字里有这些词 = 明显是数量/金额（与 ai_sheet._NUM_FIELD_WORDS 同一份）。
+#
+# 括号里的量词单位（「（个）」「（份）」「（套）」）不写在这张表里，交给下面的
+# UNIT_NOTE_WORDS 按「括号里就是一个计量单位」判定——裸写 "份)" 会把
+# 「所在地区(省份)」误认成数量（「省份)」的尾巴刚好是「份)」），而写全 "（份）"
+# 又会被「先去掉括号注记」的主干口径绕过。两件事分开判才都对。
+NUM_FIELD_WORDS = (
+    "金额", "万元", "亿元", "数量", "人数", "人次", "次数",
+    "年限", "面积", "比例", "百分比", "%",
+    "平方米", "亩", "倍数",
+    "总额", "总数", "总量", "合计", "累计",
+)
+
+# 地区/行政区划语义：这类字段装的是地名（「广东省」「深圳市南山区」），
+# 判成 number（DECIMAL）既存不了也建不了表 —— 用户 2026-12 实际踩到的一个。
+REGION_FIELD_WORDS = (
+    "所在地区", "地区", "省份", "省市", "地市", "市县", "省区", "所在省",
+    "城市", "区县", "地址", "所在地", "属地", "归属地", "区域", "行政区", "籍贯",
+)
+
+# 名字里有这些词 = 明显是文本（与 ai_sheet._TEXT_FIELD_WORDS 同一份，另加地区词）。
+TEXT_FIELD_WORDS = (
+    "名称", "地址", "位置", "备注", "说明", "描述", "概况",
+    "内容", "情况", "简介", "姓名", "邮箱", "网址", "电话", "编号",
+    "文号", "证书号", "标准号", "注册号", "登记号", "方式", "类型",
+    "类别", "模式", "角色", "级别", "等级", "来源", "依据", "单位",
+) + REGION_FIELD_WORDS
+
+
+# 括号里的补充说明（「（万元）」「(单位:分钟)」「(省份)」），含半角/全角两层
+_PAREN_NOTE_RE = re.compile(r"[（(][^（）()]*[)）]")
+
+# 括号里「只有一个计量单位」才算数字语义的强信号（「（万元）」「（个）」「（套）」）。
+# 理由：字段名里的括号有两种——
+#   「项目经费总额（万元）」  → 单位，是数量/金额
+#   「合作模式（合作各方出资类型、比例、方式)」 → 长注记，里面的「比例」只是说明
+# 只按「整个括号内容 == 一个单位词」判定，两种就分得开（BO93 的既有断言靠它）。
+UNIT_NOTE_WORDS = (
+    "元", "万元", "亿元", "平方米", "亩", "%", "％", "倍", "个", "件", "份", "台",
+    "套", "项", "种", "家", "人", "人次", "天", "日", "年", "月", "小时", "分钟",
+    "公里", "米", "吨", "岁", "户", "所",
+)
+
+
+def _core_name(label: str) -> str:
+    """字段名的「主干」：去掉括号里的补充说明。
+
+    「项目工期(单位:分钟)」的主干是「项目工期」——括号里的「单位」是量纲说明，
+    不是「所属单位」那个意思。拿整串去碰词表会被它带偏：实测这个字段会被误判成
+    文本、从 number 翻成 varchar。全是括号时退回原名，不至于把名字判空。
+    """
+    text = str(label or "").strip()
+    core = _PAREN_NOTE_RE.sub("", text).strip()
+    return core or text
+
+
+def _unit_notes(label: str) -> list[str]:
+    """括号里那些「就是一个计量单位」的注记（「（万元）」→ ["万元"]）。"""
+    out: list[str] = []
+    for m in _PAREN_NOTE_RE.finditer(str(label or "")):
+        inner = m.group(0)[1:-1].strip()
+        if inner in UNIT_NOTE_WORDS:
+            out.append(inner)
+    return out
+
+
+def has_numeric_semantic(label: str) -> bool:
+    """字段名是否有数量/金额语义 —— **数字词优先**的统一判定，两个方向共用。
+
+      - ai_sheet._looks_numeric_field 用它把「手动输入文本」但名字其实是数量/金额
+        的字段纠正成 number（BO93，方向 varchar → number）；
+      - _looks_text_field 用它做前置否决：有数字语义就绝不翻成字符串（BO96）。
+
+    口径：**先看数字词，命中就直接 True**——地区词抢不走它，
+    「区域面积」「城市数量」「区域企业数量」都得判成数字。
+    数字词只在**主干**里找，括号里的注记另算（见 _unit_notes）：
+    「（万元）」算，「（合作各方出资类型、比例、方式)」里的「比例」不算。
+    """
+    text = str(label or "").strip()
+    if not text:
+        return False
+    if any(w in _core_name(text) for w in NUM_FIELD_WORDS):
+        return True
+    return bool(_unit_notes(text))
+
+
+def _looks_text_field(label: str) -> str:
+    """字段名是否明显是地区/文本语义；命中则返回那个词，否则返回空串。
+
+    两条判定口径：
+
+    1. **数字词优先**：先看有没有数量/金额语义（has_numeric_semantic，含括号里的
+       计量单位），有就一律不算文本。「省级科普基地数量」「区域面积」既沾地区词
+       又带数量词 → 必须留在 number；数字词先查，地区词就抢不走它。
+    2. **只拿主干去碰文本词**：括号里是补充说明（单位/口径/别名），
+       「项目工期(单位:分钟)」不能因为括号里的「单位」被当成文本字段。
+
+    名字啥词都不沾时不猜（返回空串），宁可保持 AI 的原判也不乱改类型。
+    """
+    name = (label or "").strip()
+    if not name:
+        return ""
+    if has_numeric_semantic(name):
+        return ""
+    core = _core_name(name)
+    for word in TEXT_FIELD_WORDS:
+        if word in core:
+            return word
+    return ""
+
+
+def _settle_number_length(length, name: str, notices: list[str]) -> int:
+    """把 number 的 length 收敛到目标库建得出表的范围（1..NUMBER_MAX_LEN）。
+
+    number 的 length 不是字符串长度，目标系统「生成表」时按
+    ``DECIMAL(length,0)`` 建列：AI 给个 100/200 就变成 DECIMAL(200,0)，
+    超过数据库的 DECIMAL 精度上限（MySQL 65 / Oracle 38 / SQL Server 38），
+    直接 bad SQL grammar 建表失败（用户 2026-12 实测）。
+
+    <=0 / 非整数按默认 20；>38 收敛到默认 20 并出声；1..38 的合法值原样保留
+    （线上真实包里有 length=22 的「总预算」，克隆/覆盖必须逐键一致，不能统一成 20）。
+    """
+    if not isinstance(length, int) or isinstance(length, bool) or length <= 0:
+        return NUMBER_DEFAULT_LEN
+    if length > NUMBER_MAX_LEN:
+        notices.append(
+            f"字段「{name}」是数字类型，长度 {length} 超出数据库能建的位数上限"
+            f"（{NUMBER_MAX_LEN}），已按默认 {NUMBER_DEFAULT_LEN} 生成"
+            f"——再大目标系统会按 DECIMAL({length},0) 建列，数据库直接报错建不了表")
+        return NUMBER_DEFAULT_LEN
+    return length
+
+
+def settle_field(ftype: str, name: str, length, notices: list[str] | None = None,
+                 label: str = "") -> tuple[str, int | None]:
+    """把一条字段的 (type, name, length) 收敛成能安全出包的 (type, length)。
+
+    两条口径都在这里，**所有出包入口共用同一份**（ai_bo.build_bo、以及
+    webui._apply_ai_item 那条「预览回传直接出包」的路，见 BO96）：
+
+      ① 名字是地区/文本语义、类型却是 number → 改回 varchar(200)。
+         用户 2026-12 实测：AI 把「所在地区(省份)」判成 number、length 给 200，
+         目标系统「生成表」按 DECIMAL(200,0) 建列 → bad SQL grammar 建表失败。
+      ② number 的 length 不是字符长度而是 DECIMAL 位数 → 收敛到 1..NUMBER_MAX_LEN，
+         超限/非法/缺省按默认 20（见 _settle_number_length）。
+
+    其余类型只把「非法/缺省的长度」补成默认值，正常值原样返回。
+    ``notice`` 传 None 表示不要提示；``label`` 是提示里显示的字段名（缺省用 name）。
+    """
+    said = notices if notices is not None else []
+    shown = (label or name or "").strip()
+    type_new = (ftype or "varchar").strip() or "varchar"
+
+    if type_new == "number":
+        hit = _looks_text_field(name)
+        if hit:
+            said.append(
+                f"字段「{shown}」被判成「数字」，但名字是地区/文本语义（命中「{hit}」），"
+                f"已改为「字符串」（长度 {_DEFAULT_LEN['varchar']}）")
+            # number 的 length 是「数字位数」，跟字符长度不是一回事，不能沿用
+            # （AI 给地区字段的 100/200 换成 varchar 之后是个乱值）→ 用 varchar 默认 200
+            return "varchar", _DEFAULT_LEN["varchar"]
+
+    if not isinstance(length, int) or isinstance(length, bool) or length <= 0:
+        length = _DEFAULT_LEN.get(type_new)
+    if type_new == "number":
+        length = _settle_number_length(length, shown, said)
+    return type_new, length
 
 
 def _as_pool(known) -> list[dict]:
@@ -547,9 +733,10 @@ def build_bo(spec: dict, known_objects: list | None = None,
                         f"字段「{raw.get('name') or fcode}」关联的对象 {object_type} 在系统对象清单里找不到，"
                         f"导入后需要手工选；如果它是新对象，请先把它建成对象再引用")
 
-        length = raw.get("length")
-        if not isinstance(length, int) or length <= 0:
-            length = _DEFAULT_LEN.get(ftype)
+        # ---- BO96：类型与长度的收敛（build_bo 与预览回传出包共用同一份口径）----
+        ftype, length = settle_field(ftype, str(raw.get("name") or ""),
+                                     raw.get("length"), notices,
+                                     label=str(raw.get("name") or fcode))
 
         # 选项值：AI 从需求文本里抽候选值时，分组写法会原样带过来
         # （「中药：OTC、RX、双跨、其他」一行一条），必须同时保留扁平列表和分组映射，

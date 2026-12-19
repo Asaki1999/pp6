@@ -139,8 +139,11 @@ def sheets(fields: list[dict], bos: list[dict] | None = None, **extra) -> dict:
     return data
 
 
+_LAST_REPORT: dict = {}
+
+
 def build(data: dict) -> bytes:
-    return webui.build_zip(xlsx(data))[0]
+    return webui.build_zip(xlsx(data), result=_LAST_REPORT)[0]
 
 
 def project_of(data: dict):
@@ -158,7 +161,14 @@ def project_of(data: dict):
 
 
 def comment_of(body: bytes) -> str:
-    return zipfile.ZipFile(io.BytesIO(body)).comment.decode("utf-8", "replace")
+    """出包报告的可断言文本。
+
+    2026-12-18 起 zip comment 只留 `CONFIG_SYNC_NOTE:<一行发布说明>`（原生包
+    同量级，避免导入端 zip4j 拒读）；完整报告改走 result / 响应头。
+    这里把「短注释 + 最近一次 build 的完整报告」拼起来，旧断言继续有效。
+    """
+    note = zipfile.ZipFile(io.BytesIO(body)).comment.decode("utf-8", "replace")
+    return note + "\n" + str(_LAST_REPORT.get("report") or "")
 
 
 def attr_row(text: str, code: str) -> dict:
@@ -557,7 +567,8 @@ def _():
     with using():
         body, _name = webui.build_zip(
             xlsx(data), None, None, "all",
-            projlink_header=__import__("json").dumps(decisions))
+            projlink_header=__import__("json").dumps(decisions),
+            result=_LAST_REPORT)
     contents = {n: t for n, t in texts(body).items()
                 if n.startswith(("bo/", "form/", "data_template/"))}
     # 表单脚本（extendAttr.script）改不了——JS 里的字段编码无法静态解析，
@@ -943,7 +954,7 @@ def _():
 
 def build_bytes_wrapper(data: bytes) -> bytes:
     """build() 只接受 sheets dict；这里直接给 xlsx 字节（老模板用例要用）。"""
-    return webui.build_zip(data)[0]
+    return webui.build_zip(data, result=_LAST_REPORT)[0]
 
 
 @case("PL25", "projlink", "存量包对齐强制覆盖 isnull（否→是）与长度，编码/物理列/sn 仍不变",
@@ -2862,7 +2873,8 @@ def _():
                                target={"name": "合同", "code": "contract"},
                                snapshot=token)
             res = webui.parse_excel(xlsx(data), header)
-            body = webui.build_zip(xlsx(data), projlink_header=header)[0]
+            body = webui.build_zip(xlsx(data), projlink_header=header,
+                                   result=_LAST_REPORT)[0]
 
         # ① 目标对象原样回给前端（前端页签/文案都按它切换）
         got = res["linkTarget"]
@@ -3243,7 +3255,8 @@ def _():
                 "合同选择", "contract_id_"), link
             assert link.object_type == "contract", link
 
-            zip_body, _ = webui.build_zip(body, [], projlink_header=header)
+            zip_body, _ = webui.build_zip(body, [], projlink_header=header,
+                                          result=_LAST_REPORT)
             row = attr_row(pick(zip_body, "bo/"), "contractId")
             assert (row["dataTypeNew"], row["objectType"]) == ("object", "contract"), row
             assert row["name"] == "合同选择", row
@@ -3950,7 +3963,8 @@ def _():
     data = sheets([field("contract", "合同编号", "字符串")], bos=[bo_row(关联项目="是")])
     header = pl_header({"contract": {"add": ["huiBaoLeiXing"]}})
     with using():
-        body = webui.build_zip(xlsx(data), projlink_header=header)[0]
+        body = webui.build_zip(xlsx(data), projlink_header=header,
+                               result=_LAST_REPORT)[0]
     bo_text = pick(body, "bo/")
     row = attr_row(bo_text, "huiBaoLeiXing")
     # 逐键与目标侧一致（G1）：dic + 全局字典 typeKey + 长度 32
@@ -4079,7 +4093,8 @@ def _():
                   bos=[bo_row(关联项目="是")])
     header = pl_header({"contract": {"add": ["gradeId"]}})
     with using():
-        body = webui.build_zip(xlsx(data), projlink_header=header)[0]
+        body = webui.build_zip(xlsx(data), projlink_header=header,
+                               result=_LAST_REPORT)[0]
     bo_text = pick(body, "bo/")
     assert 'code="gradeId"' not in bo_text, "撞列的字段还是被塞进去了"
     assert bo_text.count('fieldName="grade_id_"') == 1, "出现了两条同物理列"
@@ -5002,7 +5017,8 @@ def _():
     # 完整出包链路照常成功（不阻断），包里没有引入字段、没有多余控件
     header = pl_header({"contract": {"add": ["huiBaoLeiXing"]}})
     with using(snap_un), _system_datasets([]):
-        body = webui.build_zip(xlsx(data), projlink_header=header)[0]
+        body = webui.build_zip(xlsx(data), projlink_header=header,
+                               result=_LAST_REPORT)[0]
     bo = pick(body, "bo/")
     assert 'code="huiBaoLeiXing"' not in bo, "快照不可用却把字段引出来了"
     assert "字段快照不可用" in comment_of(body), comment_of(body)[:300]

@@ -68,7 +68,35 @@ function switchMode(mode) {
   document.querySelectorAll(".mode").forEach((b) => b.classList.toggle("active", b.dataset.mode === mode));
   // 新建流程配置复用新建业务配置的工作区：导入/AI/预览/编辑完全同一套，
   // 只有导出时是否附带固定三步 XML 不同。
-  document.getElementById("mode-import").hidden = !(mode === "import" || mode === "workflow");
+  // 第 2 步预览 / 第 3 步出包是嵌在 #mode-import 里的子步骤：切去其他工作区时
+  // 它们必须跟着藏起来（以前只藏 #mode-import，但 #stepPreview/#result 的 hidden
+  // 不看模式，切到数据查询/系统设置后旧预览、旧结果页还挂在页面上）。
+  const inImport = mode === "import" || mode === "workflow";
+  document.getElementById("mode-import").hidden = !inImport;
+  // #stepPreview / #result 是 #mode-import 的子步骤：hidden 由 goStep 控制，
+  // 不看模式 → 切去其他工作区时旧预览/旧结果页还挂在页面上（mode_leak 实测）。
+  // 切走 → 全藏；回到新建工作区 → 按当前激活的步骤号恢复（第 1/2/3 步）。
+  window.__pp6SyncSubSteps = () => {
+    const inNow = window.__currentMode === "import" || window.__currentMode === "workflow";
+    const subSteps = ["stepInput", "stepPreview", "result"];
+    if (!inNow) {
+      subSteps.forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) el.hidden = true;
+      });
+      return;
+    }
+    // 当前步骤：.step.active 的 data-step；探针/旧页面可能没有 → 兜底第 1 步
+    const act = document.querySelector("#steps .step.active");
+    let cur = act ? Number(act.dataset.step) : 1;
+    if (!cur) cur = 1;
+    subSteps.forEach((id, i) => {
+      const el = document.getElementById(id);
+      if (el) el.hidden = i + 1 !== cur;
+    });
+  };
+  window.__currentMode = mode;
+  window.__pp6SyncSubSteps();
   document.getElementById("mode-patch").hidden = mode !== "patch";
   document.getElementById("mode-query").hidden = mode !== "query";
   document.getElementById("mode-settings").hidden = mode !== "settings";

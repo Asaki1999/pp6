@@ -3443,3 +3443,287 @@ def _():
     bo, _ = ai_bo.build_bo(
         {"name": "课题", "code": "chong_fu_biao_dan_ming_cheng_chao_chang_pin_yin_chuan", "fields": []})
     assert bo.code == "project", bo.code
+
+
+@case("BO95", "bo", "模型把原表同一条目输出两遍（短名 + 全名）→ 去重后才进 build_bo", "P0",
+      ["用户 2026-12 实测：产学研合作原表 25 条，模型输出 29 条（4 条重复），"
+       "短名与全名「对不上号」躲过了多重集缺失核对",
+       "归一同名 / 前缀 / sourceColumn 相同任一成立即同源 → 只留第一个，后面的丢掉",
+       "去重后 bo 字段数 = 源表字段数，build_bo 不再把编码撞成 xxx2",
+       "不误杀：原表本来就有两条同名（两个分组各一份「批件附件」）一条都不丢",
+       "去重必须出声：notice 点名被去掉的字段与它同源的那条"])
+def _():
+    import copy
+    import json as _json
+
+    from pp6kit import ai_bo, ai_sheet
+    from pp6kit.nlq import llm as _llm
+
+    # ① 条目清单型表：6 个条目，名字都带语义括号（产学研那 4 条就是这样）
+    rows = [
+        ["条目序号", "待填写条目", "功能设置", "选项"],
+        [1, "华润方签约法人单位*（必填）", "下拉选项，单选", "公司内部企业名称、研究院名称"],
+        [2, "合作方（高校、医院或科研机构等，需明确到具体学院、科室和部室）",
+         "手动输入文本", None],
+        [3, "创新平台名称（参考附件2，如有请填具体名称，其余填否）", "手动输入文本", None],
+        [4, "创新平台级别（可参考附件2）", "下拉选项，单选", "国家级、省部级、其他"],
+        [5, "合作模式（合作各方出资类型、比例、方式）", "下拉选项，单选", "资金、技术、人才"],
+        [6, "合作科学家", "手动输入文本", None],
+    ]
+    summary = ai_sheet.summarize(_raw_xlsx(rows))
+    sh = summary["sheets"][0]
+    assert sh["kind"] == "form", sh.get("kind")
+    assert len(sh["fields"]) == 6, len(sh["fields"])
+
+    # 模型的输出：先给短名，后面又照抄原表全名各来一遍（+ 一条半角右括号的抄写）
+    spec_json = {
+        "code": "industry_academia_cooperation",
+        "name": "产学研合作",
+        "fields": [
+            {"code": "signLegalUnit", "name": "华润方签约法人单位", "type": "dic",
+             "values": ["公司内部企业名称", "研究院名称"]},
+            {"code": "partner", "name": "合作方", "type": "varchar"},
+            {"code": "innovPlatformName", "name": "创新平台名称", "type": "varchar"},
+            {"code": "platformLevel", "name": "创新平台级别", "type": "dic",
+             "values": ["国家级", "省部级", "其他"]},
+            {"code": "coopPattern", "name": "合作模式", "type": "dic",
+             "values": ["资金", "技术", "人才"]},
+            {"code": "cooperScientist", "name": "合作科学家", "type": "varchar"},
+            # ↓ 照抄原表全名，重复输出
+            {"code": "partner",
+             "name": "合作方（高校、医院或科研机构等，需明确到具体学院、科室和部室）",
+             "type": "varchar"},
+            {"code": "innovPlatformName",
+             "name": "创新平台名称（参考附件2，如有请填具体名称，其余填否）", "type": "varchar"},
+            {"code": "platformLevel", "name": "创新平台级别（可参考附件2）", "type": "dic",
+             "values": ["国家级", "省部级", "其他"]},
+            {"code": "coopPattern", "name": "合作模式（合作各方出资类型、比例、方式）",
+             "type": "dic", "values": ["资金", "技术", "人才"]},
+            # ↓ 原表是全角右括号、模型抄成半角的第三次输出
+            {"code": "coopPattern", "name": "合作模式（合作各方出资类型、比例、方式)",
+             "type": "dic", "values": ["资金", "技术", "人才"]},
+        ],
+    }
+    calls: list[str] = []
+    specs: list[dict] = []
+
+    def fake_chat(cfg, msgs, timeout=120, max_tokens=0):
+        calls.append(msgs[-1]["content"])
+        if len(calls) == 1:
+            return _json.dumps(spec_json, ensure_ascii=False), {"model": "mock"}
+        return _json.dumps({"fields": []}, ensure_ascii=False), {"model": "mock"}
+
+    orig_build = ai_bo.build_bo
+
+    def spy_build(spec, pool=None, strict_objects=False, **kw):
+        specs.append(copy.deepcopy(spec))
+        return orig_build(spec, pool, strict_objects=strict_objects, **kw)
+
+    orig = (_llm.chat_any, ai_bo._pick_provider, ai_bo.build_bo)
+    _llm.chat_any = fake_chat
+    ai_bo._pick_provider = lambda cfg: {"name": "mock"}
+    ai_bo.build_bo = spy_build
+    try:
+        out = ai_sheet.analyze(summary, {}, known_objects=[])
+    finally:
+        _llm.chat_any, ai_bo._pick_provider, ai_bo.build_bo = orig
+
+    # ② 去重后的 spec 才送进 build_bo：11 条 → 6 条（短名那 6 条留下，全名的全丢掉）
+    assert len(specs) == 1, len(specs)
+    sent = [f["name"] for f in specs[0]["fields"]]
+    assert sent == ["华润方签约法人单位", "合作方", "创新平台名称", "创新平台级别",
+                    "合作模式", "合作科学家"], sent
+
+    # ③ bo 字段数 = 源表字段数，不再撞出 partner2 / platformLevel2 这种编码
+    assert len(out["bo"].fields) == len(sh["fields"]) == 6, len(out["bo"].fields)
+    assert [f.name for f in out["bo"].fields] == sent, [f.name for f in out["bo"].fields]
+    assert not any(f.code[-1:].isdigit() for f in out["bo"].fields), \
+        [f.code for f in out["bo"].fields]
+
+    # ④ 去重必须出声：点名被去掉的字段与它同源的那条
+    dupe = [n for n in out["notices"] if "同一条目输出了两遍" in n]
+    assert len(dupe) == 1, out["notices"]
+    note = dupe[0]
+    assert "已去掉重复字段" in note, note
+    assert "partner「合作方（高校" in note, note
+    assert "（与 partner「合作方」同源）" in note, note
+    # 半角右括号的抄写也被认成同一条目（原表是全角）
+    assert "合作模式（合作各方出资类型、比例、方式)」" in note, note
+    # 5 条都被点出来（没超过上限，不带「等 N 个」）
+    assert note.count("同源）") == 5 and "等 5 个" not in note, note
+    # 超过上限时只列 5 条，尾巴上补「等 N 个」
+    many = ai_sheet._dupe_notice(
+        [({"code": f"c{i}", "name": f"字段{i}"}, {"code": "k", "name": "字段"})
+         for i in range(7)])
+    assert many.count("同源）") == 5 and "等 7 个" in many, many
+
+    # ⑤ 去重放在缺失补齐之后：不多跑一轮，也就不会把刚去掉的全名补回来
+    assert len(calls) == 1, len(calls)
+
+    # ⑥ 不误杀：原表本来就有两条同名（生产批件 / 临床批件 各一份「批件附件」）
+    #    → 模型照着输出两条，一条都不许丢
+    c_rows = [
+        ["条目序号", "待填写条目", "功能设置", "选项", None, None, None, None, None],
+        [1, "批件类型*（必填）", "下拉选项，单选", "生产批件，临床批件",
+         None, None, None, None, None],
+        ["若为生产批件，则", None, None, None, None, "若为临床批件，则", None, None, None],
+        [2, "批件附件*（必填）", "上传附件，jpg、png、tiff、pdf等格式。", None,
+         None, 2, "批件附件*（必填）", "上传附件，jpg、png、tiff、pdf等格式。", None],
+        [3, "产品名称*（必填）", "文本（根据上传的文件AI自动识别，识别完成后请填报人核验）", None,
+         None, 3, "通知书编号*（必填）",
+         "文本（根据上传的文件AI自动识别，识别完成后请填报人核验）", None],
+        [4, "类别*（必填）", "单选（根据上传的文件AI自动识别，识别完成后请填报人核验）",
+         "中药/化药/生物药", None, 4, "规格",
+         "文本（根据上传的文件AI自动识别，识别完成后请填报人核验）", None],
+    ]
+    summary2 = ai_sheet.summarize(_raw_xlsx(c_rows))
+    assert ai_sheet._src_name_capacity(summary2)["批件附件"] == 2
+    spec2 = {"name": "批件", "fields": [
+        {"code": "a", "name": "批件附件", "type": "attachment"},
+        {"code": "b", "name": "批件附件", "type": "attachment"},
+    ]}
+    calls2: list[str] = []
+
+    def fake_chat2(cfg, msgs, timeout=120, max_tokens=0):
+        calls2.append(msgs[-1]["content"])
+        if len(calls2) == 1:
+            return _json.dumps(spec2, ensure_ascii=False), {"model": "mock"}
+        return _json.dumps({"fields": []}, ensure_ascii=False), {"model": "mock"}
+
+    orig = (_llm.chat_any, ai_bo._pick_provider)
+    _llm.chat_any = fake_chat2
+    ai_bo._pick_provider = lambda cfg: {"name": "mock"}
+    try:
+        out2 = ai_sheet.analyze(summary2, {}, known_objects=[])
+    finally:
+        _llm.chat_any, ai_bo._pick_provider = orig
+
+    assert len(out2["bo"].fields) == 2, [f.name for f in out2["bo"].fields]
+    assert not any("同一条目输出了两遍" in n for n in out2["notices"]), out2["notices"]
+
+    # 〔分组〕不同的同名字段一律不算同源（护栏写死在判定里，别的路径调用也一样）
+    assert not ai_sheet._same_source_field(
+        {"name": "批件附件", "section": "若为生产批件，则"},
+        {"name": "批件附件", "section": "若为临床批件，则"})
+    assert ai_sheet._same_source_field({"name": "合作方"}, {"name": "合作方（高校…）"})
+    assert ai_sheet._same_source_field({"name": "创新平台名称参考"},
+                                       {"name": "创新平台名称"})
+    # 前缀判定要求短名 ≥2 字：1 个字的绝不当前缀（免得把不相关字段合掉）
+    assert not ai_sheet._same_source_field({"name": "费"}, {"name": "费用合计"})
+
+
+@case("BO96", "bo", "省份/地区类字段被判成 number → 改回字符串；number 的 length 收敛到能建表的位数", "P0",
+      ["用户 2026-12 实测：导入后在目标系统点「生成表」报 bad SQL grammar，"
+       "CREATE TABLE ... province_ DECIMAL(200,0) —— AI 把「所在地区(省份)」判成 number、length 200",
+       "build_bo：地区/文本语义的名字 + type=number → varchar(200) 并出 notice",
+       "number 的 length > 38 → 默认 20 并出 notice；1..38 的合法值（10 / 22）原样保留",
+       "不误伤：办公面积/省级科普基地数量/入驻企业数 仍是 number；项目名称/项目地址 仍是 varchar",
+       "括号里带「单位」（项目工期(单位:分钟)）不算文本语义 —— 克隆要逐键一致",
+       "ai_sheet 与 ai_bo 共用同一份词表（不再各写一份）；resolved() 是最后一道闸"])
+def _():
+    from pp6kit import ai_bo, ai_sheet
+    from pp6kit.model import BoField
+
+    # ① 用户的真实输入：AI 原始输出 {"name":"所在地区(省份)","type":"number","length":100}
+    bo, notices = ai_bo.build_bo({"name": "孵化器平台", "fields": [
+        {"code": "province", "name": "所在地区(省份)", "type": "number", "length": 100},
+    ]})
+    f = bo.fields[0]
+    assert f.type_new == "varchar", (f.type_new, f.length)
+    assert f.length == 200, f.length                      # 用 varchar 的默认长度，不沿用数字的 100
+    hit = [n for n in notices if "所在地区(省份)" in n]
+    assert len(hit) == 1, notices
+    for kw in ("被判成「数字」", "地区/文本语义", "已改为「字符串」"):
+        assert kw in hit[0], hit[0]
+    # 包里的 200 那个版本（024-domestic_product_application / 017-incubator_platform 同款）
+    bo2, _ = ai_bo.build_bo({"name": "孵化器平台", "fields": [
+        {"code": "province", "name": "所在地区(省份)", "type": "number", "length": 200},
+    ]})
+    assert (bo2.fields[0].type_new, bo2.fields[0].length) == ("varchar", 200), bo2.fields[0]
+
+    # ② number 的 length 收敛：>38 → 默认 20，并出声
+    bo3, n3 = ai_bo.build_bo({"name": "合同", "fields": [
+        {"code": "amount", "name": "金额", "type": "number", "length": 200},
+        {"code": "year", "name": "立项年份", "type": "number", "length": 10},
+        {"code": "totalBudget", "name": "总预算", "type": "number", "length": 22},
+        {"code": "noLen", "name": "数量", "type": "number"},
+        {"code": "badLen", "name": "比例", "type": "number", "length": 0},
+    ]})
+    by = {x.code: x for x in bo3.fields}
+    # 编码会被 pm_terms 对齐成原生口径（金额→contractAmount），按字段名找更稳
+    by_name = {x.name: x for x in bo3.fields}
+    assert by_name["金额"].length == 20, by_name["金额"].length
+    assert by_name["金额"].type_new == "number", by_name["金额"].type_new
+    assert any("金额" in n and "超出数据库能建的位数上限" in n for n in n3), n3
+    # 1..38 的合法值一个都不许动：线上真实包里有 length=22 的「总预算」，
+    # 克隆/按项目覆盖要求逐键一致（tests/test_clone.py CLONE02、test_projlink.py PL53）
+    assert by_name["立项年份"].length == 10, by_name["立项年份"].length
+    assert by_name["总预算"].length == 22, by_name["总预算"].length
+    assert by_name["数量"].length == 20, by_name["数量"].length      # 缺省 → 默认
+    assert by_name["比例"].length == 20, by_name["比例"].length      # <=0 → 默认
+    # 超限的字段才出 notice，合法的 10 / 22 安静通过
+    assert not any("总预算" in n or "立项年份" in n for n in n3), n3
+
+    # ③ 不误伤：数字语义的名字一律留在 number
+    bo4, n4 = ai_bo.build_bo({"name": "平台", "fields": [
+        {"code": "officeArea", "name": "办公面积(平方米)", "type": "number", "length": 20},
+        {"code": "baseCount", "name": "省级科普基地数量", "type": "number", "length": 20},
+        {"code": "tenantCount", "name": "入驻企业数", "type": "number", "length": 20},
+        {"code": "firstSet", "name": "当年应用首台（套）", "type": "number", "length": 20},
+        {"code": "duration", "name": "项目工期(单位:分钟)", "type": "number", "length": 10},
+    ]})
+    by4 = {x.code: x for x in bo4.fields}
+    for code, name in (("officeArea", "办公面积(平方米)"), ("baseCount", "省级科普基地数量"),
+                       ("tenantCount", "入驻企业数"), ("firstSet", "当年应用首台（套）"),
+                       ("duration", "项目工期(单位:分钟)")):
+        assert by4[code].type_new == "number", (name, by4[code].type_new)
+    assert by4["duration"].length == 10, by4["duration"].length
+    assert not [n for n in n4 if "位数上限" in n or "已改为「字符串」" in n], n4
+
+    # ④ 不误伤：本来就是 varchar 的文本字段照旧（规则只对 number 生效）
+    bo5, n5 = ai_bo.build_bo({"name": "项目", "fields": [
+        {"code": "name", "name": "项目名称", "type": "varchar", "length": 200},
+        {"code": "addr", "name": "项目地址", "type": "varchar", "length": 120},
+    ]})
+    by5 = {x.name: x for x in bo5.fields}
+    assert (by5["项目名称"].type_new, by5["项目名称"].length) == ("varchar", 200), by5["项目名称"]
+    assert (by5["项目地址"].type_new, by5["项目地址"].length) == ("varchar", 120), by5["项目地址"]
+    assert not [n for n in n5 if "位数上限" in n or "已改为「字符串」" in n], n5
+
+    # ⑤ 词表同源：ai_sheet 用的就是 ai_bo 那一份，不存在两套口径
+    assert ai_sheet._NUM_FIELD_WORDS is ai_bo.NUM_FIELD_WORDS
+    assert ai_sheet._TEXT_FIELD_WORDS is ai_bo.TEXT_FIELD_WORDS
+    # BO93 的口径没被改坏：仍认数量/金额，仍不把文本/地区名当数字
+    assert ai_sheet._looks_numeric_field("项目经费总额（万元）", "")
+    assert not ai_sheet._looks_numeric_field("项目名称", "")
+    assert not ai_sheet._looks_numeric_field("所在地区(省份)", "")
+    # 新口径：数字词优先，地区词抢不走「省级科普基地数量」
+    assert ai_bo._looks_text_field("省级科普基地数量") == ""
+    assert ai_bo._looks_text_field("所在地区(省份)") == "所在地区"
+    assert ai_bo._looks_text_field("孵化器数量") == ""
+    # 〔对称性〕两个方向同一口径：带地区词的数量名**两边都认成数字**
+    # （_TEXT_FIELD_WORDS 里现在有「区域/城市」，不做数字优先就会被它们否掉）
+    for nm in ("区域面积", "城市数量", "区域企业数量"):
+        assert ai_sheet._looks_numeric_field(nm, "") is True, nm
+        assert ai_bo._looks_text_field(nm) == "", nm
+    assert ai_sheet._looks_numeric_field("所在地区", "") is False
+    assert ai_sheet._looks_numeric_field("所在地区(省份)", "") is False
+    # 括号里是长注记时里面的「比例」不算数字（BO93 的这条既有断言靠它）
+    assert ai_sheet._looks_numeric_field("合作模式（合作各方出资类型、比例、方式)", "") is False
+    # 括号里就是一个计量单位 → 算数字
+    assert ai_sheet._looks_numeric_field("项目经费总额（万元）", "") is True
+    assert ai_sheet._looks_numeric_field("授权专利（个）", "") is True
+
+    # ⑥ resolved() 是最后一道闸：不管哪个路径漏出来的 200，XML 里都不会写成 DECIMAL(200,0)
+    assert BoField(bo_code="x", code="p", name="省份", type_new="number",
+                   length=200).resolved()["length"] == 20
+    assert BoField(bo_code="x", code="b", name="总预算", type_new="number",
+                   length=22).resolved()["length"] == 22      # 合法值原样
+    # 脏长度不许抛异常：字符串 / 布尔 / 小数 / None 一律落默认 20
+    for dirty in ("200", "20", True, False, 20.5, None, "", "abc"):
+        got = BoField(bo_code="x", code="d", name="金额", type_new="number",
+                      length=dirty).resolved()["length"]
+        assert got == 20, (dirty, got)
+    # ⑦ 默认长度与字典一致：fieldtypes.json 里 number.length = 20
+    from pp6kit import fieldtypes
+    assert ai_bo._DEFAULT_LEN["number"] == fieldtypes.specs()["number"]["length"] == 20

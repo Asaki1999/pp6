@@ -9,10 +9,13 @@ from .model import (
     EMPTY_OPERATORS,
     HIDE_OPERATORS,
     LABEL_BY_OP,
+    NUMBER_DEFAULT_LEN,
+    NUMBER_MAX_LEN,
     TABLE_COLUMN_TYPES,
     Bo,
     BoField,
     Project,
+    number_length,
 )
 
 KEY_RE = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -918,8 +921,35 @@ def _validate_fields(bo: Bo, issues: list[Issue],
                 "error", w,
                 f"物理列名 {col} 是数据库关键字，建表会失败。改成 {col}_ 或换个名字",
             ))
-        if f.type_new == "number" and f.length and f.length > 38:
-            issues.append(Issue("warn", w, "number 长度过大"))
+        if f.type_new == "number" and f.length is not None:
+            # number 的 length 是 DECIMAL 的位数（见 model.NUMBER_MAX_LEN），超限由
+            # resolved() → model.number_length() 收敛成默认 20——所以这里必须判
+            # **收敛之后的最终值**，并说清后果。旧的写法是判 f.length 再套一句
+            # 「number 长度过大」：既没同时说清「按 20 生成」，判的又是收敛前的原始值，
+            # 迟早和 resolved() 的口径分叉（等于死规则）。
+            raw_len = f.length
+            final_len = number_length(raw_len)
+            # 判的是**归一化之后的整数**：Excel 里 length 常是字符串 "20"，它本身
+            # 合法、不该报「不合法」；只有归一化不出合法整数（或越界）才出声。
+            try:
+                if isinstance(raw_len, bool):
+                    norm = None
+                elif isinstance(raw_len, float) and raw_len.is_integer():
+                    norm = int(raw_len)
+                else:
+                    norm = int(str(raw_len).strip())
+            except (TypeError, ValueError):
+                norm = None
+            fits = norm is not None and 1 <= norm <= NUMBER_MAX_LEN
+            if not fits and final_len == NUMBER_DEFAULT_LEN:
+                if norm is not None and norm > NUMBER_MAX_LEN:
+                    msg = (f"number 长度 {norm} 超出数据库 DECIMAL 上限 "
+                           f"{NUMBER_MAX_LEN}，已按 {NUMBER_DEFAULT_LEN} 生成"
+                           f"（不改的话目标系统会按 DECIMAL({norm},0) 建列，直接 bad SQL grammar）")
+                else:
+                    msg = (f"number 长度 {raw_len!r} 不合法（应为 1..{NUMBER_MAX_LEN} 的整数），"
+                           f"已按 {NUMBER_DEFAULT_LEN} 生成")
+                issues.append(Issue("warn", w, msg))
         if f.field_name and not TABLE_RE.match(f.field_name.rstrip("_")):
             issues.append(Issue("warn", w, f"物理列名 {f.field_name} 不符合下划线风格"))
 

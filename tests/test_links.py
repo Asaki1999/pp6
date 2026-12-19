@@ -26,8 +26,20 @@ from tests._harness import case, field, pick, skip, texts, xlsx
 from tests._projfields import project_fields
 
 
+_LAST_REPORT: dict = {}
+
+
 def build(sheets: dict) -> bytes:
-    return webui.build_zip(xlsx(sheets))[0]
+    return webui.build_zip(xlsx(sheets), result=_LAST_REPORT)[0]
+
+
+def note_of(data: bytes) -> str:
+    """zip comment（短发布说明）+ 最近一次 build 的完整报告（提示 / 警告）。"""
+    import io
+    import zipfile
+
+    note = zipfile.ZipFile(io.BytesIO(data)).comment.decode("utf-8", "replace")
+    return note + "\n" + str(_LAST_REPORT.get("report") or "")
 
 
 def _form_xml(data: bytes, key: str) -> str:
@@ -518,7 +530,7 @@ def lnk15():
     assert rule["rule_id"] == conds[0]["rule_id"], (rule, conds[0])
 
     # ④ 自动纠正必须写进 notice：用户对着 Excel 里那个旧编码也能看懂发生了什么
-    note = zipfile.ZipFile(io.BytesIO(data)).comment.decode("utf-8", "replace")
+    note = note_of(data)
     assert "xiangMuLeiXing 已不存在（可能被对齐改名），已按「项目类型」绑定" in note, note[-800:]
 
 
@@ -676,7 +688,7 @@ def lnk17():
         # ④ 降级要说明原因：用户填了值来源就能拿回 linkdata。
         # 提示里的表名 2026-11-19 起改成「6.1_值来源 或 6_数据集」：值来源单独成表了，
         # 老工作簿写在 6_数据集 里的行仍然认，所以两个都提。
-        note = zipfile.ZipFile(io.BytesIO(data)).comment.decode("utf-8", "replace")
+        note = note_of(data)
         assert "控件「项目类型」改用对象选择器（该字段没有值来源；" \
                "需要联动/过滤请在 6.1_值来源 或 6_数据集 里建值来源）" in note, note[-800:]
 
@@ -724,7 +736,7 @@ def lnk19():
         ds = _ds_xml(data, "classification_value")
         assert 'from="pp_classification"' in re.search(r"<dataSet\b[^>]*>", ds).group(0)
         # 降级提示不该出现在这条路径上
-        note = zipfile.ZipFile(io.BytesIO(data)).comment.decode("utf-8", "replace")
+        note = note_of(data)
         assert "控件「项目类型」改用对象选择器" not in note, note[-400:]
 
 

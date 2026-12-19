@@ -2635,7 +2635,11 @@ def _():
     assert mark in css, "v16 层不见了"
     seg = css[css.rindex(mark):]
     assert "body.v3 .ai-edit { table-layout: auto; }" in seg
-    assert "table-layout: fixed" not in seg, "v16 不要再回到 fixed 布局（下拉/长度框会被压扁）"
+    # v22 起：业务对象只读表（.panel[data-panel="objects"] .tbl-wrap table）可以 fixed，
+    # 但预览表 .ai-edit 仍必须 auto（fixed 会把下拉/长度框压扁）
+    fixed_hits = [ln.strip() for ln in seg.splitlines()
+                  if "table-layout: fixed" in ln and ".ai-edit" in ln]
+    assert not fixed_hits, f"预览表 .ai-edit 回到了 fixed 布局：{fixed_hits}"
 
     # ② 名称列 min-width 220，编码列 120，长度列 100，类型列 72
     for nth, w in ((1, 220), (2, 120), (3, 120), (4, 100), (5, 72), (6, 96)):
@@ -2864,12 +2868,15 @@ def _():
     # 全选按钮排除已下线的 workflow
     assert 'm.count > 0 && m.code !== "workflow").map((m) => m.code));' in app
 
-    # ③ 部分勾选时 zip 注释写清「本次只导出」
-    buf, name = webui.build_zip(simple_package(), codes=["list"])
+    # ③ 部分勾选时报告写清「本次只导出」；zip 注释只留短发布说明 + 前缀
+    scope: dict = {}
+    buf, name = webui.build_zip(simple_package(), codes=["list"], result=scope)
     z = zipfile.ZipFile(io.BytesIO(buf))
     comment = z.comment.decode("utf-8", "replace")
-    assert "本次只导出：列表（共 1 / " in comment, comment
-    assert "其余未勾选" in comment
+    assert comment.startswith("CONFIG_SYNC_NOTE:"), comment
+    assert len(comment) <= 500, len(comment)
+    assert "本次只导出：列表（共 1 / " in scope["report"], scope["report"]
+    assert "其余未勾选" in scope["report"]
     assert z.namelist() == ["data_template/001-project_list.xml"], z.namelist()
 
     # ④ v19 样式层存在（文件末尾、自带 @media、不写旧主色字面量）
@@ -2967,3 +2974,566 @@ def _():
     # 模块勾选 onchange 里：重拉预检三件套
     seg = app.split('$$("#modList input[data-mod]")', 1)[1][:900]
     assert "state.scopeReport = null" in seg and "state.scopeStale = true" in seg and "scheduleScopeCheck()" in seg, seg
+
+
+@case("WEB89", "webui", "多表 Excel 批量分析：合并后真进第 3 步、运行中即时预览、续跑存档与统计口径（静态）", "P0",
+      ["用户 2026-12-18 原话：「我的 excel 有多张表的时候选择导出 zip 包没办法只选择业务对象 列表 表单这些 只能全选」",
+       "根因一：#aiBatchApply 原来绑 thenBuild:false → 只下载底稿 Excel，根本没进第 3 步出包页（模块筛选无从谈起）",
+       "根因二：分析运行中 #aiResult 全空、#aiBatchFoot 隐藏、#aiBatchSwitcher 隐藏；#btnToPack 还能点但只 toast「还没有预览内容，先生成」",
+       "根因三：页脚统计把 pending 写成「未完成」、未跑只算 skipped、共 N 张不随勾选变化；aiBatchApplyItems 没按 selected 过滤",
+       "根因四：续跑存档没存 fileName/fileSize → 重新选同一份文件装不回来，也没有恢复入口",
+       "根因五：switchMode 切去 query/settings/patch 时三步子区没藏干净（步骤泄漏到问数/设置页）",
+       "静态：ai_batch.js 的 thenBuild:true / aiBatchCounts 未跑口径 / selected 过滤 / 恢复条；app.js 的 syncAiNextLabel 批量分支；query.js 的 __pp6SyncSubSteps；style.css v20 层"])
+def _():
+    import re
+    from pathlib import Path
+
+    from pp6kit import webui
+    from tests._harness import simple_package
+
+    root = Path(__file__).resolve().parents[1]
+    static = root / "pp6kit" / "static"
+    batch = (static / "ai_batch.js").read_text(encoding="utf-8")
+    app = (static / "app.js").read_text(encoding="utf-8")
+    query = (static / "query.js").read_text(encoding="utf-8")
+    css = (static / "style.css").read_text(encoding="utf-8")
+
+    # ① 合并按钮必须真进第 3 步（thenBuild:true），且 finally 不再硬写死「核对完成，去出包 →」
+    foot = batch.split("function renderBatchFoot()", 1)[1][:2200]
+    assert "applyAiBoBatch({ thenBuild: true })" in foot, "合并按钮没走 thenBuild:true（只导出 Excel 不进出包页）"
+    assert 'if (btn) btn.onclick = () => applyAiBoBatch({ thenBuild: true });' in batch
+    ap = batch.split("async function applyAiBoBatch", 1)[1].split("\nfunction ", 1)[0]
+    assert "syncAiNextLabel" in ap, "applyAiBoBatch 的 finally 没把按钮文案交回 syncAiNextLabel"
+    assert 'if (b) b.textContent = "核对完成，去出包 →"' not in batch and \
+        'textContent = "核对完成，去出包 →"' not in batch.split("applyAiBoBatch", 1)[1][:4000], \
+        "applyAiBoBatch 仍硬写死「核对完成，去出包 →」（把 plPre 文案与批量闸门盖掉）"
+
+    # ② 未跑口径：待分析/运行中/跳过都算未跑；合并项按 selected 过滤
+    cnt = batch.split("function aiBatchCounts()", 1)[1][:900]
+    assert "c.unrun = c.other" in cnt and "c.other = c.pending + c.running + c.skipped" in cnt, \
+        "aiBatchCounts 未跑口径不对（未跑必须是 pending+running+skipped）"
+    items_fn = batch.split("function aiBatchApplyItems()", 1)[1][:700]
+    assert "aiBatch.selected.has(it.sheet)" in items_fn, "aiBatchApplyItems 没按当前勾选过滤"
+
+    # ③ 页脚统计文案 + 合并按钮禁用 + 未跑提示
+    assert "成功 ${c.ok} · 失败 ${c.failed} · 未跑 ${c.unrun}" in batch
+    assert "共 ${c.total} 张勾选的表" in batch
+    assert "ai-batch-unrun-hint" in batch
+    assert "${c.ok && !aiBatch.running ? \"\" : \"disabled\"}" in batch
+
+    # ④ 运行中即时预览：每张成功后立刻 aiBatchShowItem；首张成功就渲染
+    st = batch.split("async function aiBatchStart()", 1)[1][:3200]
+    assert "aiBatchShowItem(idx)" in st, "批量分析成功后没有即时显示预览"
+    assert "aiBatch.running = true" in st and "syncAiNextLabel" in st
+
+    # ⑤ 续跑：存档带指纹；同名同大小自动装回；不同名只提示不套用
+    assert "fileName: aiBatch.file ? aiBatch.file.name : \"\"" in batch
+    assert "function aiBatchSavedMatch" in batch and "? \"match\" : \"mismatch\"" in batch
+    assert 'aiBatchSavedMatch(sv) !== "mismatch"' in batch
+    assert "function aiBatchPeekSaved" in batch
+    assert 'id="sbRecover"' in batch and "恢复上次批次" in batch
+    assert "ai-batch-recover is-other" in batch
+    sync_items = batch.split("function aiBatchSyncItems()", 1)[1].split("\n/*", 1)[0]
+    assert "if (typeof syncAiNextLabel === \"function\") syncAiNextLabel();" in sync_items, \
+        "aiBatchSyncItems 末尾没调 syncAiNextLabel（全选/全不选后顶栏文案滞后）"
+
+    # ⑥ 顶栏「去出包」批量闸门：运行中禁用+文案；全不选禁用；成功 N 张 → 合并为底稿并出包
+    sync = app.split("function syncAiNextLabel()", 1)[1][:2600]
+    assert "正在分析 ${c ? (c.ok + c.failed) : 0}/${c ? c.total : 0} 张表…" in sync
+    assert "合并为底稿并出包（${okN} 张）→" in sync
+    assert "开始分析（${batch.selected.size} 张）→" in sync
+    assert "请先勾选要分析的表" in sync and "btn.disabled = true;" in sync
+    # 原有单张字面量保留
+    assert '"核对字段并出包 →"' in sync and '"核对完成，去出包 →"' in sync
+
+    # ⑦ applyAiBo 批量优先（1 张且无 d 也走批量）
+    ab = app.split("async function applyAiBo(", 1)[1][:900]
+    assert "batchOk >= 2 || (batchOk >= 1 && !d)" in ab
+
+    # ⑧ 步骤泄漏：switchMode 里定义了 __pp6SyncSubSteps，goStep 只在 import/workflow 工作区显示
+    assert "window.__pp6SyncSubSteps = () =>" in query
+    assert "window.__pp6SyncSubSteps();" in query, "switchMode 末尾没调 __pp6SyncSubSteps"
+    assert "window.__pp6SyncSubSteps && window.__pp6SyncSubSteps();" in app, "renderAll 末尾没调 __pp6SyncSubSteps"
+    assert 'window.__currentMode === "import" || window.__currentMode === "workflow"' in query
+    gs = app.split("function goStep(", 1)[1][:1200]
+    assert 'window.__currentMode === "import"' in gs and "const show = inImport();" in gs, \
+        "goStep 没按当前工作区收敛（query/settings 下步骤会泄漏）"
+
+    # ⑨ v20 样式层：末尾、自带断点、无 #1677ff、字号纪律
+    mark = "v20 批量表清单恢复条与「去出包」闸门提示（2026-12-18）"
+    assert mark in css, "v20 层不见了"
+    seg = css[css.rindex(mark):]
+    assert "body.v3 #aiSheetPick .ai-batch-recover" in seg
+    assert "body.v3 #aiBatchFoot .ai-batch-unrun-hint" in seg
+    assert "body.v3 #btnToPack:disabled" in seg
+    assert "@media (max-width: 1120px)" in seg and "@media (max-width: 720px)" in seg
+    assert "#1677ff" not in seg, "v20 层出现了旧主色字面量"
+    sizes = set(re.findall(r"font-size:\s*([0-9.]+)px", seg))
+    assert sizes <= {"12", "14", "16", "20", "24"}, f"v20 层字号越界：{sizes}"
+
+    # ⑩ 后端：build_zip 按模块过滤（只出列表）— 多表合并后的底稿同理
+    import io
+    import zipfile
+    buf, name = webui.build_zip(simple_package(), codes=["list"])
+    z = zipfile.ZipFile(io.BytesIO(buf))
+    assert all(n.endswith("_list.xml") for n in z.namelist()), z.namelist()
+
+
+@case("WEB90", "webui", "多表 Excel 批量分析浏览器实测：勾选表 → 合并 → 出包页只勾列表 → /api/build 头只带列表（--browser）", "P0",
+      ["用桩模型跑 3 张表（科技创新成果/专利申请/科技奖励），不调真实模型",
+       "全选后顶栏按钮变「开始分析（3 张）→」；运行中禁用且文案「正在分析 …/3 张表…」",
+       "跑完：预览即时出现、页脚「成功 3 · 失败 0 · 未跑 0 / 共 3 张勾选的表」；取消一张 → 共 2 张",
+       "点 #aiBatchApply（不是改代码手动调）→ 真进第 3 步出包页（#modList 出现）",
+       "取消业务对象/值来源/表单 → 摘要条「1 个：列表 N 项」、主按钮「下载导入包（列表）」",
+       "点下载 → POST /api/build 的 x-modules 头只有 [\"list\"]",
+       "切到问数模式 → 三步子区隐藏，切回 import 恢复",
+       "浏览器实测默认跳过；tools/regress.py --browser 才跑"])
+def _():
+    import base64
+    import shutil
+    from pathlib import Path
+
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception:  # noqa: BLE001
+        skip("没装 playwright：跳过浏览器实测段")
+    if not shutil.which("chrome") and not Path("/Applications/Google Chrome.app").exists():
+        skip("没装 Chrome")
+    if "--browser" not in __import__("sys").argv:
+        skip("浏览器实测默认跳过（tools/regress.py --browser 才跑）")
+
+    from pp6kit import ai_bo, ai_form, ai_list, ai_sheet, objects
+    from tests._harness import itemlist_xlsx
+
+    # 桩模型：不调真实模型，按表名返回固定对象
+    def rows(prefix):
+        return [[f"{prefix}名称", "手动输入文本", ""],
+                [f"{prefix}状态", "下拉选项", "草稿/进行中/已完成"]]
+
+    xlsx_bytes = itemlist_xlsx({"科技创新成果": rows("成果"), "专利申请": rows("专利"), "科技奖励": rows("奖励")})
+    table_code = {"科技创新成果": ("科技创新成果", "tech_achievement"),
+                  "专利申请": ("专利申请", "patent_apply"),
+                  "科技奖励": ("科技奖励", "tech_award")}
+
+    def gen_sheet(summary, cfg, known_objects=None, hint="", timeout=120):
+        name = summary["sheets"][0]["name"]
+        nm, code = table_code[name]
+        bo, notes = ai_bo.build_bo({"name": nm, "code": code, "fields": [
+            {"code": "mingCheng", "name": "名称", "type": "varchar", "length": 200},
+            {"code": "zhuangTai", "name": "状态", "type": "varchar", "length": 50}]}, known_objects or [])
+        return {"bo": bo, "notices": notes, "model": "stub", "seconds": 0.0, "sourceColumns": {}}
+
+    def gen_form(bo, cfg, form_name="", timeout=120):
+        form, notes = ai_form.build_form({"groups": [{"title": "基本信息", "fields": [f.code for f in bo.fields]}], "required": []},
+                                         bo, f"create_{bo.code}", name=f"新建{bo.name}")
+        return {"form": form, "notices": notes, "model": "stub", "seconds": 0.0}
+
+    def gen_list(bo, cfg, timeout=120):
+        lst, notes = ai_list.build_list({"columns": [f.code for f in bo.fields]}, bo)
+        return {"list": lst, "notices": notes, "model": "stub", "seconds": 0.0}
+
+    old = (ai_sheet.analyze, ai_form.generate, ai_list.generate, objects.code_taken)
+    ai_sheet.analyze, ai_form.generate, ai_list.generate = gen_sheet, gen_form, gen_list
+    objects.code_taken = lambda code: None
+    try:
+        with sync_playwright() as p:
+            b = p.chromium.launch(channel="chrome")
+            pg = b.new_context(viewport={"width": 1440, "height": 900}, accept_downloads=True).new_page()
+            pg.on("dialog", lambda d: d.accept())
+            build_headers = []
+            pg.on("request", lambda r: build_headers.append(r.headers.get("x-modules")) if "/api/build" in r.url else None)
+            pg.goto(server() + "/", wait_until="networkidle")
+            pg.evaluate("""async (b64) => {
+                const bin = atob(b64); const arr = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+                const f = new File([arr], "多表回归.xlsx", {type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"});
+                await handleAiSource(f);
+            }""", base64.b64encode(xlsx_bytes).decode())
+            pg.wait_for_selector("#aiSheetPick input[data-bsheet]", timeout=15000)
+            pg.wait_for_timeout(200)
+            pg.click("#sbAll")
+            pg.wait_for_timeout(150)
+            lbl = pg.evaluate("() => [document.querySelector('#btnToPack').disabled, document.querySelector('#btnToPack').textContent.trim()]")
+            assert lbl == [False, "开始分析（3 张）→"], lbl
+
+            pg.click("#sbRun")
+            # 桩模型秒回，固定 wait 40ms 会错过「运行中」窗口 → 用 MutationObserver 记录
+            # 顶栏按钮在分析期间出现过的全部文案与禁用状态
+            pg.evaluate("""() => {
+                window.__lblLog = [];
+                const b = document.querySelector('#btnToPack');
+                window.__lblLog.push([b.disabled, b.textContent.trim()]);
+                new MutationObserver(() => window.__lblLog.push([b.disabled, b.textContent.trim()]))
+                    .observe(b, {childList: true, attributes: true, attributeFilter: ['disabled']});
+            }""")
+            pg.wait_for_function("() => { const b = document.querySelector('#aiBatchApply'); return b && !b.disabled; }", timeout=30000)
+            pg.wait_for_timeout(150)
+            lbl_log = pg.evaluate("() => window.__lblLog")
+            assert any(d is True and "正在分析" in t and "/3 张表" in t for d, t in lbl_log), \
+                f"运行中顶栏按钮没出现过「正在分析 …/3 张表…」且禁用：{lbl_log}"
+            foot = pg.evaluate("() => document.querySelector('#aiBatchFoot').textContent.replace(/\\s+/g, ' ').trim()")
+            assert "成功 3 · 失败 0 · 未跑 0" in foot and "共 3 张勾选的表" in foot, foot
+            assert pg.evaluate("() => document.querySelector('#aiResult').innerHTML.length > 200"), "跑完预览区是空的"
+
+            # 取消一张（已成功的科技奖励）→ 页脚跟着勾选走
+            pg.click("#aiSheetPick input[data-bsheet='科技奖励']")
+            pg.wait_for_timeout(200)
+            foot2 = pg.evaluate("() => document.querySelector('#aiBatchFoot').textContent.replace(/\\s+/g, ' ').trim()")
+            assert "成功 2" in foot2 and "共 2 张勾选的表" in foot2, foot2
+            top2 = pg.evaluate("() => document.querySelector('#btnToPack').textContent.trim()")
+            assert "合并为底稿并出包（2 张）→" in top2, top2
+
+            # 真点页脚「合并为底稿」→ 进第 3 步出包页
+            pg.click("#aiBatchApply")
+            pg.wait_for_selector("#modList input[data-mod]", timeout=30000)
+            pg.wait_for_timeout(500)
+            steps = pg.evaluate("() => ['stepInput', 'stepPreview', 'result'].map((id) => document.getElementById(id).hidden)")
+            assert steps == [True, True, False], steps
+
+            # 出包页只留「列表」模块
+            for code in ("bo", "value", "form"):
+                cb = pg.locator(f'#modList input[data-mod="{code}"]')
+                if cb.count() and cb.is_checked():
+                    cb.click()
+            pg.wait_for_timeout(400)
+            bar = pg.evaluate("() => document.querySelector('#modSelBar').textContent.replace(/\\s+/g, ' ').trim()")
+            assert "1 个：列表" in bar, bar
+            top_pack = pg.evaluate("() => document.querySelector('#btnPackTop').textContent.trim()")
+            assert "下载导入包（列表）" in top_pack, top_pack
+
+            # 点主按钮下载：不等下载事件落盘，等 /api/build 的响应回来即可拿头
+            with pg.expect_response(lambda r: "/api/build" in r.url and r.status == 200, timeout=30000):
+                pg.click("#btnPackTop")
+            pg.wait_for_timeout(300)
+            assert build_headers, "没发出 /api/build 请求"
+            assert json.loads(build_headers[-1]) == ["list"], build_headers
+
+            # 切问数模式：三步子区全部隐藏；切回后按当前步骤恢复
+            pg.evaluate("() => { const el = document.querySelector('.mode[data-mode=\"query\"]'); if (el) el.click(); }")
+            pg.wait_for_timeout(300)
+            q_steps = pg.evaluate("() => ['stepInput', 'stepPreview', 'result'].map((id) => document.getElementById(id).hidden)")
+            assert q_steps == [True, True, True], q_steps
+            pg.evaluate("() => { const el = document.querySelector('.mode[data-mode=\"import\"]'); if (el) el.click(); }")
+            pg.wait_for_timeout(300)
+            back = pg.evaluate("() => ['stepInput', 'stepPreview', 'result'].map((id) => document.getElementById(id).hidden)")
+            assert back == [True, True, False], back
+            b.close()
+    finally:
+        ai_sheet.analyze, ai_form.generate, ai_list.generate, objects.code_taken = old
+
+
+@case("WEB91", "webui", "关联项目 + 对象名「课题」：自动值来源 key 避让成 project_value_2，不再因全局校验错误锁死下载；对象区可逐个查看", "P0",
+      ["用户 2026-12-18：「我去掉导出数据集 也他妈的不让我下载」截图：26 个对象合并后 2 个全局错误（数据集 project_value key 重复）→ 下载按钮永久禁用",
+       "根因：naming.WORDS 把「课题」翻成 project（NAM23/BO94 钉死不改）→ 自身值来源 key = project_value，撞了关联项目先建的「项目值来源 project_value」",
+       "blueprint.ensure_self_value_sources 新建时一律 self_value_key(..., taken) 避让包内已占用的 key → 课题值来源_2",
+       "最小复现：采购申请 关联项目=是 + 课题 research_subject → build_zip 成功、key 含 project_value / project_value_2 / purchase_apply_value",
+       "用户 26 表存档（fixtures/aiBatch_user_26.json）18 个 ok 合并带 pl_header({}) → parse_excel 0 error，18 个对象都在",
+       "「去掉导出数据集」：模块列表里 dataset 计数为 0（无行可勾），按钮灰与模块勾选无关",
+       "用户 2026-12-18：「合着我验证完只能看一个业务对象的数据呗」→ #objPick 每行加「查看」[data-obj-view] → viewObjectOnly 切「业务对象」页签只渲染该对象 + .obj-only-bar + #objOnlyAll；v22 样式层"])
+def _():
+    import copy
+    import io
+    import json as _json
+    import re
+    import zipfile
+    from pathlib import Path
+
+    from pp6kit import spec as S
+    from pp6kit import webui
+    from tests._harness import field, read_xlsx_rows, xlsx
+    from tests.test_projlink import pl_header, using
+    from tests.test_value import _cai_gou_sheets, _value_entries
+
+    # ① 最小复现：采购申请（关联项目=是）+ 课题（research_subject）
+    d = _cai_gou_sheets(关联项目="是")
+    d2 = copy.deepcopy(d)
+    d2[S.S_BO].append({"对象名称": "课题", "对象编码": "research_subject", "物理表名": "pp_research_subject",
+                       "对象类型": "object", "记录变更日志": "是", "流程驱动": "否"})
+    d2[S.S_FIELD] += [field("research_subject", "课题名称", "字符串"),
+                      field("research_subject", "项目名称", "字符串")]
+    with using():
+        body, name = webui.build_zip(xlsx(d2), projlink_header=pl_header({"cai_gou": {"linked": True}}))
+    vals = _value_entries(body)
+    assert "project_value" in vals, sorted(vals)
+    assert "project_value_2" in vals, f"课题自身值来源没避让 project_value：{sorted(vals)}"
+    assert "purchase_apply_value" in vals, sorted(vals)
+    # 两份都叫 project_value 是不允许的：包内 key 唯一
+    assert len(vals) == len(set(vals))
+    assert "课题值来源_2" in vals["project_value_2"], vals["project_value_2"][:300]
+
+    # ② 用户 26 表存档：18 个 ok 合并（带关联项目头）→ 0 error，全部对象在
+    fixture = Path(__file__).resolve().parent / "fixtures" / "aiBatch_user_26.json"
+    if fixture.is_file():
+        saved = _json.loads(fixture.read_text(encoding="utf-8"))
+        items = [{"sheet": it["sheet"], "bo": it["data"]["bo"],
+                  "form": it["data"].get("form"), "list": it["data"].get("list")}
+                 for it in saved["items"] if it.get("status") == "ok" and it.get("data")]
+        assert len(items) == 18, len(items)
+        raw, xname = webui.ai_apply_bo({"items": items}, None, [], pl_header({}))
+        assert xname.startswith("PP6-批量18个对象"), xname
+        # 合并后的 Excel 每个对象都写着「关联项目=是」
+        bo_rows = read_xlsx_rows(raw, S.S_BO)
+        linked = [r for r in bo_rows if str(r.get("关联项目") or "").strip() == "是"]
+        assert len(linked) == 18, f"合并后的底稿里只有 {len(linked)} 个对象写着「关联项目=是」"
+        out = webui.parse_excel(raw, pl_header({}))
+        errs = [i for i in out["issues"] if i["level"] == "error"]
+        assert not errs, f"合并后仍有 error：{[(e.get('boCode'), e.get('message')) for e in errs]}"
+        assert out["errorCount"] == 0, out["errorCount"]
+        assert len(out["objects"]) == 18, len(out["objects"])
+        assert {o["name"] for o in out["objects"]} >= {"课题", "产学研合作", "科技奖项"}
+        mods = {m["code"]: m for m in out["modules"]}
+        assert mods["dataset"]["count"] == 0, "数据集模块本就没有可勾的项（值来源归「选择器」）"
+        assert mods["value"]["count"] == 19, mods["value"]["count"]
+        assert any("课题值来源_2" == it for it in mods["value"]["items"]), mods["value"]["items"]
+        # 首页场景（不带任何对象筛选头）：build_zip 也能出包
+        with using():
+            zbody, zname = webui.build_zip(raw, projlink_header=pl_header({}))
+        names = zipfile.ZipFile(io.BytesIO(zbody)).namelist()
+        assert sum(1 for n in names if n.startswith("bo/")) >= 18, len(names)
+        assert sum(1 for n in names if n.startswith("form/")) >= 36, len(names)
+
+    # ③ 模块只勾列表（去掉数据集/选择器/业务对象…）也能出包：build_zip codes=["list"] 不受影响
+    with using():
+        lb, _ln = webui.build_zip(simple_package(), codes=["list"])
+    assert all(n.endswith("_list.xml") or not n.endswith(".xml") for n in zipfile.ZipFile(io.BytesIO(lb)).namelist())
+
+    # ④ 前端：对象区每行「查看」→ 只显示一个对象 + 显示全部
+    root = Path(__file__).resolve().parents[1]
+    sd = root / "pp6kit" / "static"
+    app = (sd / "app.js").read_text(encoding="utf-8")
+    css = (sd / "style.css").read_text(encoding="utf-8")
+    op = app.split("function renderObjectPick()", 1)[1].split("\nfunction ", 1)[0]
+    assert 'data-obj-view="${esc(bo.code)}"' in op and "objpick-pick" in op, "对象区行没有「查看」按钮"
+    vo = app.split("function viewObjectOnly(code)", 1)[1].split("\nfunction ", 1)[0]
+    assert 'state.objOnlyCode = code || ""' in vo and 'showResultTab("objects")' in vo and "renderObjects()" in vo
+    ro = app.split("function renderObjects()", 1)[1].split("\n/* 字段行", 1)[0]
+    assert "const shown = only ? [only] : objects;" in ro, "renderObjects 没按 objOnlyCode 过滤"
+    assert "panel.innerHTML = onlyBar +" in ro and "+ shown.map((bo) =>" in ro, "renderObjects 没用 shown"
+    assert 'id="objOnlyAll"' in ro and "显示全部 ${objects.length} 个对象" in ro
+    assert 'if (onlyAll) onlyAll.onclick = () => { state.objOnlyCode = ""; renderObjects(); };' in ro
+    assert "objOnlyCode: \"\"" in app and "state.objOnlyCode = \"\";" in app.split("function renderAll()", 1)[1][:6000], \
+        "换文件后 objOnlyCode 没有兜底清理"
+    # 只影响展示、不影响出包：X-Objects 仍来自 pickedObjects
+    assert "state.pickedObjects" in app.split("function buildHeaders(list)", 1)[1][:1200]
+    # v22 样式层：末尾、断点、字号、无旧主色
+    mark = "v22 第 3 步对象逐个查看（2026-12-18）"
+    assert mark in css, "v22 层不见了"
+    seg = css[css.rindex(mark):]
+    assert "body.v3 .objpick-pick" in seg and "body.v3 .objpick-row .objpick-view" in seg and ".obj-only-bar" in seg
+    assert "@media (max-width: 1120px)" in seg and "@media (max-width: 720px)" in seg
+    assert "#1677ff" not in seg, "v22 层出现了旧主色字面量"
+    sizes = set(re.findall(r"font-size:\s*([0-9.]+)px", seg))
+    assert sizes <= {"12", "14", "16", "20", "24"}, f"v22 层字号越界：{sizes}"
+
+
+@case("WEB92", "webui", "zip 注释只有短发布说明（≤500 字 / 一类「发布说明」）：大报告不进 comment，原生包同量级", "P0",
+      ["2026-12-18：26 对象包 comment 32,671 字节（301 行报告）→ 导入端 zip4j 报「压缩文件不合法,可能被损坏」",
+       "原生包 comment = 发布说明原文（样本 64/78 字节，页面输入框上限 500 字）",
+       "sync_note_bytes：CONFIG_SYNC_NOTE: + 一行摘要，按字符 ≤ 500",
+       "大对象量出包（多个对象 + 警告）comment 仍 ≤ 500 字符、无换行；完整报告在 result['report']"])
+def _():
+    import io
+    import zipfile
+    from pp6kit import webui, spec as S
+    from tests._harness import xlsx, field, _bo
+
+    # ① 纯函数：报告再长也只取首行 + 读取概况，按字符 ≤ 500
+    long_report = ("PowerProject 同步包生成报告\n生成时间: 2026-12-18 13:10:35\n\n"
+                   "读取概况: 业务对象=26  字段=415  表单=52  列表=26\n\n【包内清单】\n" +
+                   "  · 对象\n" * 500 + "警告:\n" + "  - ! " + "很长的警告" * 200 + "\n")
+    note = webui.sync_note_bytes(long_report).decode("utf-8")
+    assert note.startswith("CONFIG_SYNC_NOTE:"), note
+    assert "PowerProject 同步包生成报告" in note and "读取概况" in note, note
+    assert len(note) <= 500 and "\n" not in note, (len(note), note)
+    assert "很长的警告" not in note
+    short = webui.sync_note_bytes("补丁报告\n生成时间: 2026-12-18\n")
+    assert short.startswith(b"CONFIG_SYNC_NOTE:") and b"\n" not in short
+
+    # ② 出包：多对象 + 多条警告，comment 仍短；完整报告（含警告）在 result["report"]
+    bos = [_bo(**{"对象名称": f"对象{i}", "对象编码": f"obj{i}", "物理表名": f"pp_obj{i}"})
+           for i in range(1, 7)]
+    fields = []
+    for i in range(1, 7):
+        for j in range(1, 12):
+            fields.append(field(f"obj{i}", f"字段{j}", "字符串", 长度=200))
+    scope: dict = {}
+    buf, _name = webui.build_zip(xlsx({S.S_BO: bos, S.S_FIELD: fields}), result=scope)
+    z = zipfile.ZipFile(io.BytesIO(buf))
+    comment = z.comment.decode("utf-8")
+    assert comment.startswith("CONFIG_SYNC_NOTE:"), comment[:80]
+    assert len(comment) <= 500, (len(comment), comment[:200])
+    assert "\n" not in comment, "comment 不该再是多行报告"
+    assert "生成报告" in comment and "读取概况" in comment, comment
+    # 完整报告通道保住了：包内清单 / 提示 都在 result["report"]
+    rep = scope.get("report") or ""
+    assert "【包内清单】" in rep and "obj1" in rep, rep[:300]
+    assert len(rep) > len(comment) * 3, (len(rep), len(comment))
+    # 报告本身仍是合法 UTF-8、结构化（提示段还在）
+    assert "提示:" in rep or "警告:" in rep
+
+
+@case("WEB93", "webui", "桌面壳保存：成功/取消/被挡/写盘失败各有明确返回，前端不会把「没存下来」报成「已导出」", "P0",
+      ["2026-12-18 用户原话：「下载导入包点了确认之后 根本没下载下来」",
+       "根因：desktop_api._save 失败/取消/被另一个模态对话框挡住一律 return None；app.js saveBlob 里 `return true` 恒真 → buildZip 弹「已导出」并显示收尾条，文件却没落盘",
+       "修复：_save 返回 {path} / {cancelled} / {cancelled,reason} / {error}；saveBlob 只有拿到 path 才 true，取消 null、失败 false，调用方不弹「已导出」",
+       "回归：成功写盘 + 取消 + 被锁挡住 + 写盘失败四种结局"])
+def _():
+    import base64
+    import tempfile
+    import threading
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from pp6kit import desktop_api
+
+    data = base64.b64encode(b"PK\x03\x04hello").decode()
+
+    # save 成功会 _remember_dir() 改写用户「上次目录」：先备份，结束时还原
+    last_dir = desktop_api._LAST_DIR_FILE
+    had_dir = last_dir.exists()
+    saved_dir = last_dir.read_text(encoding="utf-8") if had_dir else None
+    try:
+        _save_cases(desktop_api, data)
+    finally:
+        if had_dir:
+            last_dir.write_text(saved_dir, encoding="utf-8")
+        elif last_dir.exists():
+            last_dir.unlink()
+
+
+def _save_cases(desktop_api, data):
+    import tempfile
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    # ① 成功：返回 {"path": 实际写出的文件}，文件真落盘
+    tmp = Path(tempfile.mkdtemp(prefix="pp6-save-"))
+    target = tmp / "out.zip"
+    api = desktop_api.DesktopApi()
+    api.bind(SimpleNamespace(create_file_dialog=lambda *a, **k: str(target)))
+    r = api.save_file("a.zip", data)
+    assert r.get("path") == str(target), r
+    assert target.exists() and target.read_bytes() == b"PK\x03\x04hello", "文件没写出来"
+
+    # ② 用户取消：显式 {"cancelled": True}，不再是 None
+    api.bind(SimpleNamespace(create_file_dialog=lambda *a, **k: None))
+    r = api.save_file("a.zip", data)
+    assert r == {"cancelled": True}, r
+
+    # ③ 被另一个原生对话框挡住：带 reason，前端显示「另一个文件对话框还开着…」
+    desktop_api._DIALOG_LOCK.acquire()
+    try:
+        r = api.save_file("a.zip", data)
+    finally:
+        desktop_api._DIALOG_LOCK.release()
+    assert r.get("cancelled") is True and r.get("reason"), r
+    assert "对话框" in r["reason"], r
+
+    # ④ 选完路径后写盘失败：{"error": ...}，且锁必须释放
+    api.bind(SimpleNamespace(create_file_dialog=lambda *a, **k: "/nonexistent-dir-pp6-xyz/out.zip"))
+    r = api.save_file("a.zip", data)
+    assert r.get("error") and "写入失败" in r["error"], r
+    assert not desktop_api._DIALOG_LOCK.locked(), "_DIALOG_LOCK 没释放"
+
+    # ⑤ 对话框本身抛异常：异常交回前端（前端 catch → 「保存失败：…」），锁必须释放
+    def boom(*a, **k):
+        raise RuntimeError("dialog exploded")
+    api.bind(SimpleNamespace(create_file_dialog=boom))
+    raised = False
+    try:
+        api.save_file("a.zip", data)
+    except RuntimeError:
+        raised = True
+    assert raised, "对话框异常被吞了"
+    assert not desktop_api._DIALOG_LOCK.locked(), "_DIALOG_LOCK 没释放"
+
+    # ⑥ 前端静态口径：saveBlob 不再无条件 return true
+    from pathlib import Path as _P
+    app = (_P(__file__).resolve().parents[1] / "pp6kit" / "static" / "app.js").read_text(encoding="utf-8")
+    seg = app.split("async function saveBlob(blob, filename) {", 1)[1].split("\n}", 1)[0]
+    assert 'if (res && res.path) { toast("已保存到 " + res.path, 6000); return true; }' in seg, seg
+    assert 'if (res && res.error) { toast("保存失败：" + res.error, 6000); return false; }' in seg, seg
+    assert 'res.cancelled' in seg and "已取消保存" in seg, seg
+    assert seg.count("return true") == 2, "桌面分支只能有 path 那一处 return true（另一处是浏览器分支）"
+    assert "保存失败：系统没有返回保存路径" in seg, "旧壳返回 null 时也要提示失败，不能静默当成功"
+    # 调用方只有拿到 true 才弹「已导出」/ 显示收尾条
+    build = app.split("async function buildZip(codes, trigger) {", 1)[1].split("\n}\n", 1)[0]
+    assert "if (await saveBlob(blob, name)) {\n      toast(list.length === 1" in build, build[-800:]
+    assert "if (await saveBlob(blob, name)) {\n      toast(list.length === 1" in build and "showNextStep(name);" in build
+
+
+@case("WEB94", "webui", "BO96 真回归：用户存档过一遍预览回传出包 → 所在地区(省份) 是 varchar(200)，包内 number 的 length 全部 ≤38", "P0",
+      ["用户 2026-12-18：26 对象包导入后点「生成表」报 bad SQL grammar（province_ DECIMAL(200,0)）",
+       "存档里就是真实用户数据：孵化器平台·所在地区(省份) 原样是 number / length=100 —— 修复必须发生在出包这条路上",
+       "预览回传 → _apply_ai_item → 生成的 Excel 里该字段是 varchar / 200，并出了提示",
+       "包内 bo/*.xml 逐个扫：number 属性的 length 一律 ≤38（真实 26 对象包里另有 024 的「当年应用首台（套）」也是 200）",
+       "这条用例盯的是 webui._apply_ai_item 那条路：BO96 ⑥ 只盯 resolved()，把这里的 settle_field 掐掉它照样绿"])
+def _():
+    import io
+    import json as _json
+    import re
+    import zipfile
+    import xml.etree.ElementTree as ET
+
+    from pp6kit import webui
+    from tests.test_projlink import pl_header, using
+
+    fixture = Path(__file__).resolve().parent / "fixtures" / "aiBatch_user_26.json"
+    if not fixture.is_file():
+        skip("缺少真实用户存档 fixtures/aiBatch_user_26.json")
+    saved = _json.loads(fixture.read_text(encoding="utf-8"))
+    ok = [it for it in saved["items"] if it.get("status") == "ok" and it.get("data")]
+    assert len(ok) >= 18, len(ok)
+
+    # ① 存档原文就是坏的（number / 100）：修复不能靠改样本，得靠出包这条路
+    raw_bo = next(it["data"]["bo"] for it in ok if it["data"]["bo"]["code"] == "incubator_platform")
+    raw_p = next(f for f in raw_bo["fields"] if f["code"] == "province")
+    assert raw_p["type"] == "number" and raw_p["length"] == 100, raw_p
+
+    # ② 整批预览回传 → 落成 Excel：province 变成 varchar / 200，并出声
+    items = [{"sheet": it["sheet"], "bo": it["data"]["bo"],
+              "form": it["data"].get("form"), "list": it["data"].get("list")} for it in ok]
+    notes: list[str] = []
+    raw, _name = webui.ai_apply_bo({"items": items}, None, notes, pl_header({}))
+    with using():
+        out = webui.parse_excel(raw, pl_header({}))
+    assert not [i for i in out["issues"] if i["level"] == "error"], out["issues"]
+    bo = next(o for o in out["objects"] if o["code"] == "incubator_platform")
+    got = next(f for f in bo["fields"] if f["code"] == "province")
+    assert (got["type"], got["length"]) == ("varchar", 200), got
+    assert any("所在地区(省份)" in n and "已改为「字符串」" in n for n in notes), notes
+    # 真·全量扫：18 个 ok 对象里没有 number 的 length 越界（另外 8 张表存档里没有数据）
+    over = [(o["code"], f["name"], f["length"]) for o in out["objects"] for f in o["fields"]
+            if str(f.get("type")) == "number" and (f.get("length") or 0) > 38]
+    assert not over, over
+
+    # ③ 真出包，扫包里的 bo/*.xml：number 属性的 length 一律 ≤38
+    with using():
+        zbody, _zname = webui.build_zip(raw, projlink_header=pl_header({}))
+    zf = zipfile.ZipFile(io.BytesIO(zbody))
+    ns = "{http://www.ankepower.com/iform-bo-def}"
+    num = 0
+    prov = None
+    for n in [x for x in zf.namelist() if re.match(r"^bo/\d+-.*\.xml$", x)]:
+        root = ET.fromstring(zf.read(n))
+        for at in root.iter(ns + "attribute"):
+            if at.get("code") == "province" and prov is None:
+                prov = (at.get("datatype"), at.get("dataTypeNew"), at.get("length"))
+            if at.get("dataTypeNew") != "number":
+                continue
+            num += 1
+            ln = int(at.get("length") or 0)
+            assert 0 < ln <= 38, f"{n} 的 {at.get('code')}（{at.get('name')}）number length={ln}"
+    assert num >= 60, f"只扫到 {num} 个 number 属性，扫描口径失效"
+    assert prov == ("varchar", "varchar", "200"), prov
+
+    # ④ 表单控件也要跟着字段类型走：预览回传的 form 里 province 原来还是 number 控件，
+    #    只改 bo 不改表单的话，界面是「文本字段绑数字控件」（用户 2026-12-18 指出）
+    import html as _html
+    import re as _re
+    form_xml = zf.read("form/051-create_incubator_platform.xml").decode("utf-8")
+    _i = form_xml.find("province")
+    assert _i >= 0, "包里没有孵化器平台的新建表单"
+    _seg = _html.unescape(form_xml[max(0, _i - 900):_i + 900])
+    _m = _re.search(r'"field_type":"([^"]+)","name":"province"', _seg)
+    assert _m and _m.group(1) in ("text", "textarea"), _m.group(0) if _m else "未找到 province 控件"

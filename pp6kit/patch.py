@@ -1278,8 +1278,10 @@ def build_patch(data: bytes, spec: dict) -> tuple[bytes, str, dict]:
             info.external_attr = original_attr
             kept += 1
         report = _report_text(spec, changed, kept, dropped, align_report)
-        # zip comment 上限 64KB，超了按字节截断（末尾半个汉字无害，读时 replace）
-        zout.comment = ("CONFIG_SYNC_NOTE:" + report).encode("utf-8")[:65000]
+        # zip comment 只放「发布说明」级别的短摘要（原生包同样只有几十字节，
+        # 页面输入框上限 500 字）；整份补丁报告不进 comment，走界面与响应 JSON。
+        from .webui import sync_note_bytes
+        zout.comment = sync_note_bytes(report)
 
     # 同一个对象的多份副本（重复推送）算一个对象，别写成「风险等6个对象」
     names = list(dict.fromkeys(o["name"] or o["code"] for o in chosen.values()))

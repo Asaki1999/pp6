@@ -788,6 +788,9 @@ def ensure_self_value_sources(project: Project) -> list[str]:
     notices: list[str] = []
     taken = {d.key for d in project.datasets}
     for bo in project.bos:
+        # 理想 key（``<对象名翻英文>_value``）只用于 ①「本包已有这个对象的同 key
+        # 值来源 → 复用」的判定；真正新建时一律用 ``self_value_key(..., taken)``
+        # 避让包内已占用的 key（见下面 ③ 的注释）。
         key = self_value_key(bo.code, name=bo.name)
         # 「本包已有这个对象的值来源」按**目标对象**判定，不按 key 字符串：
         # key 现在是「对象名翻英文」，与对象编码不再同族（见 _ds_targets_code）。
@@ -804,10 +807,14 @@ def ensure_self_value_sources(project: Project) -> list[str]:
             #    想换成英文 key：在 6.1_值来源 里把那一行的「值来源key」清空
             #    （留空 = 按新口径重新生成）。
             continue
-        if targets:
-            # ③ 只有用户手配的其它值来源（常带过滤）：那份不是「全部数据」的默认份，
-            #    不复用；但 key 万一撞上就往后排 _2（同一个对象可以有多份）。
-            key = self_value_key(bo.code, taken, name=bo.name)
+        # ① ② 都不命中 → 新建自身值来源：key 必须避让**包内已占用的全部 key**
+        #    （taken），不只是这个对象自己的那几份。反例（2026-12-18 用户 26 对象
+        #    批量包）：「课题」按词典翻成 project → 自身 key 也是 project_value，
+        #    与关联项目先建好的「项目值来源 project_value」撞车 → 两条全局校验
+        #    错误（boCode 为空）→ 出包按钮永久灰掉、取消任何模块对象都解不开。
+        #    targets 非空（用户手配的其它值来源，常带过滤）时也按同一份 taken 排：
+        #    那份不是「全部数据」的默认份，不复用，key 撞上就往后排 _2。
+        key = self_value_key(bo.code, taken, name=bo.name)
         ds = DataSet(
             key=key,
             name=value_source_name(bo.name, key),

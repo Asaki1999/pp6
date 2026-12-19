@@ -66,11 +66,16 @@ def _columns(xml: str) -> list[str]:
     return [c["name"] for c in json.loads(raw)]
 
 
+_LAST_REPORT: dict = {}
+
+
 def _notice(body: bytes) -> str:
+    """zip comment（短发布说明）+ 最近一次带 result 出包的完整报告。"""
     import io
     import zipfile
 
-    return zipfile.ZipFile(io.BytesIO(body)).comment.decode("utf-8", "replace")
+    note = zipfile.ZipFile(io.BytesIO(body)).comment.decode("utf-8", "replace")
+    return note + "\n" + str(_LAST_REPORT.get("report") or "")
 
 
 def _read_via_confirm(excel: bytes):
@@ -106,7 +111,7 @@ def _():
     断言的是用户能感知的形态：下拉框能选到本对象的数据，且返回结果带着
     整行的字段（联动才有东西可带），并且**没有**过滤条件（默认全量）。
     """
-    body = webui.build_zip(xlsx(_cai_gou_sheets()))[0]
+    body = webui.build_zip(xlsx(_cai_gou_sheets()), result=_LAST_REPORT)[0]
     values = _value_entries(body)
     assert "purchase_apply_value" in values, sorted(values)
     xml = values["purchase_apply_value"]
@@ -277,7 +282,8 @@ def _():
     data = _cai_gou_sheets(关联项目="是")
     with using():
         body = webui.build_zip(xlsx(data), codes=["bo", "form"],
-                               projlink_header=pl_header({"cai_gou": {"linked": True}}))[0]
+                               projlink_header=pl_header({"cai_gou": {"linked": True}}),
+                               result=_LAST_REPORT)[0]
     values = _value_entries(body)
     assert not values, sorted(values)                 # 包里一份值来源都没有
     # 包里任何一个控件都不许再挂 linkdata（它的 linkdata 键指向的是一份
@@ -336,10 +342,10 @@ def _():
       ["幂等提示", "确认版 Excel 再出包"])
 def _():
     excel = xlsx(_cai_gou_sheets())
-    first = _notice(webui.build_zip(excel)[0])
+    first = _notice(webui.build_zip(excel, result=_LAST_REPORT)[0])
     assert "已生成自身选择器" in first, first[:400]
     confirm = _read_via_confirm(excel)
-    second = _notice(webui.build_zip(confirm)[0])
+    second = _notice(webui.build_zip(confirm, result=_LAST_REPORT)[0])
     assert "已生成自身选择器" not in second, second[:400]
 
 
@@ -497,7 +503,7 @@ def _():
     data = _cai_gou_sheets()
     data[S.S_VALUE] = [{"值来源key": "unknown_value", "名称": "未知对象值来源",
                         "对象编码": "pp_unknown_thing"}]
-    body = webui.build_zip(xlsx(data))[0]
+    body = webui.build_zip(xlsx(data), result=_LAST_REPORT)[0]
     xml = _value_entries(body)["unknown_value"]
     assert 'datasetKey="unknown_thing"' in xml, xml[:400]
     assert 'boCode="unknown_thing"' in xml, xml[:400]
@@ -633,7 +639,8 @@ def _():
     """
     with using():
         body = webui.build_zip(xlsx(_cai_gou_sheets(关联项目="是")), codes=["bo", "form"],
-                               projlink_header=pl_header({"cai_gou": {"linked": True}}))[0]
+                               projlink_header=pl_header({"cai_gou": {"linked": True}}),
+                               result=_LAST_REPORT)[0]
     note = _notice(body)
     assert "不含任何值来源" in note, note[-800:]
     assert "改用对象选择器" in note, note[-800:]
@@ -815,7 +822,7 @@ def _():
         S.S_FORMFIELD: [{"表单key": "create_yusuan", "字段编码": "name",
                          "显示标签": "名称", "控件类型": "text"}],
     }
-    body = webui.build_zip(xlsx(data))[0]
+    body = webui.build_zip(xlsx(data), result=_LAST_REPORT)[0]
     values = _value_entries(body)
     assert "project_budget_kemu_value" in values, sorted(values)
     xml = values["project_budget_kemu_value"]
@@ -1039,7 +1046,7 @@ def _():
         S.S_FORMFIELD: [{"表单key": "create_dianjian", "字段编码": "name",
                          "显示标签": "名称", "控件类型": "text"}],
     }
-    body = webui.build_zip(xlsx(data))[0]
+    body = webui.build_zip(xlsx(data), result=_LAST_REPORT)[0]
     values = _value_entries(body)
     assert sorted(values) == ["equipment_dianjian_value"], sorted(values)
     # 「记录」是 _NOISE 尾巴，不参与命名，也不该被算成兜底

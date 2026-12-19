@@ -475,11 +475,16 @@ def _():
         with zipfile.ZipFile(allp.path) as z:
             names = z.namelist()
         assert names and all(not n.startswith("workflow/") for n in names), names
-    # 包注释里要说明不再生成流程 XML，否则用户会以为包里漏了流程
-    body, _name = webui.build_zip(xlsx(sheets([START, APPROVE, PASS])), ["bo", "workflow"])
+    # 完整报告里要说明不再生成流程 XML，否则用户会以为包里漏了流程
+    # （2026-12-18 起 zip comment 只留一行短发布说明，完整报告在 result["report"]）
+    scope: dict = {}
+    body, _name = webui.build_zip(xlsx(sheets([START, APPROVE, PASS])), ["bo", "workflow"],
+                                  result=scope)
     with zipfile.ZipFile(io.BytesIO(body)) as z:
         comment = (z.comment or b"").decode("utf-8", "ignore")
-    assert "不再生成流程 XML" in comment, comment[-300:]
+    assert comment.startswith("CONFIG_SYNC_NOTE:"), comment
+    report = (scope.get("report") or "") + "\n" + comment
+    assert "不再生成流程 XML" in report, report[-300:]
 
 
 @case("WF17", "workflow", "五类节点的 Properties 键序与样本 v30 逐字一致（更正 #1 / #2）", "P0",

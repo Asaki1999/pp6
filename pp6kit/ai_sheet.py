@@ -1728,15 +1728,11 @@ def avoid_dict_key_clash_batch(bos) -> list[str]:
 # 条目清单里功能设置写「手动输入文本」但实际是数量/金额的字段：靠名字/分组判定。
 # 文档常见写法：数字项也写「手动输入文本」，模型时对时错（同一张表连跑 4 次
 # 有一次全 varchar、一次全 number）→ 不能只靠提示词，解析层给一个确定口径。
-_NUM_FIELD_WORDS = ("金额", "万元", "亿元", "数量", "人数", "人次", "次数",
-                    "年限", "面积", "比例", "百分比", "%", "个)", "个）", "件)", "件）",
-                    "份)", "份）", "台)", "台）", "套)", "套）", "项)", "项）",
-                    "种)", "种）", "家)", "家）", "平方米", "亩", "倍数",
-                    "总额", "总数", "总量", "合计", "累计")
-_TEXT_FIELD_WORDS = ("名称", "地址", "位置", "备注", "说明", "描述", "概况",
-                     "内容", "情况", "简介", "姓名", "邮箱", "网址", "电话", "编号",
-                     "文号", "证书号", "标准号", "注册号", "登记号", "方式", "类型",
-                     "类别", "模式", "角色", "级别", "等级", "来源", "依据", "单位")
+# 两张词表的**唯一来源**在 ai_bo（BO96 起统一）：那边用同一份表做反方向的纠正
+# （number → varchar，AI 把省份/地区判成数字）。这里只是别名，别在本文件再改词表——
+# 改一处不改另一处，就会出现「A 处判数字、B 处判文本」的自相矛盾。
+_NUM_FIELD_WORDS = ai_bo.NUM_FIELD_WORDS
+_TEXT_FIELD_WORDS = ai_bo.TEXT_FIELD_WORDS
 
 
 def _looks_numeric_field(label: str, section: str) -> bool:
@@ -1745,14 +1741,15 @@ def _looks_numeric_field(label: str, section: str) -> bool:
     只看字段名（不看父条目/分组名——「合作模式（合作各方出资类型、比例、
     方式）」里带「比例」，按分组判会误伤）。纯文本（名称/地址/备注/方式/
     类型…）一律不认，免得把「项目名称」翻成 number。
-    例：「项目经费总额（万元）」「中试验证设备原值（万元）」「输出技术（份数）」。
+    例：「项目经费总额（万元）」「中试验证设备原值（万元）」「区域企业数量」。
+
+    判定口径与 ai_bo._looks_text_field **对称**（同一个 ai_bo.has_numeric_semantic）：
+    **数字词优先**——名字里有数量/金额词就直接算数字，不会被「区域/城市/省份」
+    这类地区词否掉（否则「区域面积」「城市数量」「区域企业数量」会被判成文本，
+    又退回 varchar）；数字词只看主干 + 括号里的纯计量单位（「（万元）」算，
+    「（…出资类型、比例、方式)」里的「比例」不算）。
     """
-    name = (label or "").strip()
-    if not name:
-        return False
-    if any(w in name for w in _TEXT_FIELD_WORDS):
-        return False
-    return any(w in name for w in _NUM_FIELD_WORDS)
+    return ai_bo.has_numeric_semantic(label)
 
 
 def _fix_manual_text_numbers(spec: dict, summary: dict) -> list[str]:
@@ -1784,7 +1781,10 @@ def _fix_manual_text_numbers(spec: dict, summary: dict) -> list[str]:
                 continue
             if _looks_numeric_field(label, str(f.get("section") or "")):
                 target["type"] = "number"
-                target.setdefault("length", 20)
+                # 类型从文本翻成数字时，length 必须一起换口径：原来的 200 是**字符**
+                # 长度，number 的 length 是 DECIMAL 的**位数**，沿用过去会长成
+                # DECIMAL(200,0) 建不了表（BO96 的同一个坑）。所以这里统一给默认值 20。
+                target["length"] = ai_bo.NUMBER_DEFAULT_LEN
                 notes.append(
                     f"字段「{label}」功能设置写的是「{func}」，但名称/分组是数量或金额语义，"
                     f"已按数字处理")
@@ -1818,6 +1818,200 @@ def _apply_cascade_hints(spec: dict, summary: dict, notices: list[str]) -> None:
                 notices.append(
                     f"字段「{label}」的候选值按说明里的「父：子」分组还原"
                     f"（{'、'.join(list(groups)[:4])}→…），父值不会出现在子字段里")
+
+
+# ------------------------------------------------- 模型「同源重复字段」剔除
+# 「科技创新成果数据配置项.xlsx」实测（26 张条目清单表，deepseek-flash）：
+# 模型把原表**同一条目**输出了两遍——前面给短名，后面又照抄原表全名：
+#     partnerOrg｜合作方（高校、医院或科研机构等，需明确到具体学院、科室和部室）
+#     platformName2｜创新平台名称（参考附件2 ，如有请填具体名称，其余填否）
+# 短名与全名「对不上号」，analyze 里的多重集缺失核对认不出它们是一回事；
+# 到 ai_bo.build_bo 里 _norm_field_code 又撞码自动加序号「2」→
+# 原表 25 个条目变成了 29 个字段，用户预览/存档里凭空多出 4 个。
+# 这里在 spec 进 build_bo 之前把同源重复的那几条剔掉，并出声提示。
+
+# 前缀判定要求的最短短名长度：「合作方」是「合作方（高校…）」的前缀才认，
+# 1 个字的（「费」「数」）绝不当前缀，免得把不相关的字段合掉。
+DUP_NAME_SHORT_MIN = 2
+# notice 里最多列几个被剔掉的字段（多了只报个数，避免提示刷屏）
+DUP_NOTICE_LIST_MAX = 5
+# notice 里单个字段名的截断长度
+DUP_NOTICE_NAME_MAX = 24
+
+
+def _norm_dup_name(name) -> str:
+    """字段名归一化（判「是不是同一个原表条目」用）。
+
+    - 括号（半角/全角一视同仁）**连同里面的内容**一起丢掉：
+      「合作模式（合作各方出资类型、比例、方式)」→「合作模式」——
+      原表写全角右括号、模型抄成半角，也认成同一个条目；
+    - 去掉空白、星号（必填标记），统一小写。
+    """
+    out: list[str] = []
+    depth = 0
+    for ch in str(name or ""):
+        if ch in "(（":
+            depth += 1
+            continue
+        if ch in ")）":
+            depth = max(0, depth - 1)
+            continue
+        if depth:
+            continue
+        out.append(ch)
+    s = "".join(out).replace("*", "")
+    s = re.sub(r"\s+", "", s)
+    return s.lower()
+
+
+def _spec_field_list(spec: dict) -> list:
+    """模型 JSON 里的字段列表（两种结构都认）。
+
+    `{"fields": [...]}`（常规）与 `{"bo": {"fields": [...]}}`（截断修复后偶发）。
+    返回的是**列表本体**，调用方可以就地改。
+    """
+    got = spec.get("fields")
+    if isinstance(got, list) and got:
+        return got
+    nested = (spec.get("bo") or {}).get("fields") if isinstance(spec.get("bo"), dict) else None
+    if isinstance(nested, list):
+        return nested
+    return got if isinstance(got, list) else []
+
+
+def _src_name_capacity(summary: dict) -> dict[str, int]:
+    """概要里每个归一化名字**最多**能对应几个原表条目（容量上限）。
+
+    这是「不误杀」的主护栏：原表本来就有两条同名字段时（生产批件/临床批件
+    各一份「批件附件」），模型输出两个同名**不是重复**。
+    名字在概要里找不到的（模型自己编的）不进这张表，也走不到剔除。
+    """
+    cap: dict[str, int] = {}
+    for sh in summary.get("sheets") or []:
+        for f in sh.get("fields") or []:
+            keys = {_norm_dup_name(f.get("label")), _norm_dup_name(f.get("alias"))}
+            for k in keys:
+                if k:
+                    cap[k] = cap.get(k, 0) + 1
+        for c in sh.get("columns") or []:
+            k = _norm_dup_name(c.get("header"))
+            if k:
+                cap[k] = cap.get(k, 0) + 1
+    return cap
+
+
+def _dup_anchor_key(name, cap: dict[str, int]) -> str:
+    """这个名字该按哪个归一化键去数容量。
+
+    名字本身在概要里 → 就用它；不在（模型把括号里的内容原样抄成了一个更长的
+    名字，如「创新平台名称参考附件2」）→ 取「最长的前缀键」归到对应条目上。
+    """
+    key = _norm_dup_name(name)
+    if not key:
+        return ""
+    if key in cap:
+        return key
+    best = ""
+    for k in cap:
+        if len(k) >= DUP_NAME_SHORT_MIN and key.startswith(k) and len(k) > len(best):
+            best = k
+    return best
+
+
+def _same_source_field(a: dict, b: dict) -> bool:
+    """两个字段是不是「同一个原表条目被模型输出了两遍」。
+
+    三条任一成立即算同源（优先级从高到低）：
+    1. 名字归一化后相同；
+    2. 名字归一化后一方是另一方的前缀（短名 ≥DUP_NAME_SHORT_MIN 字，
+       且必须是**完整前缀**，不是任意子串）；
+    3. `sourceColumn` 两者都给了且完全一致（辅助依据：模型经常不输出它）。
+
+    护栏：两条的 `section`（〔分组〕）都给了且**不同** → 一律当成两个字段。
+    「生产批件·批件附件」和「临床批件·批件附件」本来就各是一份，不能合并。
+    """
+    sec_a = str(a.get("section") or "").strip()
+    sec_b = str(b.get("section") or "").strip()
+    if sec_a and sec_b and sec_a != sec_b:
+        return False
+    sc_a = str(a.get("sourceColumn") or "").strip()
+    sc_b = str(b.get("sourceColumn") or "").strip()
+    if sc_a and sc_b and sc_a == sc_b:
+        return True
+    na, nb = _norm_dup_name(a.get("name")), _norm_dup_name(b.get("name"))
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    short, long_ = (na, nb) if len(na) <= len(nb) else (nb, na)
+    return len(short) >= DUP_NAME_SHORT_MIN and long_.startswith(short)
+
+
+def _field_ref(raw: dict) -> str:
+    """notice 里指代一个字段：`编码「名称」`（没给编码就只给「名称」）。"""
+    code = str(raw.get("code") or "").strip()
+    name = str(raw.get("name") or "").strip()
+    if len(name) > DUP_NOTICE_NAME_MAX:
+        name = name[:DUP_NOTICE_NAME_MAX] + "…"
+    return f"{code}「{name}」" if code else f"「{name}」"
+
+
+def _dupe_notice(dropped: list[tuple[dict, dict]]) -> str:
+    """被剔掉的重复字段 → 一条给人看的说明（最多列 DUP_NOTICE_LIST_MAX 个）。"""
+    parts = [f"{_field_ref(gone)}（与 {_field_ref(keep)}同源）"
+             for gone, keep in dropped[:DUP_NOTICE_LIST_MAX]]
+    tail = ""
+    if len(dropped) > DUP_NOTICE_LIST_MAX:
+        tail = f" 等 {len(dropped)} 个"
+    return ("模型把原表同一条目输出了两遍，已去掉重复字段："
+            + "、".join(parts) + tail)
+
+
+def _drop_same_source_dupes(spec: dict, summary: dict) -> list[str]:
+    """把模型重复输出的「同一个原表条目」剔掉（就地改 spec，返回提示）。
+
+    保留**第一个**出现的（模型先给的那条，通常就是主字段），后面的丢掉。
+    判定与护栏见 `_same_source_field`；另加两条「不误杀」的硬条件：
+
+    - 只在「容量耗尽」时才丢：原表里这个名字本来只有 1 条（`_src_name_capacity`），
+      模型却给了 ≥2 条 → 多出来的才是重复；原表本来就有 2 条同名的，
+      模型给 2 条是照着原表来的，一条都不丢；
+    - 只丢「真能和已保留的某个字段对上号」的：`_same_source_field` 不成立就留着。
+
+    为什么必须放在**缺失补齐之后**：补齐是按名字多重集比对的。先去重，
+    概要里的全名条目就没字段对得上了 → 再补一轮，模型把它原样补回来
+    （25 → 29 的问题当场复发）。放在补齐之后、build_bo 之前只扫一遍，最省一次模型调用。
+    """
+    fields = _spec_field_list(spec)
+    if len(fields) < 2:
+        return []
+    cap = _src_name_capacity(summary)
+    kept: list = []
+    used: dict[str, int] = {}
+    dropped: list[tuple[dict, dict]] = []
+    for raw in fields:
+        if not isinstance(raw, dict):
+            kept.append(raw)
+            continue
+        key = _dup_anchor_key(raw.get("name"), cap)
+        limit = cap.get(key, 0) if key else 0
+        dup_of = None
+        if limit and used.get(key, 0) >= limit:
+            # 容量已满：只有能和已保留的字段对上号才算重复（对不上就是另一个字段）
+            for other in kept:
+                if isinstance(other, dict) and _same_source_field(other, raw):
+                    dup_of = other
+                    break
+        if dup_of is not None:
+            dropped.append((raw, dup_of))
+            continue
+        kept.append(raw)
+        if key:
+            used[key] = used.get(key, 0) + 1
+    if not dropped:
+        return []
+    fields[:] = kept
+    return [_dupe_notice(dropped)]
 
 
 def analyze(summary: dict, cfg: dict, known_objects: list | None = None,
@@ -1953,10 +2147,16 @@ def analyze(summary: dict, cfg: dict, known_objects: list | None = None,
     _apply_cascade_hints(spec, summary, _cascade_notes)
     _cascade_notes.extend(_fix_manual_text_numbers(spec, summary))
 
+    # 模型把原表同一条目输出了两遍（短名 + 照抄原表的全名）→ 剔掉同源重复的那几条。
+    # 必须放在**缺失补齐之后、build_bo 之前**：补齐是按名字多重集比对的，先去重
+    # 会让概要里的全名条目「对不上号」→ 再补一轮又被原样补回来（25 → 29 复发）。
+    _dupe_notes = _drop_same_source_dupes(spec, summary)
+
     # values（候选值）在 build_bo 里统一落到 choices，这里不再单独处理
     bo, notices = ai_bo.build_bo(spec, pool, strict_objects=True)
     # 读表阶段就发现的问题（截断 / 混合表下半部分被忽略）不能等到出包才说
-    notices = list(summary.get("notices") or []) + _cascade_notes + notices
+    notices = (list(summary.get("notices") or []) + _cascade_notes
+               + _dupe_notes + notices)
     notices.extend(_avoid_dict_key_clash(bo))
     # 级联字段的分组候选值若被模型拍平，单独补一轮归属映射
     notices.extend(ai_bo.fix_cascade_groups(bo, cfg))
@@ -1964,13 +2164,17 @@ def analyze(summary: dict, cfg: dict, known_objects: list | None = None,
     # （用户 2026-11-17：「表格里面的列名你不会帮我添加吗」）
     notices.extend(ai_bo.fill_table_columns(bo, cfg, hint=hint))
 
-    # 把「来源列」还给前端，预览时能对照原表
+    # 把「来源列」还给前端，预览时能对照原表。
+    # 基于**去重之后**的 spec.fields：被剔掉的同源重复字段不该再出现在来源列里
+    # （否则预览里还挂着一个已经被删掉的字段名）。
     src = {}
-    for raw in (spec.get("fields") or []):
-        sc = (raw.get("sourceColumn") or "").strip()
+    for raw in _spec_field_list(spec):
+        if not isinstance(raw, dict):
+            continue
+        sc = str(raw.get("sourceColumn") or "").strip()
         if sc:
-            src[(raw.get("code") or "").strip()] = sc[:60]
-            src[(raw.get("name") or "").strip()] = sc[:60]
+            src[str(raw.get("code") or "").strip()] = sc[:60]
+            src[str(raw.get("name") or "").strip()] = sc[:60]
 
     dic_missing = [f.name for f in bo.fields if f.type_new == "dic" and not f.choices]
     if dic_missing:

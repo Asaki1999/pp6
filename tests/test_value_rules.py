@@ -88,7 +88,8 @@ SL_SQL = "project_id_ = {{params:objectId}}"
 
 def _build(cell):
     """出包 → (值来源 XML, 表单 XML, 包注释)。"""
-    body = webui.build_zip(xlsx(_sheets(cell)))[0]
+    result: dict = {}
+    body = webui.build_zip(xlsx(_sheets(cell)), result=result)[0]
     tpl = form = None
     for name, text in texts(body).items():
         if name.startswith("data_template/") and 'type="valueSource"' in text \
@@ -99,6 +100,8 @@ def _build(cell):
     assert tpl is not None and form is not None, sorted(texts(body))
     with zipfile.ZipFile(io.BytesIO(body)) as zf:
         note = (zf.comment or b"").decode("utf-8", "replace")
+    # 完整报告（提示 / 警告）走 result，不再进 zip comment
+    note = note + "\n" + str(result.get("report") or "")
     return tpl, form, note
 
 

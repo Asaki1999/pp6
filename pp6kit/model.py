@@ -503,6 +503,45 @@ from . import fieldtypes as _ft  # noqa: E402
 # 需要 objectType 的类型
 NEED_OBJECT_TYPE = {"object", "dic"}
 
+# 数字（number）字段的长度上限。
+#
+# number 的 length 不是「字符串长度」，目标系统「生成表」时会把它翻译成
+# **DECIMAL(length,0)**（数字位数）。用户 2026-12 实测：AI 把「所在地区(省份)」
+# 判成 number 并给了 length=200 → 目标系统报
+#     bad SQL grammar [CREATE TABLE pp_incubator_platform (... province_ DECIMAL(200,0) ...)]
+# —— 主流数据库的 DECIMAL 精度上限：MySQL 65、Oracle / SQL Server 38，超过直接建不了表。
+#
+# 所以 >38 一律收敛到默认 20（数字字段的默认长度，见 assets/fieldtypes.json）；
+# 1..38 的合法值原样保留 —— 线上真实导出包里 number 字段不只有 20：
+#   总预算 length=22（tests/test_clone.py、tests/test_projlink.py 的源包）
+# 把这些值统一成 20 会破坏「克隆逐键一致」和「按项目覆盖」的既有保证。
+# 收敛分两处：来源侧 ai_bo.build_bo / ai_sheet（会出 notice 告诉用户），
+# 这里 resolved() 是最后一道闸（Excel 导入、克隆、补丁等所有出包路径都经过它）。
+NUMBER_MAX_LEN = 38
+# 数字字段的默认长度：超界时收敛到它，也是 fieldtypes.json 里 number.length
+NUMBER_DEFAULT_LEN = 20
+
+
+def number_length(length: Any) -> int:
+    """number 字段 length 的兜底归一：返回 1..NUMBER_MAX_LEN 的整数，否则默认 20。
+
+    故意写得「不挑剔」：length 可能来自 Excel 单元格（字符串 "20"）、AI 的 JSON
+    （None / 小数 / 布尔）、旧包的脏值——**任何输入都不许抛异常**（这里是出包必经之路，
+    为一个长度值崩掉整个包不值得）。所以非整数值先尝试 int()，仍不行就按默认 20。
+    """
+    if isinstance(length, bool):
+        return NUMBER_DEFAULT_LEN
+    if isinstance(length, int):
+        got = length
+    else:
+        try:
+            got = int(str(length).strip())
+        except (TypeError, ValueError):
+            return NUMBER_DEFAULT_LEN
+    if got <= 0 or got > NUMBER_MAX_LEN:
+        return NUMBER_DEFAULT_LEN
+    return got
+
 # 流程驱动的业务对象必须冗余这 6 个字段，流程流转时反写。
 # 逐键对照线上 pp_project_create（2026-11-17 只读查库 + 原生包双重确认）：
 #   processDefId      varchar(200)
@@ -933,6 +972,15 @@ class BoField:
             length, fmt = None, None
         if type_new == "datetime":
             length = None
+        if type_new == "number":
+            # 数字字段的 length 是 DECIMAL 的位数，不是字符长度（见 NUMBER_MAX_LEN）。
+            # 来源侧（ai_bo.build_bo / ai_sheet）已经收敛并出 notice；这里是最后一道闸：
+            # 不管 BoField 从哪条路径来（Excel 手写 200、克隆旧包、补丁、桌面端 API），
+            # 都不许把超限的位数写进 XML——否则目标系统按 DECIMAL(200,0) 建表直接报错。
+            # 超限/非法（含 "20" 这种字符串、None、小数、布尔）一律落默认 20，
+            # 1..38 的合法值原样保留（与 ai_bo._settle_number_length 同一口径）。
+            # 用 number_length() 而不是裸比较：Excel/JSON 来的脏值不能在这里抛 TypeError。
+            length = number_length(length)
         if type_new == "attachment":
             # 平台 BO 的附件类型叫 file（iform_bo_attr 实测），不是 attachment；
             # attachment 只是**表单控件**的 fieldType。写错会导入成空类型。

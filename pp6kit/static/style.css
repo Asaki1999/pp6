@@ -8445,3 +8445,109 @@ body.v3 .mods-foot #packHint { font-size: 12px; }
 @media (max-width: 720px) {
   body.v3 #modList .mod-selbar { flex-direction: column; gap: 2px; }
 }
+
+/* ==========================================================================
+   v20 批量表清单恢复条与「去出包」闸门提示（2026-12-18）
+   ─────────────────────────────────────────────────────────────────────────
+   用户反馈「多张表导出时只能全选 / 点了去出包没反应」：
+     · #aiSheetPick 顶部的 .ai-batch-recover：上次批次（24h 内）没跑完时给
+       「恢复上次批次（N 张已完成）」出口；文件名不同的新文件只提示不自动套用
+     · #aiBatchFoot 的 .ai-batch-unrun-hint：合并按钮旁的「还有 K 张未跑」小字
+     · 页头 #btnToPack 的禁用态（分析中 / 没勾表）：明确看着点不了
+   自带 @media 断点；只用语义变量与 12/14 字号，不写旧主色字面量。
+   ========================================================================== */
+
+body.v3 #aiSheetPick .ai-batch-recover {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin: 8px 0 6px; padding: 8px 10px;
+  border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface-2, #f7f8fa);
+  font-size: 12px; line-height: 1.6;
+}
+body.v3 #aiSheetPick .ai-batch-recover-text { flex: 1 1 220px; min-width: 0; color: var(--text, #1f2430); }
+body.v3 #aiSheetPick .ai-batch-recover-text b { color: var(--accent); }
+body.v3 #aiSheetPick .ai-batch-recover.is-other {
+  border-color: #f2d9a0; background: #fffaf0; color: #8a5a00;
+}
+body.v3 #aiSheetPick .ai-batch-recover .btn { flex: none; }
+
+body.v3 #aiBatchFoot .ai-batch-unrun-hint { margin-left: 8px; font-size: 12px; color: var(--muted); }
+
+body.v3 #btnToPack:disabled {
+  opacity: .55; cursor: not-allowed;
+}
+
+@media (max-width: 1120px) {
+  body.v3 #aiSheetPick .ai-batch-recover { padding: 8px; }
+  body.v3 #aiSheetPick .ai-batch-recover .btn { min-width: 0; }
+}
+@media (max-width: 720px) {
+  body.v3 #aiSheetPick .ai-batch-recover { flex-direction: column; align-items: flex-start; gap: 6px; }
+  body.v3 #aiBatchFoot .ai-batch-unrun-hint { display: block; margin: 4px 0 0; }
+}
+
+/* ==========================================================================
+   v22 第 3 步对象逐个查看（2026-12-18）
+   ─────────────────────────────────────────────────────────────────────────
+   用户反馈「合着我验证完只能看一个业务对象的数据呗」：
+     · 「导出模块」页签的 #objPick 每行原本只有「勾选框 + 名称」，26 个对象
+       合并后没有逐个查看的入口 → 每行右侧加「查看」（.objpick-view，L3 链接）
+     · 点「查看」切到「业务对象」页签只渲染这一个对象，顶部出现
+       .obj-only-bar（左：对象名/编码/字段数，右：显示全部 N 个对象 #objOnlyAll）
+     · 行容器 .objpick-row 改由 label.objpick-pick 承担点击区，勾选行为不变
+   自带 @media 断点；只用语义变量与 12/14 字号，不写旧主色字面量。
+   ========================================================================== */
+
+body.v3 .objpick-row { padding: 0 4px 0 0; gap: 0; cursor: default; }
+body.v3 .objpick-pick {
+  display: inline-flex; align-items: center; gap: 6px;
+  height: 100%; padding: 0 6px 0 10px; cursor: pointer;
+}
+body.v3 .objpick-row .objpick-view {
+  margin: 0; padding: 0 6px; height: 22px; line-height: 22px;
+  font-size: 12px; border-radius: 6px; flex: none;
+}
+body.v3 .objpick-row .objpick-view:hover { background: var(--surface-2); text-decoration: underline; }
+body.v3 .objpick-row .objpick-view:focus-visible { outline: 2px solid var(--v13-ring, var(--accent)); outline-offset: 1px; }
+
+body.v3 .panel[data-panel="objects"] .obj-only-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  margin: 0 0 10px; padding: 8px 12px;
+  border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 8px;
+  background: var(--surface-2, #f7f8fa);
+  font-size: 14px; color: var(--text);
+}
+body.v3 .panel[data-panel="objects"] .obj-only-bar b { font-weight: 600; }
+body.v3 .panel[data-panel="objects"] .obj-only-bar .chip { height: 18px; padding: 0 6px; font-size: 12px; }
+body.v3 .panel[data-panel="objects"] .obj-only-bar .btn { flex: none; height: 28px; font-size: 12px; }
+
+/* 只看一个对象时卡片只有一张，表格 6 列要撑满卡片宽：固定表格布局让列宽
+   按下面比例分（字段名/备注给宽一点），单元格自然换行，不再「一列一个字」竖排。
+   （只限「业务对象」页签的只读表；v16 的字段预览表仍保持自动布局） */
+body.v3 .panel[data-panel="objects"] .tbl-wrap table { table-layout: fixed; width: 100%; }
+/* 列宽按「最长内容」实测配：类型两字/长度 4 位不能折行，编码/列名/备注折行 */
+body.v3 .panel[data-panel="objects"] .tbl-wrap th:nth-child(1) { width: 15%; }
+body.v3 .panel[data-panel="objects"] .tbl-wrap th:nth-child(2) { width: 19%; }
+body.v3 .panel[data-panel="objects"] .tbl-wrap th:nth-child(3) { width: 18%; }
+body.v3 .panel[data-panel="objects"] .tbl-wrap th:nth-child(4) { width: 12%; }
+body.v3 .panel[data-panel="objects"] .tbl-wrap th:nth-child(5) { width: 10%; }
+body.v3 .panel[data-panel="objects"] .tbl-wrap th:nth-child(6) { width: 26%; }
+body.v3 .panel[data-panel="objects"] .tbl-wrap th,
+body.v3 .panel[data-panel="objects"] .tbl-wrap td { overflow-wrap: anywhere; }
+body.v3 .panel[data-panel="objects"] .tbl-wrap td:nth-child(4),
+body.v3 .panel[data-panel="objects"] .tbl-wrap td:nth-child(5) { white-space: nowrap; overflow-wrap: normal; }
+/* 字段编码 / 物理列名是 code 标签：等宽字体 + 背景标签整块不折行会撑出列外 */
+body.v3 .panel[data-panel="objects"] .tbl-wrap td code {
+  display: inline-block; max-width: 100%;
+  white-space: normal; word-break: break-all; overflow-wrap: anywhere;
+}
+
+@media (max-width: 1120px) {
+  body.v3 .objpick-row .objpick-pick { padding: 0 4px 0 8px; }
+}
+@media (max-width: 720px) {
+  body.v3 .objpick-row { max-width: 100%; }
+  body.v3 .objpick-row .objpick-pick { min-width: 0; flex-wrap: nowrap; overflow: hidden; }
+  body.v3 .objpick-row .objpick-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  body.v3 .panel[data-panel="objects"] .obj-only-bar { flex-direction: column; align-items: flex-start; gap: 6px; }
+}

@@ -26,6 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from . import ai_bo, ai_form, ai_list, ai_sheet, ai_wf, blueprint, fieldtypes, naming, objects
+from . import gate
 from . import patch as bo_patch
 from .builder import (build, ensure_added_controls, ensure_default_workflow,
                       ensure_project_links, package_name)
@@ -954,7 +955,48 @@ def build_preflight(data: bytes, relations_header: str | None = None,
         "notices": rep["notices"],
         "moduleNotices": module_notices,
         "canBuild": rep["canBuild"],
+        # 出包体检的**模型层**结果（单一来源 pp6kit/gate.py）。
+        # 只加这一个键，其余键一个不动（WEB88 钉着旧键集）。
+        # 产物层的那些约束（C01 等）扫的是最终 zip 字节，只能出包时判。
+        "gate": gate.run(proj=rep["proj"], scope=gate.SCOPE_MODEL).as_dict(),
     }
+
+
+# 原生「发布说明」输入框上限 500 字；zip comment 体 = 这段说明 + 固定前缀，
+# 合计按字符不超过 500（prefix 是 16 字符）。系统自己的包 comment 只有 64/78 字节。
+# 2026-12-18 教训：把整份生成报告（26 对象 ≈ 2.1 万字符 / 32KB）塞进 comment，
+# 导入端 zip4j 直接报「压缩文件不合法,可能被损坏」。
+_NOTE_PREFIX = gate.NOTE_PREFIX
+_NOTE_LIMIT = gate.NOTE_LIMIT
+
+
+def _note_head(text: str, limit: int) -> str:
+    """把报告压成一行「发布说明」：首个非空行 + 读取概况，整段 ≤ limit 字。"""
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    head = lines[0]
+    # 第二行「读取概况: 业务对象=… 字段=…」是规模摘要，值得留
+    pick = []
+    for ln in lines[1:]:
+        if ln.startswith("读取概况"):
+            pick.append(ln)
+            break
+    out = " ".join([head] + pick)
+    if len(out) > limit:
+        out = out[:max(limit - 1, 0)] + "…"
+    return out
+
+
+def sync_note_bytes(text: str, limit: int = _NOTE_LIMIT) -> bytes:
+    """写进 zip comment 的字节：CONFIG_SYNC_NOTE:<一行摘要>，按字符 ≤ limit。
+
+    comment 只能是「发布说明」级别的短文本——和系统原生包同一个量级
+    （样本 64/78 字节，页面输入框上限 500 字）。长报告不要往这里塞：
+    2026-12-18 实测 32KB 注释让导入端 zip4j 报「压缩文件不合法」。
+    """
+    body = _note_head(text, limit - len(_NOTE_PREFIX))
+    return (_NOTE_PREFIX + body).encode("utf-8")
 
 
 def build_zip(data: bytes, codes: list[str] | None = None,
@@ -1143,6 +1185,9 @@ def build_zip(data: bytes, codes: list[str] | None = None,
         if warns:
             lines += ["", "警告:"] + [f"  - {i}" for i in warns]
         report = "\n".join(lines)
+        # 完整报告（提示 / 警告）不进 zip comment，走 result 与响应头。
+        if result is not None:
+            result["report"] = report
 
         # 交付包结构：必须和系统自己导出的同步包**同构**。
         #
@@ -1172,21 +1217,40 @@ def build_zip(data: bytes, codes: list[str] | None = None,
             raise ValueError("没有可交付的包")
         # 重写一遍以挂上注释（直接拷字节没法加 comment）。
         # 2026-11-11 逆向系统「发布 ZIP」产物确认：原生包的 comment 格式是
-        # `CONFIG_SYNC_NOTE:<发布说明>`（发布工作区里填的说明原文）。
-        # 我们的生成报告挂同样的前缀——导入端若解析 comment 能读到报告，
-        # 不解析也无害，格式与系统原生一致。
+        # `CONFIG_SYNC_NOTE:<发布说明>`——页面「发布说明」输入框的原文，上限
+        # **500 字**（docs/原生包对照-20261112.md）。comment 里只放「发布说明」
+        # 这一行短摘要；完整报告（包内清单 / 提示 / 警告）走界面与响应头。
         buf = io.BytesIO()
         with zipfile.ZipFile(src) as zin, \
                 zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zout:
             for info in zin.infolist():
                 zout.writestr(info, zin.read(info.filename))
-            zout.comment = ("CONFIG_SYNC_NOTE:" + report).encode("utf-8")
+            zout.comment = sync_note_bytes(report)
+        blob = buf.getvalue()
+        # 出包体检（目标系统 8112 硬约束，单一来源 pp6kit/gate.py）：对**最终字节**
+        # 做黑盒扫描（comment 已挂，和导入端看到的一模一样）。error 直接拒绝出包——
+        # 不许把 8112 会报错的包交给用户；warn 并入提示（界面 + 响应头都能看见）。
+        # 体检只读：不改一个字节，没问题时也不往 comment 加任何东西。
+        g_issues = gate.check_zip(blob)
+        g_errs = [i for i in g_issues if i.level == gate.LEVEL_ERROR]
+        if g_errs:
+            raise ValueError(
+                "出包体检未通过（目标系统 8112 硬约束）：\n"
+                + "\n".join(str(i) for i in g_errs[:20]))
+        g_warns = [str(i) for i in g_issues if i.level == gate.LEVEL_WARN]
+        if g_warns:
+            res.notices.extend(g_warns)
+        if result is not None:
+            if g_warns:
+                result["notices"] = list(result.get("notices") or []) + g_warns
+            result["gate"] = gate.GateReport(
+                issues=g_issues, checked=list(gate.ZIP_CIDS)).as_dict()
         # 下载文件名要能看出是干什么的：{业务名}-导入包-{日期}.zip
         # （以前是 config-sync-20261110-221234.zip，落地到下载目录完全认不出）
         stamp = datetime.now().strftime("%Y%m%d")
         name = package_name(res.biz_label or "导入包",
                             "流程对象" if scope == "workflow" else "导入包", stamp)
-        return buf.getvalue(), name
+        return blob, name
     finally:
         # 临时 xlsx 由 _prepare_for_build 自己收；这里只清出包工作目录
         shutil.rmtree(work, ignore_errors=True)
@@ -1327,9 +1391,36 @@ def patch_dry_run(payload: dict) -> dict:
     return bo_patch.dry_run(raw, spec)
 
 
+def _gate_guard(data: bytes, where: str, limit: int = 5, hint: str = "") -> None:
+    """出包体检（单一来源 pp6kit/gate.py）：error 拦下，warn 记日志。
+
+    给 import_module / patch_build 这两条「返回值就是 zip 字节」的路用——
+    它们没有 result 通道能把提示交给界面，所以 warn 只能走 stderr
+    （与 do_POST 的 traceback.print_exc 同一个出口）。
+
+    hint：命中 C07（zip 结构）时追加的一句成因说明（改包那条路专用）。
+    """
+    issues = gate.check_zip(data)
+    errs = [i for i in issues if i.level == gate.LEVEL_ERROR]
+    if errs:
+        msg = (f"{where}体检未通过（目标系统 8112 硬约束）：\n"
+               + "\n".join(str(i) for i in errs[:20]))
+        if hint and any(i.cid == "C07" and "序号" in i.message for i in errs):
+            msg += f"\n（提示：{hint}）"
+        raise ValueError(msg)
+    warns = [i for i in issues if i.level == gate.LEVEL_WARN]
+    for i in warns[:limit]:
+        print(f"  [出包体检] {where}: {i}")
+    if len(warns) > limit:
+        print(f"  [出包体检] {where}: 另有 {len(warns) - limit} 条提示未逐条打印")
+
+
 def patch_build(payload: dict) -> tuple[bytes, str]:
     raw, spec = _patch_spec(payload)
     body, name, _report = bo_patch.build_patch(raw, spec)
+    # 这条路以前一个校验都不跑（patch.build_patch 直接改 XML）→ 出包后补一次体检
+    _gate_guard(body, "改包",
+                hint="原包条目序号本来就不连续：改包沿用原包条目名、不重排序号")
     return body, name
 
 
@@ -1446,7 +1537,10 @@ def import_module(data: bytes, code: str,
         if not res.deliverables:
             raise ValueError(f"「{mod_def.label(code)}」没有可导入的内容")
         d = res.deliverables[0]
-        return d.path.read_bytes(), d.filename
+        # 这条路以前一个校验都不跑（不走 validate、也不挂 comment）→ 出包后补一次体检
+        blob = d.path.read_bytes()
+        _gate_guard(blob, f"「{mod_def.label(code)}」模块")
+        return blob, d.filename
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -2971,12 +3065,18 @@ def _apply_ai_item(proj, item: dict, ctx: "_ApplyCtx"):
             for _k in (_kids or []):
                 if _k and _k not in _choices:
                     _choices.append(_k)
+        # 类型/长度收敛（BO96）：预览回传这条路不经过 ai_bo.build_bo，但口径必须一致——
+        # 名字是地区/文本语义却写着 number 的字段改回 varchar，number 的 length 收敛到
+        # 数据库建得出的位数（否则目标系统「生成表」按 DECIMAL(200,0) 建列直接报错）。
+        _ftype, _flen = ai_bo.settle_field(
+            f.get("type") or "varchar", str(f.get("name") or ""), f.get("length"),
+            notices, label=str(f.get("name") or f.get("code") or f"字段{i}"))
         bo.fields.append(BoField(
             bo_code=bo.code,
             code=f.get("code") or f"field{i}",
             name=f.get("name") or f.get("code") or f"字段{i}",
-            type_new=f.get("type") or "varchar",
-            length=f.get("length"),
+            type_new=_ftype,
+            length=_flen,
             object_type=f.get("objectType") or "",
             # 选项值要落到 2_字段 的「选项值」列，否则预览里改的候选值白改
             choices=_choices,
@@ -3143,6 +3243,21 @@ def _apply_ai_item(proj, item: dict, ctx: "_ApplyCtx"):
                 value_label=str(rule.get("valueLabel") or "").strip(),
             ))
         if form.fields:
+            # 控件类型必须跟「收敛后的字段类型」对齐（BO96）：预览回传的 form 里
+            # 仍带着 AI 给的旧类型（例如 所在地区(省份) 是 number 控件）——只改
+            # bo 不改表单，界面就会出现「文本字段绑数字控件 / 数字字段绑文本」
+            # （用户 2026-12-18：字段已是 varchar，表单里还是 number「请输入数字」）。
+            _bt = {bf.code: bf.type_new for bf in bo.fields}
+            for ff in form.fields:
+                _ft = _bt.get(ff.name)
+                # 两份控件清单只在 gate 里定义一份（ALIGNED_WIDGETS / SKIPPED_WIDGETS），
+                # 与出包体检 C03m 同一个口径——以前这里各写一份字面量，迟早漂
+                if not _ft or ff.field_type in gate.SKIPPED_WIDGETS:
+                    continue
+                _want = blueprint.control_for(bo.field_by_code(ff.name))
+                if _want in gate.ALIGNED_WIDGETS \
+                        and ff.field_type != _want:
+                    ff.field_type = _want
             proj.forms.append(form)
         else:
             form_data = None
@@ -4286,10 +4401,11 @@ def template_bytes(blank: bool = False) -> bytes:
 # 供 X-Package-Summary（/api/inspect 200 与 400）与 X-Build-Report（/api/build 200）复用。
 # 新增信息只走「zip comment（已有）+ 界面 + 响应头」三个通道，交付包内不新增任何条目。
 
-_ZIP_NOTE_PREFIX = "CONFIG_SYNC_NOTE:"
-_ZIP_LEGAL_DIRS = ("bo", "form", "data_template", "dataset")
+_ZIP_NOTE_PREFIX = gate.NOTE_PREFIX
+_ZIP_LEGAL_DIRS = gate.ZIP_LEGAL_DIRS
 _ZIP_IMPORT_PATH = "系统管理 › 发布管理 › 导入同步包"
-_ZIP_COMMENT_LIMIT = 512          # UTF-8 字符数，不是字节
+_ZIP_COMMENT_LIMIT = 512          # 读侧截断显示上限（UTF-8 字符数，不是字节）；
+#                                   写入上限见 gate.NOTE_LIMIT=500（出包体检 C08 判它）
 _ZIP_NAME_LIMIT = 120
 _ZIP_ENTRY_LIMIT = 30
 _ZIP_HEADER_LIMIT = 8192          # base64 后单头硬上限
@@ -4343,6 +4459,9 @@ def _zip_report(data: bytes, error: Exception | None = None) -> dict:
                 comment = head + comment[len(head):len(head) + keep] + tail
                 result["commentTruncated"] = True
             result["comment"] = comment
+            # 报告摘要（提示 / 警告）之前只在 zip comment 里；2026-12-18 起 comment
+            # 只放一行短发布说明，提示/警告走 _scope_report 的 notices 与这个字段。
+            result["notes"] = []
 
             infos = [i for i in zf.infolist() if not i.is_dir()]
             result["entryCount"] = len(infos)
@@ -4415,8 +4534,9 @@ def _zip_report(data: bytes, error: Exception | None = None) -> dict:
             else:
                 result["problem"] = None
 
-            legal = re.compile(
-                r"^(bo|form|data_template|dataset)/\d{3}-[a-z0-9_]+\.xml$")
+            # 结构事实：目录白名单与条目名正则只在 gate 里定义一份（gate.ZIP_LEGAL_*），
+            # 这里直接复用，别再抄一份（出包体检 C07 与这个响应头必须是同一个口径）。
+            legal = gate.ZIP_LEGAL_ENTRY_RE
             result["valid"] = bool(
                 not result["empty"] and result["problem"] is None
                 and all(legal.match(e["name"]) for e in entries)
