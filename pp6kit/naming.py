@@ -211,6 +211,102 @@ _PUNCT = re.compile(r"[^\u4e00-\u9fa5A-Za-z0-9]")
 _CJK = re.compile(r"[\u4e00-\u9fa5]")
 
 
+_PAREN_PAIR = re.compile(r"[（(][^（）()]*[）)]")
+_BRACKET_OPEN = "(（"
+_BRACKET_CLOSE = ")）"
+
+
+def clean_field_name(raw, strip_marks: bool = False) -> str:
+    """字段名清洗：**括号连同里面的内容一律删掉**（全角/半角、嵌套都删）。
+
+    用户 2026-12 定的口径（原话「字段后面括号里面的全删掉」）：原表里
+    「创新平台名称（参考附件2，如有请填具体名称，其余填否）」「项目经费总额（万元）」
+    「合作方（高校、医院或科研机构等，需明确到具体学院、科室和部室）」——
+    括号是填写提示/口径/单位，不是字段名本体。字段名只留主干：
+    「创新平台名称」「项目经费总额」「合作方」。
+
+    不是「长注记才删」：带单位的一样删，单位不留在名字里（数字类型照样由
+    ``ai_bo.has_numeric_semantic`` 按原「（万元）」语义判定，不受影响）。
+
+    规则：从内向外成对删（「项目名称（含子项（甲、乙））」→「项目名称」），
+    一直删到稳定；删完是空串就退回原样（全是括号的字段名不能变成空字段名）。
+    strip_marks=True 时顺带把必填星号/尾「：」也剥掉（条目清单的 _clean_label 用）。
+
+    参数可以是任意值：None / 非字符串按空串处理（结果「」不抛异常）。
+    """
+    s = str(raw if raw is not None else "").strip()
+    if not s:
+        return ""
+    if strip_marks:
+        s = s.replace("*", "")
+        # 「（必填）」「（必填项）」「（必填，…）」这类整段括号会被下面的括号删除
+        # 一起处理，这里只负责括号外的星号与两端空白
+        s = re.sub(r"^[\s*]+", "", s)
+        s = re.sub(r"[\s*]+$", "", s)
+
+    kept = s
+    while True:
+        t = _PAREN_PAIR.sub("", kept)
+        if t == kept:
+            break
+        kept = t
+    kept = kept.strip()
+    if not kept:
+        # 删完空了：退回原样（全括号名极罕见，但不能把字段名删成空）
+        kept = s
+
+    # 不配对的右括号（「合作模式（…）)」多抄了一个半角右括号）：收掉收尾的
+    while kept and kept[-1] in _BRACKET_CLOSE:
+        if (kept.count("（") + kept.count("(")
+                >= kept.count("）") + kept.count(")")):
+            break
+        kept = kept[:-1].rstrip()
+    # 不配对的左括号（「项目（说明」缺右括号，后面整段都是注记）：从第一个开始截断
+    for i, ch in enumerate(kept):
+        if ch in _BRACKET_OPEN:
+            head = kept[:i].strip()
+            if head:
+                kept = head
+            break
+
+    if not kept:
+        kept = s
+    if strip_marks:
+        kept = kept.rstrip("：:").strip()
+    return kept
+
+
+def paren_texts(raw) -> list[str]:
+    """原字段名里每个括号的**内容**（按出现顺序，去首尾空白、去重保序）。
+
+    「合作方（高校、医院…）*（必填）」→ ["高校、医院…", "必填"]；
+    「项目名称（含子项（甲、乙））」→ ["含子项（甲、乙）", "甲、乙"]（外层+内层都收）。
+
+    用途：字段名里删掉的括号原文要转成**字段说明**（desc）时取原文。
+    空括号「（）」不收（没内容不算说明）。
+    """
+    text = str(raw if raw is not None else "")
+    hits: list[tuple[int, str]] = []          # (起始位置, 内容) —— 外层在前、内层在后
+    stack: list[int] = []
+    for i, ch in enumerate(text):
+        if ch in _BRACKET_OPEN:
+            stack.append(i)
+        elif ch in _BRACKET_CLOSE:
+            if not stack:
+                continue
+            j = stack.pop()
+            inner = text[j + 1:i].strip()
+            if inner:
+                hits.append((j, inner))
+    # 外层左括号位置一定小于内层 → 按位置排，正好是「外层先、内层后」
+    hits.sort(key=lambda p: p[0])
+    seen: list[str] = []
+    for _, inner in hits:
+        if inner not in seen:
+            seen.append(inner)
+    return seen
+
+
 def _pinyin_fallback(text: str) -> str:
     """没有词典命中时，退拼音（保证能出合法且可读的编码）。"""
     try:

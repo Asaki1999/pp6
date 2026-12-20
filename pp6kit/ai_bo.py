@@ -46,7 +46,8 @@ JSON 结构：
   "desc": "一句话说明",
   "fields": [
     {"code": "", "name": "申请金额", "type": "number", "length": 20,
-     "required": true, "objectType": "", "readonly": false, "note": ""}
+     "required": true, "objectType": "", "readonly": false, "note": "",
+     "desc": "字段说明（填写口径、单位）；没有就留空字符串"}
   ]
 }
 
@@ -316,6 +317,41 @@ def _clean_code(raw: str) -> str:
 
 
 _FIELD_CODE_RE = re.compile(r"^[a-z][a-zA-Z0-9]{0,39}$")
+
+
+def clean_ai_field_name(raw) -> str:
+    """字段名统一清洗（用户 2026-12 口径：括号连同内容全部删掉）。
+
+    「项目经费总额（万元）」「合作方（高校、医院…）」这类名字里的括号是
+    填写提示/单位，不是字段名本体；出包前一律只留主干。删完为空才退回原名。
+    模型若没按提示词照抄概要里的干净名字、自己把括号加回来，这里兜底。
+    """
+    from . import naming
+
+    return naming.clean_field_name(raw)
+
+
+def _field_desc(desc_in, raw_name) -> str:
+    """字段说明（desc）：模型给的 desc 与「名字里删掉的括号原文」合并。
+
+    - 模型填了 desc → 用它；没填 → 用名字里括号的原文（「（万元）」「（签约时间）」
+      这类口径删了名字就丢了，说明里留着；纯必填标记不算）。
+    - 名字里没有可取的括号原文、模型也没给 → 空串（XML 层 desc 为空时回落成名字，
+      与旧行为一致）。
+    """
+    from . import naming
+
+    desc = str(desc_in or "").strip()
+    if desc:
+        return desc
+    _par: list[str] = []
+    for t in naming.paren_texts(raw_name):
+        if re.fullmatch(r"必填\s*(?:项)?", t):
+            continue
+        t = re.sub(r"^必填\s*[，,、]\s*", "", t).strip()
+        if t and t not in _par:
+            _par.append(t)
+    return "；".join(_par)
 
 
 def _valid_ai_code(raw: str) -> str:
@@ -734,9 +770,13 @@ def build_bo(spec: dict, known_objects: list | None = None,
                         f"导入后需要手工选；如果它是新对象，请先把它建成对象再引用")
 
         # ---- BO96：类型与长度的收敛（build_bo 与预览回传出包共用同一份口径）----
-        ftype, length = settle_field(ftype, str(raw.get("name") or ""),
+        # 这里故意传**原写法**（带括号）：判定口径要认括号里的单位/地区词
+        # （「（万元）」「（省份）」），字段名本身在构造 BoField 时才清括号。
+        # notice 里也报原写法（用户对着表格一眼能认出来源字段）。
+        _raw_name_str = str(raw.get("name") or "").strip()
+        ftype, length = settle_field(ftype, _raw_name_str,
                                      raw.get("length"), notices,
-                                     label=str(raw.get("name") or fcode))
+                                     label=_raw_name_str or clean_ai_field_name(raw.get("name") or fcode))
 
         # 选项值：AI 从需求文本里抽候选值时，分组写法会原样带过来
         # （「中药：OTC、RX、双跨、其他」一行一条），必须同时保留扁平列表和分组映射，
@@ -757,7 +797,7 @@ def build_bo(spec: dict, known_objects: list | None = None,
             # 「需求里有表格类型，导入 zip 后变成大文本」就是这条路径）。
             # 现在保留 table，先补一列占位顶住；真正的列由 fill_table_columns
             # 再问一次模型补出来（用户明确要求「列名你帮我加」）。
-            _fname = (raw.get("name") or fcode).strip()
+            _fname = clean_ai_field_name(raw.get("name") or fcode)
             table_columns = [TableColumn(
                 name=_placeholder_column_name(_fname), input_type="varchar",
                 sn=1, placeholder=True)]
@@ -782,9 +822,16 @@ def build_bo(spec: dict, known_objects: list | None = None,
         bo.fields.append(BoField(
             bo_code=code,
             code=fcode,
-            name=(raw.get("name") or fcode).strip(),
+            # 字段名：括号连同内容全部删掉（用户 2026-12 口径，统一走 naming）；
+            # 模型若没听提示把「项目经费总额（万元）」抄回来，出包前一样落成
+            # 「项目经费总额」。删掉的那段原文进 desc（字段说明），不丢。
+            # 克隆（trust_codes）例外：源对象是线上真实对象，字段定义逐键照抄
+            # （CLONE02），源对象的名字带括号也原样保留。
+            name=((raw.get("name") or fcode).strip()
+                  if trust_codes else clean_ai_field_name(raw.get("name") or fcode)),
             type_new=ftype,
             length=length,
+            desc=_field_desc(raw.get("desc"), raw.get("name")),
             object_type=object_type,
             readonly=bool(raw.get("readonly")),
             # 必填：SYSTEM 示例一直让模型输出这个键，但以前构造 BoField 时
@@ -1418,6 +1465,9 @@ def to_dict(bo: Bo) -> dict:
                 "name": f.name,
                 "code": f.code,
                 "fieldName": f.resolved_field_name(),
+                # 字段说明：名字里删掉的括号原文（「（万元）」「（签约时间）」）
+                # 落在这里；预览编辑表格可改，导出 Excel 进「字段说明」列
+                "desc": f.desc or "",
                 "type": f.type_new,
                 "typeLabel": fieldtypes.ui_label(f.type_new),
                 "length": f.length,

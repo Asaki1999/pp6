@@ -1957,6 +1957,7 @@ def _raw_xlsx(rows: list[list], sheet: str = "Sheet1") -> bytes:
       ["两列表头命中「字段名+类型说明」关键词、数据行≥5 → kind=form，每行一个字段",
        "空行跳过（样本第 16 行是整行空），字段数与有效行数一致",
        "样例字段 label/note 正确（note 是第二列整句说明）",
+       "label 里的括号连同内容全删（「上报人（自动识别）」→「上报人」），原写法留在 rawLabel",
        "render_summary 的 form 输出包含全部字段名（原来只有 2 行概要）",
        "真实样本：问题管理表单.xlsx 的 24 个字段全量进概要"])
 def _():
@@ -1981,9 +1982,16 @@ def _():
     sh = summary["sheets"][0]
     assert sh["kind"] == "form", sh.get("kind")
     assert len(sh["fields"]) == len(data), len(sh["fields"])  # 空行被跳过
-    assert [f["label"] for f in sh["fields"]] == [r[0] for r in data]
+    # 2026-12-18 口径：字段名里括号连同内容全删，只留主干
+    assert [f["label"] for f in sh["fields"]] == [
+        "问题ID号", "报警等级", "上报人", "上报部门", "报警标题",
+        "异常发生时间", "现场照片 / 附件", "当前状态",
+        "异常项目整改责任人", "异常项目责任部门"]
     by = {f["label"]: f for f in sh["fields"]}
-    assert by["报警标题（必填）"]["note"] == "文本"
+    assert by["报警标题"]["note"] == "文本"
+    # 原写法留在 rawLabel（概要里「原写法：…」给模型看 required/readonly）
+    assert by["上报人"]["rawLabel"] == "上报人（自动识别）"
+    assert by["报警标题"]["rawLabel"] == "报警标题（必填）"
     assert by["问题ID号"]["note"] == "字符串，PMS 侧按此去重"
     assert by["异常项目责任部门"]["note"] == "文本，根据整改责任人匹配责任部门"
     assert "dropped" in sh and sh["dropped"] == 0
@@ -1995,6 +2003,7 @@ def _():
     text = ai_sheet.render_summary(summary)
     for r in data:
         assert r[0] in text, f"render_summary 缺字段 {r[0]}"
+    assert "上报人（自动识别）" in text      # 原写法仍给模型看
     assert "【表单 Sheet1】" in text
 
     # ③ 第三列起拼接进说明：字段|类型|备注 三列的清单不丢备注
@@ -2064,10 +2073,9 @@ def _():
 
 @case("BO57", "bo", "字段清单的 SHEET_EXTRA 映射口径进提示词", "P1",
       ["无【】标记的字段清单有一段专门说明，模型能看到第三种输入形态",
-       "枚举取值（R1 / R2 / R3）→ dic+values、毫秒时间戳 → datetime、"
-       "userId → user、部门 ID → department、附件 → attachment、下拉选项：… → dic",
+       "枚举取值（R1 / R2 / R3）→ dic+values、毫秒时间戳 → datetime、"      "userId → user、部门 ID → department、附件 → attachment、下拉选项：… → dic",
        "括号后缀口径：必填→required、非必填不设 required、自动识别→readonly、"
-       "其余括号内容保留在字段名里"])
+       "其余括号连同内容一律删掉（不再保留在字段名里），删掉的原文进 desc"])
 def _():
     from pp6kit import ai_sheet
 
@@ -2315,13 +2323,14 @@ _ITEMLIST_A = [
 
 @case("BO63", "bo", "条目清单型规格表（条目序号|待填写条目|功能设置|选项）识别成表单规格", "P0",
       ["变体 A：识别成 kind=form，每行一个字段（不再是 4 个「列」）",
-       "必填标记被剥掉、语义括号（万元/签约时间/高校医院…）保留",
+       "必填标记被剥掉、括号连同内容全删（「合作方（高校…）」→「合作方」、「项目经费总额（万元）」→「项目经费总额」）",
+       "被删掉的括号原文进 descNote（说明），原写法留在 rawLabel",
        "「XX：包括但不限于…」只取 XX 当字段名",
        "下拉/单选/多选字段拿到 values；手动输入字段没有 values",
        "选项列原文永远单独给出去（optRaw），解析层不替模型判断",
        "「关联上一选项」这类联动说明不当候选值",
        "整行只有一格的备注行不算字段",
-       "render_summary 输出「功能设置：…｜候选值：…｜选项列：…｜必填」"])
+       "render_summary 输出「功能设置：…｜候选值：…｜选项列：…｜必填｜说明：…｜原写法：…」"])
 def _():
     from pp6kit import ai_sheet
 
@@ -2333,15 +2342,24 @@ def _():
     assert len(sh["fields"]) == 8, [f["label"] for f in sh["fields"]]
     assert "只统计共建平台类产学研合作" not in "".join(by)
 
-    # 必填标记剥掉、语义括号保留
+    # 必填标记剥掉、括号连同内容全删（2026-12-18 口径）
     assert "华润方签约法人单位" in by
     assert by["华润方签约法人单位"]["required"] is True
     assert by["华润方签约法人单位"]["rawLabel"] == "华润方签约法人单位*（必填）"
-    assert "合作方（高校、医院或科研机构等，需明确到具体学院、科室和部室）" in by
-    assert "合作成立时间（签约时间）" in by
-    assert "项目经费总额（万元）" in by
-    # 「XX：包括但不限于…」只取 XX
+    assert "合作方" in by, list(by)
+    assert "合作方（高校" not in "".join(by)
+    assert "合作成立时间" in by, list(by)
+    assert "项目经费总额" in by, list(by)
     assert "合作方式" in by, list(by)
+    assert not any("（" in lb or "(" in lb for lb in by), [lb for lb in by if "（" in lb]
+    # 被删掉的括号原文 → 说明（descNote）；「（必填）」这类标记不算
+    assert by["合作方"]["descNote"] == "高校、医院或科研机构等，需明确到具体学院、科室和部室"
+    assert by["合作成立时间"]["descNote"] == "签约时间"
+    assert by["项目经费总额"]["descNote"] == "万元"
+    assert "descNote" not in by["华润方签约法人单位"]      # 只有（必填）标记
+    # 原写法仍是源表原文（required/只读判定与「原写法：」用）
+    assert by["合作方"]["rawLabel"].startswith("合作方（高校、医院或科研机构等")
+    assert by["项目经费总额"]["rawLabel"] == "项目经费总额（万元）*（必填）"
 
     # 下拉类有候选值。解析层不替模型判断「这是不是候选值」，
     # 所以「可通过输入关键字检索」这种解释句也原样进了 values（宁可多给）
@@ -2355,8 +2373,7 @@ def _():
     assert by["合作方式"]["values"] == [
         "成果转让", "技术开发（委托研发/合作研发）", "人才培养", "共建实体", "其他"]
     # 手动输入 / 日历 / 联动说明：没有 values
-    for label in ("合作方（高校、医院或科研机构等，需明确到具体学院、科室和部室）",
-                  "合作成立时间（签约时间）", "项目经费总额（万元）",
+    for label in ("合作方", "合作成立时间", "项目经费总额",
                   "实体研究组织地点", "合同执行年限"):
         assert "values" not in by[label], (label, by[label].get("values"))
     # 功能设置原文进 note，选项列原文在非下拉时也并进 note
@@ -2376,6 +2393,10 @@ def _():
     assert "选项列：" not in text  # 本样本非下拉行的选项列都是空的
     for f in sh["fields"]:
         assert f["label"] in text, f["label"]
+    # 说明与原来写法都给模型看（不要再写回字段名）
+    assert "说明：万元" in text
+    assert "说明：签约时间" in text
+    assert "原写法：项目经费总额（万元）*（必填）" in text
 
 
 @case("BO64", "bo", "条目清单的子字段名列：字段名取子字段、待填写条目变分组", "P0",
@@ -2541,7 +2562,8 @@ def _():
       ["第四种输入形态有专门一段说明",
        "功能设置 → 类型：下拉 dic、手动输入 varchar、日历 datetime、附件 attachment",
        "候选值原样填进 values、不改写不增删",
-       "字段名清洗口径：剥必填标记、保留语义括号、「XX：包括但不限于…」只取 XX",
+       "字段名清洗口径：括号连同内容一律删掉（不再叫「保留语义括号」）、"
+       "「XX：包括但不限于…」只取 XX、删掉的括号原文进 desc",
        "「关联上一选项」是联动说明，不当类型也不当候选值",
        "每个条目都要输出，一个都不能少"])
 def _():
@@ -2551,8 +2573,11 @@ def _():
     for kw in ("条目清单型规格表", "条目序号", "待填写条目", "功能设置",
                "候选值", "下拉选项", "手动输入", "弹出日历", "上传附件",
                "自动带出", "readonly", "包括但不限于", "关联上一选项",
-               "一个都不能少", "语义括号"):
+               "一个都不能少", "全删"):
         assert kw in extra, f"SHEET_EXTRA 缺少口径关键词：{kw}"
+    # 旧口径（括号保留在字段名里）必须已经改掉——别让模型两头看到矛盾的话
+    assert "保留在字段名里" not in extra
+    assert "保留语义括号" not in extra
     # 第四段必须在第三段之后
     assert extra.index("条目清单型规格表") > extra.index("无【】标记的字段清单")
 
@@ -2775,17 +2800,35 @@ def _():
         "成果转让", "技术开发（委托研发/合作研发）", "人才培养"]
 
 
-@case("BO75", "bo", "字段名里的冒号只在括号深度 0 时截断", "P0",
-      ["括号内的冒号一律不动（项目名称（说明：如附件）不被切坏）",
+@case("BO75", "bo", "字段名清洗：括号连同内容全删；冒号只在括号深度 0 时截断", "P0",
+      ["括号里的冒号连同整段括号一起删掉（项目名称（说明：如附件）→ 项目名称）",
+       "全角半角、嵌套括号都删；删完为空才退回原名",
        "深度 0 的「XX：包括但不限于…」仍然只取 XX",
        "截出的前半段必须 ≤20 字"])
 def _():
     from pp6kit import ai_sheet as A
 
-    assert A._clean_label("项目名称（说明：如附件）") == "项目名称（说明：如附件）"
-    assert A._clean_label("合作方（高校、医院等，说明：指具体学院）") == \
-        "合作方（高校、医院等，说明：指具体学院）"
-    assert A._clean_label("字段（注：即金额）") == "字段（注：即金额）"
+    # 2026-12-18 口径：括号连同里面的内容一律删掉（用户：「字段后面括号里面的全删掉」）
+    assert A._clean_label("项目名称（说明：如附件）") == "项目名称"
+    assert A._clean_label("合作方（高校、医院等，说明：指具体学院）") == "合作方"
+    assert A._clean_label("字段（注：即金额）") == "字段"
+    assert A._clean_label("项目经费总额（万元）*（必填）") == "项目经费总额"
+    assert A._clean_label("项目名称（含子项（甲、乙））") == "项目名称"
+    assert A._clean_label("(此字段已废弃)项目编号") == "项目编号"
+    assert A._clean_label("合作模式（合作各方出资类型、比例、方式)*（必填）") == "合作模式"
+    # 删完为空 → 退回原样（不能把字段名删成空）
+    assert A._clean_label("（纯括号）") == "（纯括号）"
+    # 不配对的左括号：从第一个左括号起截断（后面整段都是注记）
+    assert A._clean_label("项目（说明") == "项目"
+    # 共享函数 naming.clean_field_name 同一口径
+    from pp6kit import naming
+    assert naming.clean_field_name("创新平台名称（参考附件2 ，如有请填具体名称，其余填否）") \
+        == "创新平台名称"
+    assert naming.clean_field_name(None) == ""
+    # 删掉的括号原文可取出（进字段说明用）
+    assert naming.paren_texts("合作方（高校、医院…）*（必填）") == ["高校、医院…", "必填"]
+    assert naming.paren_texts("项目名称（含子项（甲、乙））") == ["含子项（甲、乙）", "甲、乙"]
+
     assert A._clean_label("合作方式：包括但不限于成果转让、技术开发") == "合作方式"
     # 前半段超过 20 字 → 不截
     long_head = "这是一个特别长的字段名字用来撑过二十个字符上限的边界测试"
@@ -3389,7 +3432,7 @@ def _():
 
 @case("BO93", "bo", "功能设置写「手动输入文本」但字段名是数量/金额 → 校正为 number", "P0",
       ["提示词：数量/金额语义优先于「手动输入文本→varchar」的例外",
-       "代码兜底：模型判 varchar 的「项目经费总额（万元）」被校正为 number",
+       "字段名里删括号后，「项目经费总额」仍判 number（「总额」在主干里）",
        "纯文本（项目名称 / 地址 / 备注 / 合作方式）不被误翻",
        "不是手动输入的字段（下拉 / 附件 / 日期）不碰"])
 def _():
@@ -3415,11 +3458,15 @@ def _():
         for i, f in enumerate(sh["fields"])]}
     notes = ai_sheet._fix_manual_text_numbers(spec, s)
     by = {r["name"]: r for r in spec["fields"]}
-    assert by["项目经费总额（万元）"]["type"] == "number", by["项目经费总额（万元）"]
-    assert any("项目经费总额（万元）" in n for n in notes), notes
-    for keep in ("项目名称", "合作模式（合作各方出资类型、比例、方式)",
-                 "项目地址", "备注", "项目类别", "项目附件"):
+    # label 已去括号：项目经费总额、项目名称、合作模式
+    assert "项目经费总额" in by, list(by)
+    assert by["项目经费总额"]["type"] == "number", by["项目经费总额"]
+    assert any("项目经费总额" in n for n in notes), notes
+    for keep in ("项目名称", "合作模式", "项目地址", "备注", "项目类别", "项目附件"):
         assert by[keep]["type"] == "varchar", (keep, by[keep]["type"])
+    # 带单位的原写法直接喂给判定函数仍认数量（函数层口径不动，BO96 也靠它）
+    assert ai_sheet._looks_numeric_field("项目经费总额（万元）", "") is True
+    assert ai_sheet._looks_numeric_field("项目经费总额", "") is True
 
 
 @case("BO94", "bo", "课题在词典里的译名是 project；AI 给了别的合法英文则听 AI 的", "P0",
@@ -3727,3 +3774,132 @@ def _():
     # ⑦ 默认长度与字典一致：fieldtypes.json 里 number.length = 20
     from pp6kit import fieldtypes
     assert ai_bo._DEFAULT_LEN["number"] == fieldtypes.specs()["number"]["length"] == 20
+
+
+@case("BO97", "bo", "字段名清洗统一口径：括号连同内容全删（解析 / 生成 / 出包 / 预览回传）", "P0",
+      ["用户 2026-12：字段名后面括号里的内容一律删掉（含单位括号，单位不留名字里）",
+       "ai_sheet 条目清单：创新平台名称（参考附件…）→ 创新平台名称；项目经费总额（万元）→ 项目经费总额",
+       "删掉的括号原文进 descNote → build_bo 落进 BoField.desc（数字语义判定仍按原写法）",
+       "ai_bo.build_bo 兜底：模型照抄全名（项目经费总额（万元））也清洗成 项目经费总额",
+       "预览回传路径（webui._apply_ai_item）同样清洗，不因为用户改过名字就漏",
+       "必填判定不受影响（（必填）标记仍是 required=True），克隆（trust_codes）逐键照抄不清洗"])
+def _():
+    import json as _json
+
+    from pp6kit import ai_bo, ai_sheet, webui
+    from pp6kit.nlq import llm as _llm
+
+    # ① 条目清单解析：括号全删、说明留下、必填照旧
+    rows = [
+        ["条目序号", "待填写条目", "功能设置", "选项"],
+        [1, "创新平台名称（参考附件2，如有请填具体名称，其余填否）", "手动输入文本", None],
+        [2, "项目经费总额（万元）*（必填）", "手动输入文本", None],
+        [3, "合作成立时间（签约时间）*（必填）", "弹出日历", None],
+        [4, "合作方（高校、医院或科研机构等，需明确到具体学院、科室和部室）*（必填）",
+         "手动输入文本", None],
+        [5, "共建实验室/研究院/创新平台、框架协议名称*（必填，需与合同系统中的名称保持一致）",
+         "手动输入文本", None],
+    ]
+    summary = ai_sheet.summarize(_raw_xlsx(rows))
+    sh = summary["sheets"][0]
+    assert sh["kind"] == "form", sh.get("kind")
+    by = {f["label"]: f for f in sh["fields"]}
+    assert "创新平台名称" in by, list(by)
+    assert "项目经费总额" in by, list(by)
+    assert "合作成立时间" in by, list(by)
+    assert "合作方" in by, list(by)
+    assert not any("（" in lb or "(" in lb for lb in by)
+    assert by["创新平台名称"]["descNote"] == "参考附件2，如有请填具体名称，其余填否"
+    assert by["项目经费总额"]["descNote"] == "万元"
+    assert by["项目经费总额"]["required"] is True            # （必填）照旧判必填
+    assert by["合作方"]["descNote"] == "高校、医院或科研机构等，需明确到具体学院、科室和部室"
+    # （必填，需与合同系统中的名称保持一致）：必填标记剥掉、后半段进说明
+    assert "共建实验室/研究院/创新平台、框架协议名称" in by
+    assert by["共建实验室/研究院/创新平台、框架协议名称"]["descNote"] == "需与合同系统中的名称保持一致"
+    assert by["共建实验室/研究院/创新平台、框架协议名称"]["required"] is True
+
+    # ② 模型照抄全名（没听「括号全删」）→ build_bo 兜底清洗，desc 记括号原文
+    spec = {"code": "industry_academia_cooperation", "name": "产学研合作", "fields": [
+        {"code": "platformName", "name": "创新平台名称（参考附件2，如有请填具体名称，其余填否）",
+         "type": "varchar"},
+        {"code": "fundingTotal", "name": "项目经费总额（万元）", "type": "number", "length": 20},
+        {"code": "coopTime", "name": "合作成立时间（签约时间）", "type": "datetime"},
+        {"code": "partner", "name": "合作方（高校、医院或科研机构等）", "type": "varchar"},
+        {"code": "plain", "name": "合作科学家", "type": "varchar"},
+    ]}
+    bo, notes = ai_bo.build_bo(spec)
+    got = {f.code: f for f in bo.fields}
+    assert got["platformName"].name == "创新平台名称", got["platformName"].name
+    assert got["platformName"].desc == "参考附件2，如有请填具体名称，其余填否"
+    assert got["fundingTotal"].name == "项目经费总额" and got["fundingTotal"].type_new == "number"
+    assert got["fundingTotal"].desc == "万元"
+    assert got["coopTime"].name == "合作成立时间" and got["coopTime"].desc == "签约时间"
+    assert got["partner"].name == "合作方" and got["partner"].desc == "高校、医院或科研机构等"
+    assert got["plain"].name == "合作科学家" and got["plain"].desc == ""
+    # 预览结构（to_dict）带出 desc，前端「说明」列能看见
+    d = ai_bo.to_dict(bo)
+    df = {f["code"]: f for f in d["fields"]}
+    assert df["fundingTotal"]["desc"] == "万元", df["fundingTotal"].get("desc")
+    assert df["fundingTotal"]["name"] == "项目经费总额"
+
+    # ③ analyze 端到端：模型把全名抄回来 → 字段名仍是干净主干、desc 也带上
+    full_spec = {"code": "industry_academia_cooperation", "name": "产学研合作", "fields": [
+        {"code": "platformName", "name": "创新平台名称（参考附件2，如有请填具体名称，其余填否）",
+         "type": "varchar", "desc": "参考附件2，如有请填具体名称，其余填否"},
+        {"code": "fundingTotal", "name": "项目经费总额（万元）", "type": "number",
+         "length": 20, "desc": "万元", "required": True},
+        {"code": "coopTime", "name": "合作成立时间（签约时间）", "type": "datetime",
+         "desc": "签约时间", "required": True},
+        {"code": "partner", "name": "合作方（高校、医院或科研机构等，需明确到具体学院、科室和部室）",
+         "type": "varchar", "desc": "高校、医院或科研机构等，需明确到具体学院、科室和部室",
+         "required": True},
+        {"code": "frameworkName", "name": "共建实验室/研究院/创新平台、框架协议名称",
+         "type": "varchar", "desc": "需与合同系统中的名称保持一致", "required": True},
+    ]}
+    calls: list[str] = []
+
+    def fake_chat(cfg, msgs, timeout=120, max_tokens=0):
+        calls.append(msgs[-1]["content"])
+        return _json.dumps(full_spec, ensure_ascii=False), {"model": "mock"}
+
+    orig = (_llm.chat_any, ai_bo._pick_provider)
+    _llm.chat_any = fake_chat
+    ai_bo._pick_provider = lambda cfg: {"name": "mock"}
+    try:
+        out = ai_sheet.analyze(summary, {}, known_objects=[])
+    finally:
+        _llm.chat_any, ai_bo._pick_provider = orig
+    bof = {f.name: f for f in out["bo"].fields}
+    assert set(bof) == {"创新平台名称", "项目经费总额", "合作成立时间", "合作方",
+                        "共建实验室/研究院/创新平台、框架协议名称"}, list(bof)
+    assert bof["项目经费总额"].type_new == "number"
+    assert bof["项目经费总额"].desc == "万元"
+    assert bof["项目经费总额"].required is True
+    # 模型把全名抄回来时，缺失核对按归一化名认得出来（不误补一轮）→ 只调一次模型
+    assert len(calls) == 1, calls
+
+    # ④ 预览回传（webui._apply_ai_item）同样清洗：用户手改带括号的名字也不带进包
+    from pp6kit import webui as W
+    proj = W.Project()
+    item = {"bo": {
+        "code": "demo_clean", "name": "演示清洗", "desc": "",
+        "fields": [
+            {"code": "amount", "name": "项目经费总额（万元）", "type": "number", "length": 20},
+            {"code": "note", "name": "备注（可空）", "type": "varchar", "length": 200,
+             "desc": "可空"},
+        ],
+    }}
+    ctx = W._ApplyCtx(None, {}, [])
+    W._apply_ai_item(proj, item, ctx)
+    rb = proj.bo("demo_clean")
+    assert rb is not None
+    rbf = {f.code: f for f in rb.fields}
+    assert rbf["amount"].name == "项目经费总额", rbf["amount"].name
+    assert rbf["amount"].desc == "万元", rbf["amount"].desc
+    assert rbf["note"].name == "备注" and rbf["note"].desc == "可空"
+
+    # ⑤ 克隆（trust_codes）逐键照抄：源对象名字里带括号也原样保留
+    bo_c, _ = ai_bo.build_bo({"name": "克隆测试", "fields": [
+        {"code": "duration", "name": "项目工期(单位:分钟)", "type": "number", "length": 10},
+    ]}, trust_codes=True, prefer_code=True)
+    assert bo_c.fields[0].name == "项目工期(单位:分钟)", bo_c.fields[0].name

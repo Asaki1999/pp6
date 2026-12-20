@@ -8133,15 +8133,19 @@ body.v3 .ai-batch-switch .chip-btn.on { border-color: var(--accent); color: var(
 
    做法：auto 布局 + 各列给 min-width（内容不被压扁），名称列放最宽；
    名称改成可换行 textarea（见 app.js）；编码/物理列名超长时省略号 + title 悬停。
+
+   2026-12-18 起表格第 2 列插入了「说明」（desc，可编辑），后续列序整体后移一列：
+   列序 = 名称｜说明｜编码｜物理列名｜类型｜长度｜关联/选项｜删。
    ========================================================================== */
 body.v3 .ai-edit { table-layout: auto; }
 body.v3 .ai-edit thead th:nth-child(1) { min-width: 220px; }
-body.v3 .ai-edit thead th:nth-child(2) { min-width: 120px; }
+body.v3 .ai-edit thead th:nth-child(2) { min-width: 140px; }
 body.v3 .ai-edit thead th:nth-child(3) { min-width: 120px; }
-body.v3 .ai-edit thead th:nth-child(4) { min-width: 100px; }
-body.v3 .ai-edit thead th:nth-child(5) { min-width: 72px; }
-body.v3 .ai-edit thead th:nth-child(6) { min-width: 96px; }
-body.v3 .ai-edit thead th:nth-child(7) { min-width: 32px; }
+body.v3 .ai-edit thead th:nth-child(4) { min-width: 120px; }
+body.v3 .ai-edit thead th:nth-child(5) { min-width: 100px; }
+body.v3 .ai-edit thead th:nth-child(6) { min-width: 72px; }
+body.v3 .ai-edit thead th:nth-child(7) { min-width: 96px; }
+body.v3 .ai-edit thead th:nth-child(8) { min-width: 32px; }
 body.v3 .ai-edit td code {
   display: inline-block; max-width: 100%; overflow: hidden;
   text-overflow: ellipsis; white-space: nowrap; vertical-align: middle;
@@ -8151,6 +8155,13 @@ body.v3 .ai-edit textarea.ai-in[data-k="name"] {
   min-height: 22px; resize: none; overflow: hidden;
   line-height: 1.35; white-space: pre-wrap; word-break: break-word;
 }
+/* 说明列（v16 之后的列序对齐）：占位「—」提示这里原本是名字里的括号说明 */
+body.v3 .ai-edit textarea.ai-in[data-k="desc"] {
+  min-height: 22px; resize: none; overflow: hidden;
+  line-height: 1.35; color: var(--muted);
+  white-space: pre-wrap; word-break: break-word;
+}
+body.v3 .ai-edit textarea.ai-in[data-k="desc"]:not(:placeholder-shown) { color: var(--text); }
 body.v3 .ai-edit td select.ai-in[data-k="type"] { min-width: 92px; }
 
 /* ==========================================================================

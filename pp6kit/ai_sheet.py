@@ -22,7 +22,7 @@ import re
 
 from openpyxl import load_workbook
 
-from . import ai_bo, objects
+from . import ai_bo, naming, objects
 from .nlq import llm
 
 MAX_SHEETS = 4
@@ -129,7 +129,8 @@ SHEET_EXTRA = """
   「自动识别 / 自动带出 / 自动生成 / 自动计算」→ `readonly: true`，且这类只读字段
   **一律不得**再设 required（系统带出的字段谈不上必填）；
   但说明里**同时**出现 核验 / 确认 / 修改 / 补充 / 更正 时**不要**设只读（人要能改）；
-  其余括号内容（如「（编号+名称）」）是字段语义的一部分，保留在字段名里
+  其余括号内容（如「（编号+名称）」）是字段语义的一部分，**字段名里同样全部删掉**
+  （概要里已经删好了，照抄即可；不要自己把括号加回去），删掉的内容放进 `desc`
 - 说明里出现「数组 / 多个 / 清单」（如「userId 数组」「部门 ID 数组」「姓名数组」）
   且该字段判成 user / department 时，输出 `"options": {"isMultiple": true}`——
   不写的话用户/部门控件是单选，多个干系人、多个部门录不进去；
@@ -182,10 +183,14 @@ SHEET_EXTRA = """
 4. 概要里候选值后面跟着 `〔其中 XX 疑似粘连，请核对〕` 的，说明源文档可能漏了分隔符
    把两个值粘在了一起：把 `XX` **原样**填进 `values`，不要自己猜着切开。
    **`〔…〕` 里的内容是给人看的提示，绝对不要写进 `values` 或字段名。**
-5. **字段名清洗口径**：
+5. **字段名清洗口径**（概要里的字段名已经洗好，**照抄，不要改写**）：
+   - 括号连同里面的内容**全删**（全角/半角、嵌套的也删）：概要里
+     「创新平台名称」「项目经费总额」「合作方」就是最终字段名，**不要**把
+     「（万元）」「（签约时间）」「（参考附件2…）」加回 `name`；
+   - 删掉的括号原文，概要里会以「说明：…」给出 → 原样放进该字段的 `desc`
+     （字段说明）；**必填/只读标记不算说明**，不要写进 `desc`，也不要写回名字；
    - 剥掉必填标记（`*`、`*（必填）`、`（必填）`、`（必填项）`、`*（必填，…）`），
      概要里已经剥好了，不要自己再往字段名里加「必填」；
-   - **保留语义括号**：「（万元）」「（签约时间）」「（高校、医院…）」是字段语义的一部分；
    - 「XX：包括但不限于…」这种前面是字段名、后面是解释的，字段名只取「XX」；
    - 概要里的「原写法：…」只用来判断 required / readonly，不要当字段名。
 6. `required`：概要里标了「必填」→ `required: true`；标了「只读」的字段
@@ -433,6 +438,19 @@ def _extract_form(grid: list[list[str]]) -> dict:
     # 直接拿去生成编码会得到 76 个字符的垃圾列名。这里把"说明部分"剥出来单独存。
     for f in fields:
         f["label"], f["cond"] = _split_label_condition(f["label"])
+        # 括号连同内容全删（平台统一口径 naming.clean_field_name）：
+        # 表单规格的「计划表格（明细）」→「计划表格」、「附注（必填）」→「附注」。
+        # rawLabel 保留剥之前的原标签（required/readonly 判定与「原写法：」用）。
+        f.setdefault("rawLabel", f["label"])
+        cleaned = naming.clean_field_name(f["label"], strip_marks=True)
+        if cleaned and cleaned != f["label"]:
+            f["label"] = cleaned
+        if f.get("alias"):
+            a = naming.clean_field_name(f["alias"], strip_marks=True)
+            if a:
+                f["alias"] = a
+        if f.get("parentLabel"):
+            f["parentLabel"] = naming.clean_field_name(f["parentLabel"])
 
     _cascade_hints(fields)
     return {"title": title, "sections": sections, "fields": fields,
@@ -576,9 +594,14 @@ def _fieldlist_from_grid(grid: list[list[str]]) -> dict | None:
         label = (r[0] if r else "").strip()
         if not label:
             continue  # 空行/只有说明没有名字的行跳过
+        # 括号连同内容全删（平台统一口径）；rawLabel 留原表写法供「原写法：」用
+        raw = label
+        cleaned = naming.clean_field_name(label, strip_marks=True)
+        if cleaned:
+            label = cleaned
         # 第三列起（若还有）拼进说明，不丢信息
         note = "；".join(c for c in r[1:] if c)
-        fields.append({"label": label, "note": note, "section": ""})
+        fields.append({"label": label, "rawLabel": raw, "note": note, "section": ""})
     if len(fields) < 5:
         return None
     # 和 _extract_form 同构：说明里出现「随"XX"联动」「父：子」也能抽出级联提示，
@@ -1122,17 +1145,26 @@ def _cut_label_at_colon(text: str) -> str:
     return text
 
 
+# 条目清单的「待填写条目」是字段名列：从源表直接来的字段名，按平台统一口径清洗
+# （括号连同内容全删，见 naming.clean_field_name）；分组名/标题不洗（「成交金额（万元）」
+# 作为父条目名仍是原样）。
 def _clean_label(raw: str) -> str:
-    """剥掉必填标记，保留语义括号（「（万元）」「（签约时间）」）。"""
-    s = (raw or "").strip()
-    s = ITEMLIST_REQUIRED_MARK.sub("", s)
-    s = re.sub(r"[\s*]+$", "", s)
-    s = re.sub(r"^[\s*]+", "", s)
-    s = s.rstrip("：:").strip()
-    # 「合作模式（合作各方出资类型、比例、方式)*（必填）」剥完会多一个右括号
-    while (s and s[-1] in _BRACKET_CLOSE
-           and s.count("（") + s.count("(") < s.count("）") + s.count(")")):
-        s = s[:-1].strip()
+    """字段名清洗：剥必填标记 + **括号连同内容全删**（用户 2026-12 定的口径）。
+
+    「创新平台名称（参考附件2，如有请填具体名称，其余填否）」→「创新平台名称」；
+    「项目经费总额（万元）*（必填）」→「项目经费总额」；
+    「合作模式（合作各方出资类型、比例、方式)」→「合作模式」。
+
+    括号里是单位（「（万元）」）也一样删——单位不进字段名，数字类型由
+    ``ai_bo.has_numeric_semantic`` 按原写法（rawLabel）另行判定。
+    删完为空才退回原样。括号深度 0 的「XX：包括但不限于…」仍只取 XX（截断前
+    括号已被删掉，这里的深度判断只剩下兜底作用）。
+    """
+    from .naming import clean_field_name
+
+    s = clean_field_name(raw, strip_marks=True)
+    if not s:
+        s = (raw or "").strip()
     return _cut_label_at_colon(s)
 
 
@@ -1250,6 +1282,20 @@ def _itemlist_from_grid(grid: list[list[str]], title: str = "") -> dict | None:
 
             f = {"label": label, "rawLabel": raw, "note": note,
                  "section": section, "alias": label}
+            # 字段名里删掉的括号原文 → 字段说明（desc）：用户口径是「名字里的括号
+            # 全删」，但「（万元）」「（签约时间）」「（高校、医院…）」这些原本是
+            # 口径/单位，删了就丢了——留在字段说明里，出包后系统里仍看得见。
+            # 纯必填标记（（必填）/（必填项））不是说明，不收；「（必填，需与合同…）」
+            # 只收必填后面那段。
+            _par = []
+            for _t in naming.paren_texts(raw):
+                if re.fullmatch(r"必填\s*(?:项)?", _t):
+                    continue
+                _t = re.sub(r"^必填\s*[，,、]\s*", "", _t).strip()
+                if _t:
+                    _par.append(_t)
+            if _par:
+                f["descNote"] = "；".join(_par)
             if opt:
                 # 选项列原文**永远**单独给出去：解析层不替模型判断它是不是候选值
                 f["optRaw"] = opt
@@ -1622,11 +1668,20 @@ def render_summary(summary: dict) -> str:
                         segs.append("必填")
                     if f.get("readonly"):
                         segs.append("只读（自动带出/自动识别）")
+                    if f.get("descNote"):
+                        # 字段名里删掉的括号原文 → 提示模型放进字段说明（desc），
+                        # 不许再写回字段名
+                        segs.append(f"说明：{f['descNote']}")
                     if f.get("rawLabel") and f["rawLabel"] != f["label"]:
                         segs.append(f"原写法：{f['rawLabel']}")
                     lines.append("  - " + "｜".join(segs) + sec)
                 else:
-                    lines.append(f"  - {f['label']}｜{f['note']}{sec}")
+                    # 非条目清单（【表单】/字段清单）：label 已在解析层去掉括号，
+                    # 原写法与括号说明一并给模型看（原写法只用来判 required/只读）
+                    rest = f"｜{f['note']}" if f.get("note") else ""
+                    if f.get("rawLabel") and f["rawLabel"] != f["label"]:
+                        rest += f"｜原写法：{f['rawLabel']}"
+                    lines.append(f"  - {f['label']}{rest}{sec}")
                 if f.get("parentLabel"):
                     lines.append(f"      · 级联父字段：{f['parentLabel']}"
                                  f"（cascadeParent 必须填它的编码，值不要混进子字段）")
@@ -1889,7 +1944,10 @@ def _src_name_capacity(summary: dict) -> dict[str, int]:
     cap: dict[str, int] = {}
     for sh in summary.get("sheets") or []:
         for f in sh.get("fields") or []:
-            keys = {_norm_dup_name(f.get("label")), _norm_dup_name(f.get("alias"))}
+            # label 是清洗后的字段名；rawLabel 是原表写法（带括号）——
+            # 模型若照抄原表全名，靠 rawLabel 的归一化键也能对回同一个条目
+            keys = {_norm_dup_name(f.get("label")), _norm_dup_name(f.get("alias")),
+                    _norm_dup_name(f.get("rawLabel"))}
             for k in keys:
                 if k:
                     cap[k] = cap.get(k, 0) + 1
@@ -2099,15 +2157,23 @@ def analyze(summary: dict, cfg: dict, known_objects: list | None = None,
     _have = _Counter()
     for _f in (spec.get("fields") or (spec.get("bo") or {}).get("fields") or []):
         _have[str(_f.get("name") or "").strip()] += 1
-    _expected: list[tuple[str, str]] = []   # (label, alias)
+    _expected: list[tuple[str, str, str]] = []   # (label, alias, rawLabel)
     for sh in summary["sheets"]:
         for f in sh.get("fields") or []:
             _expected.append((str(f.get("label") or ""),
-                              str(f.get("alias") or "")))
+                              str(f.get("alias") or ""),
+                              str(f.get("rawLabel") or "")))
         for c in sh.get("columns") or []:
-            _expected.append((str(c.get("header") or ""), ""))
+            _expected.append((str(c.get("header") or ""), "", ""))
+    # 归一化计数：模型没听「括号全删」、把原写法抄回来时（「项目经费总额（万元）」）
+    # 也要认作这个字段已输出，不能当缺失再补一遍（补回来就多出一个字段）。
+    _have_norm: _Counter = _Counter()
+    for _f in (spec.get("fields") or (spec.get("bo") or {}).get("fields") or []):
+        _nk = _norm_dup_name(_f.get("name"))
+        if _nk:
+            _have_norm[_nk] += 1
     _missing: list[str] = []
-    for _lb, _al in _expected:
+    for _lb, _al, _rl in _expected:
         if not _lb:
             continue
         _hit = False
@@ -2116,6 +2182,13 @@ def analyze(summary: dict, cfg: dict, known_objects: list | None = None,
                 _have[_cand] -= 1
                 _hit = True
                 break
+        if not _hit:
+            # 精确名没命中：退回归一化名（去掉括号/空白/星号后比较）。
+            # 模型没听「括号全删」把原写法抄回来时，这里认得出它已输出。
+            _nk = _norm_dup_name(_lb)
+            if _nk and _have_norm[_nk] > 0:
+                _have_norm[_nk] -= 1
+                _hit = True
         if not _hit:
             _missing.append(_lb)
     if n_expect and _missing:

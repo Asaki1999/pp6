@@ -2754,6 +2754,7 @@ function renderAiBo(d) {
     return `
     <tr data-fi="${i}" class="${f.type === "object" && f.objectType && !objSet.has(f.objectType) ? "bad" : ""}">
       <td><textarea class="ai-in" data-k="name" rows="1">${esc(f.name)}</textarea></td>
+      <td><textarea class="ai-in ai-desc-in" data-k="desc" rows="1" placeholder="—">${esc(f.desc || "")}</textarea></td>
       <td><code title="${esc(f.code)}">${esc(f.code)}</code>${f.isLink
         ? `<span class="chip accent" title="选了「关联」自动加的「XX选择」字段：字段列表置顶、表单第一行，值来源返回目标对象全部业务字段">关联字段</span>`
         : ""}</td>
@@ -2839,10 +2840,10 @@ function renderAiBo(d) {
       </div>
 
       <div class="ai-panel" data-ai-panel="obj">
-        <div class="ai-edit-tip">下表可以直接改：字段名、类型、长度、关联对象/选项值。选项字段点「N 个选项」展开，可逐个删除或继续添加；「关联对象」是下拉，只能选对象库里已有的对象——手填中文名或自造编码，导入后是空下拉框。改完再下载 Excel。</div>
+        <div class="ai-edit-tip">下表可以直接改：字段名、说明、类型、长度、关联对象/选项值。选项字段点「N 个选项」展开，可逐个删除或继续添加；「关联对象」是下拉，只能选对象库里已有的对象——手填中文名或自造编码，导入后是空下拉框。改完再下载 Excel。</div>
         <div class="tbl-wrap">
           <table class="ai-edit">
-            <thead><tr><th>字段名称</th><th>编码</th><th>物理列名</th><th>类型</th><th>长度</th><th>关联 / 选项</th><th></th></tr></thead>
+            <thead><tr><th>字段名称</th><th>说明</th><th>编码</th><th>物理列名</th><th>类型</th><th>长度</th><th>关联 / 选项</th><th></th></tr></thead>
             <tbody>${rows}</tbody>
           </table>
         </div>

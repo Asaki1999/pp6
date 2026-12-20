@@ -2641,11 +2641,15 @@ def _():
                   if "table-layout: fixed" in ln and ".ai-edit" in ln]
     assert not fixed_hits, f"预览表 .ai-edit 回到了 fixed 布局：{fixed_hits}"
 
-    # ② 名称列 min-width 220，编码列 120，长度列 100，类型列 72
-    for nth, w in ((1, 220), (2, 120), (3, 120), (4, 100), (5, 72), (6, 96)):
+    # ② 名称列 min-width 220，说明列 140（v16 原为编码列，2026-12-18 起第 2 列
+    #    插入「说明」desc），编码 120，物理列名 120，类型 100，长度 72，关联/选项 96
+    for nth, w in ((1, 220), (2, 140), (3, 120), (4, 120), (5, 100), (6, 72), (7, 96)):
         m = re.search(r"body\.v3 \.ai-edit thead th:nth-child\(%d\) \{ min-width: (\d+)px; \}" % nth, seg)
         assert m, "缺第 %d 列的 min-width" % nth
         assert int(m.group(1)) == w, (nth, m.group(1))
+    # 第 2 列确实是「说明」：表头与行内 desc 输入框都在
+    assert "<th>字段名称</th><th>说明</th><th>编码</th>" in app
+    assert 'data-k="desc"' in app
 
     # ③ 名称输入框是 textarea + 自动长高（长字段名换行不截断）
     assert '<textarea class="ai-in" data-k="name" rows="1">' in app

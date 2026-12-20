@@ -187,10 +187,28 @@ def normalize_field(raw: dict, bo_code: str, sn: int = 0) -> BoField:
     else:
         is_null = not _truthy(raw.get("required"))
 
+    # 新增字段的字段名：括号连同内容全删（用户 2026-12 口径，naming 统一），
+    # 删掉的括号原文在 desc 为空时补进字段说明。存量包**已有字段**的改名走
+    # _rename_in_line（用户显式改的），不经过这里、不悄悄动。
+    from . import naming as _nm
+
+    raw_name = str(raw.get("name") or "").strip() or code
+    clean_name = _nm.clean_field_name(raw_name)
+    desc = str(raw.get("desc") or "").strip()
+    if not desc:
+        _par = []
+        for _t in _nm.paren_texts(raw_name):
+            if re.fullmatch(r"必填\s*(?:项)?", _t):
+                continue
+            _t = re.sub(r"^必填\s*[，,、]\s*", "", _t).strip()
+            if _t and _t not in _par:
+                _par.append(_t)
+        desc = "；".join(_par)
+
     return BoField(
         bo_code=bo_code,
         code=code,
-        name=str(raw.get("name") or "").strip() or code,
+        name=clean_name,
         type_new=type_new,
         length=_as_int(raw.get("length")),
         precision=_as_int(raw.get("precision")),
@@ -198,7 +216,7 @@ def normalize_field(raw: dict, bo_code: str, sn: int = 0) -> BoField:
         is_null=is_null,
         default_value=str(raw.get("default", raw.get("default_value") or "") or ""),
         options=_as_options(raw.get("options")),
-        desc=str(raw.get("desc") or "").strip(),
+        desc=desc,
         field_name=_naming.field_column(raw.get("fieldName")),
         object_type=str(raw.get("objectType") or "").strip(),
         cascade_parent=str(raw.get("cascadeParent") or "").strip(),

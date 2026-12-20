@@ -81,6 +81,10 @@ def _compact(payload: dict) -> dict:
         }
         if f.get("length"):
             item["length"] = f["length"]
+        # 字段说明：名字里删掉的括号原文（「（万元）」…）存在 desc 里，
+        # 不给模型看，抄不回就丢了（refine 是「没提到的原样照抄」）
+        if f.get("desc"):
+            item["desc"] = f["desc"]
         if f.get("choiceGroups"):
             # 级联分组必须以「父：子1、子2」的分组写法给模型看——
             # 它回传什么我们就收什么。扁平给回去，模型照抄扁平，
@@ -272,6 +276,9 @@ def refine(payload: dict, cfg: dict, timeout: int = 150,
             f.required = bool(old.get("required"))
         if raw.get("readonly") is None and old:
             f.readonly = bool(old.get("readonly"))
+        # 字段说明同理：模型不回带 desc 时沿用旧值（build_bo 只把名字括号原文当兜底）
+        if raw.get("desc") is None and old and old.get("desc") and not f.desc:
+            f.desc = str(old["desc"])
 
     # 「XX选择」链接字段：模型抄不回 isLink（内部口径），只能重新注入。
     # 与 ai_generate_bo / ai_apply_bo 同一份实现（projlink.ensure_link_field）：

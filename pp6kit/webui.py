@@ -3071,12 +3071,15 @@ def _apply_ai_item(proj, item: dict, ctx: "_ApplyCtx"):
         _ftype, _flen = ai_bo.settle_field(
             f.get("type") or "varchar", str(f.get("name") or ""), f.get("length"),
             notices, label=str(f.get("name") or f.get("code") or f"字段{i}"))
+        # 预览回传（用户可能手改了字段名）同样过一遍清洗：括号连同内容全删
+        _fname_clean = ai_bo.clean_ai_field_name(f.get("name") or f.get("code") or f"字段{i}")
         bo.fields.append(BoField(
             bo_code=bo.code,
             code=f.get("code") or f"field{i}",
-            name=f.get("name") or f.get("code") or f"字段{i}",
+            name=_fname_clean,
             type_new=_ftype,
             length=_flen,
+            desc=ai_bo._field_desc(f.get("desc"), f.get("name")),
             object_type=f.get("objectType") or "",
             # 选项值要落到 2_字段 的「选项值」列，否则预览里改的候选值白改
             choices=_choices,
