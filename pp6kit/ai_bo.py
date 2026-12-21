@@ -82,7 +82,9 @@ JSON 结构：
 
    ▸ 命名规范（取自系统里 project / task / contract 等原生对象的真实字段）：
    - 小驼峰，全英文，语义化，**20 字符以内**
-   - 「名称」类 → `name`（不要 itemName / xiangMuMingCheng）
+   - **`name` 是系统内置字段（系统「名称」，varchar 10），不是自定义字段，不要用**。
+     「XX名称」这类业务字段用具名的业务词：奖项名称 → `awardName`、项目名称 → `projectName`、
+     合同名称 → `contractName`（不要直接给 `name`；单纯叫「名称」的字段由系统自带的 name 承担）
    - 「编号/单号」→ `code`；「描述/说明」→ `description` 或 `notes`
    - 「关联某对象」→ `对象Id`，多个用 `对象Ids`
      （所属项目→projectId、项目状态→stateId、当前处理人→handlerIds）
@@ -91,14 +93,16 @@ JSON 结构：
    - 只能用小写字母开头 + 字母数字，**不含下划线**
    - 同一对象内不得重复
 
-   ▸ 正例：项目名称=name、合同金额=amount、计划验收日期=planInspectDate、
+   ▸ 正例：奖项名称=awardName、合同金额=amount、计划验收日期=planInspectDate、
      是否工艺技术类项目=isCraftTech、MAH持有人=mahHolder、申请人=applicant
-   ▸ 反例：项目名称=xiangMuMingCheng（拼音）、是否工艺技术类项目=shiFouGongYiJiShuLeiXiangMu
-     （27 字符）、MAH持有人=MAHChiYouRen（中英混杂）
+   ▸ 反例：项目名称=name（name 是系统内置字段）、项目名称=xiangMuMingCheng（拼音）、
+     是否工艺技术类项目=shiFouGongYiJiShuLeiXiangMu（27 字符）、MAH持有人=MAHChiYouRen（中英混杂）
 
    拿不准英文时，用简短准确的业务词，**绝不退回拼音长串**。
-2. 不要生成 id / tenantId / ip / deleted / createBy / createTime / updateTime / version / updateBy
-   —— 这 9 个系统字段生成时会自动补齐
+2. 不要生成 id / name / tenantId / ip / deleted / createBy / createTime / updateTime /
+   version / updateBy / baselineVersion / isDraft
+   —— 这 12 个系统内置字段生成时会自动补齐（name = 系统「名称」字段，varchar 10，
+   不是业务字段；业务上的「XX名称」用上面的具名编码，如 awardName）
 3. 名称类字段用 varchar；金额用 number；审批人用 user；状态/类型/类别这类固定取值用 dic。
    **拿不准是 dic 还是 object 时一律 dic**：dic 带候选值，导入后能直接用；
    object 选错对象就是空下拉，用户什么也选不到。
@@ -360,30 +364,91 @@ def _valid_ai_code(raw: str) -> str:
     if not s or not _FIELD_CODE_RE.match(s):
         return ""
     # 全小写且超过 18 字符的，多半是拼音长串（shiFouGongYiJiShuLeiXiangMu 这类）
-    # 单音节词如 name/code/description 不受影响
+    # 单音节词如 title/code/description 不受影响
     if s.islower() and len(s) > 18:
         return ""
     return s
 
 
+# 系统内置字段编码（完整清单，含 name/baselineVersion/isDraft）。
+# 与 builder.SYSTEM_FIELDS / 线上原生包 16 个默认字段同一口径。
+# ⚠ name 是系统「名称」字段（varchar 10、isDefault=true），不是业务字段：
+#   AI 输出 code=name 一律当系统字段处理（跳过），不允许派生 name2/name3 占坑。
+SYSTEM_CODES = {"name", "id", "tenantId", "ip", "deleted", "createBy", "createTime",
+                "updateTime", "version", "updateBy", "baselineVersion", "isDraft"}
+
+# 纯「名称」类字段：编码里去掉这些词后为空 → 说明这条字段的语义就是系统 name，
+# 不该再派生 name2；带业务前缀的（奖项名称 / 项目名称 / 合同名称）保留语义派生。
+_NAME_ONLY_WORDS = ("名称", "名字", "姓名")
+
+
+def _semantic_field_code(label: str, used: set[str]) -> str:
+    """系统字段撞车时，按中文显示名重新推导一个语义化业务编码（不派生 name2）。
+
+    走 naming.semantic_code（词典优先、查不到才退拼音）：「奖项名称」→ awardName、
+    「项目名称」→ projectName。单纯叫「名称/姓名」的推出来仍是 name 之类系统
+    编码 → 返回空串，由调用方跳过这条字段（系统自带 name 承担）。
+    """
+    from . import naming
+    s = (label or "").strip()
+    if not s:
+        return ""
+    if s in _NAME_ONLY_WORDS:
+        return ""
+    has_sw = s.endswith("名称") or s.endswith("名字") or s.endswith("姓名")
+    if has_sw and len(s) > 2:
+        stem = s[:-2]
+        if stem and stem not in _NAME_ONLY_WORDS:
+            # 带业务前缀的「XX名称」（奖项名称 / 项目名称）→ 词典英文 + Name，
+            # 不用去掉后缀的裸词（award 会跟奖项实体编码撞）
+            base = naming.semantic_code(stem) + "Name"
+            if base and base not in SYSTEM_CODES and base != "name":
+                got = base
+                n = 2
+                while got in used or got in SYSTEM_CODES:
+                    got = f"{base[:18]}{n}"
+                    n += 1
+                if got not in SYSTEM_CODES:
+                    return got
+    base = naming.semantic_code(s)
+    if not base or base in SYSTEM_CODES:
+        return ""
+    got = base
+    n = 2
+    while got in used or got in SYSTEM_CODES:
+        got = f"{base[:18]}{n}"
+        n += 1
+    if got in SYSTEM_CODES:
+        return ""
+    return got
+
+
 def _norm_field_code(raw: str, used: set[str], name: str = "") -> str:
     """字段编码：优先采纳 AI 给的语义化英文，不合规才退回中文名拼音。
 
-    系统原生对象（project / task / contract）的字段是 name / start / stateId /
+    系统原生对象（project / task / contract）的字段是 title / start / stateId /
     handlerIds 这种短语义名，不是拼音。拼音串（shiFouGongYiJiShuLeiXiangMu）
     既长又不可读，只在 AI 没给出可用编码时兜底。
+
+    ⚠ 撞**系统字段**（name / id / version …）时不能再加序号派生出 name2：
+    那等于把系统字段当成了自定义字段（用户 2026-12-20 明确否掉）。
+    AI 的编码撞系统字段 → 按中文显示名重新推导语义编码（「奖项名称」→「奖项」→
+    award）；推不出来（就是「名称」）→ 返回空串，由调用方跳过。
     """
     from . import naming
     ai = _valid_ai_code(raw)
-    if ai and ai not in used and ai not in SYSTEM_CODES:
+    if ai and ai in SYSTEM_CODES:
+        # AI 把系统字段名当成了自定义字段编码：按字段名重新推导语义编码
+        return _semantic_field_code(name, used)
+    if ai and ai not in used:
         used.add(ai)
         return ai
-    if ai and (ai in used or ai in SYSTEM_CODES):
-        # AI 的编码撞车或撞系统字段：加序号，比整串丢掉重来更好
+    if ai and ai in used:
+        # 只是和本对象里另一个字段撞车（不是系统字段）：加序号，比整串丢掉重来更好
         base, n = ai, 2
-        while f"{base}{n}" in used or f"{base}{n}" in SYSTEM_CODES:
+        while (base[:39] + str(n)) in used or (base[:39] + str(n)) in SYSTEM_CODES:
             n += 1
-        got = f"{base}{n}"
+        got = base[:39] + str(n)
         used.add(got)
         return got
 
@@ -394,11 +459,20 @@ def _norm_field_code(raw: str, used: set[str], name: str = "") -> str:
             s = base
             if len(s) > 2 and s.endswith("Id"):
                 s = s[:-2]
-            s = naming.unique(s, used)
+            # 纯「名称/名字/姓名」字段的语义就是系统的 name 字段（不是自定义字段）→
+            # 直接跳过（2026-12-20：名称/名字/姓名 = 系统 name 口径；「奖项名称」这类
+            # 带业务前缀的仍走下面的语义码 awardName）。
+            if label in _NAME_ONLY_WORDS:
+                return ""
             used.add(s)
             return s
+    # ---- 兜底清洗：AI 给的编码不合规、「中文名也翻不出拼音」时走这里 ----
+    # 产出必须恒满足 _FIELD_CODE_RE（小驼峰、字母开头、无下划线、≤40）；
+    # 之前只做了字符替换，没挡超长/全下划线/尾部下划线（'中文编码'→'____'、
+    # 60 个 a 原样输出、'${x}'→'x_'），拼到 XML 里就是非法字段编码/物理列名。
     s = re.sub(r"[^A-Za-z0-9_]", "_", (raw or "").strip())
     s = re.sub(r"[_-]+([A-Za-z0-9])", lambda m: m.group(1).upper(), s)
+    s = s.strip("_")
     if s and s[0].isdigit():
         s = "f" + s
     s = s[:1].lower() + s[1:] if s else "field"
@@ -406,16 +480,25 @@ def _norm_field_code(raw: str, used: set[str], name: str = "") -> str:
         s = s[:-2]
     elif len(s) > 1 and s.endswith("ID"):
         s = s[:-2]
-    base, n = s or "field", 2
-    while s in used:
-        s = f"{base}{n}"
+    s = s.strip("_") or "field"
+    if len(s) > 40:
+        s = s[:40]
+    if not _FIELD_CODE_RE.match(s):
+        s = "field"          # 全下划线/非 ASCII 等洗不出合法串（'中文编码'→'____'）
+    base, n = s, 2
+    while s in used or s in SYSTEM_CODES:
+        # 与前面「AI 撞码」同一口径：截短到 39 再拼序号，否则 40 位的串加序号
+        # 会被截回原串 → 死循环（实测 'a'*40 + 已有同名会卡死）。
+        s = base[:39] + str(n) if n < 10 else base[:38] + str(n)
         n += 1
     used.add(s)
     return s
 
 
-SYSTEM_CODES = {"id", "tenantId", "ip", "deleted", "createBy", "createTime",
-                "updateTime", "version", "updateBy"}
+# 公开别名：AI 生成（build_bo）与预览回传（webui._apply_ai_item）共用同一份
+# 字段编码校验归一（用户 2026-12-20：字段编码也要校验，不能只靠出包 validate）。
+norm_field_code = _norm_field_code
+
 
 _DEFAULT_LEN = {"varchar": 200, "number": NUMBER_DEFAULT_LEN, "clob": None, "datetime": None,
                 "user": 64, "department": 64, "autoNumber": 64, "attachment": None,
@@ -722,11 +805,31 @@ def build_bo(spec: dict, known_objects: list | None = None,
                     f"字段「{raw.get('name') or raw.get('code')}」类型 {ftype} 不支持，按字符串处理")
                 ftype = "varchar"
 
-        fcode = _norm_field_code(raw.get("code") or raw.get("name") or "", used,
+        raw_code_ = str(raw.get("code") or "").strip()
+        fcode = _norm_field_code(raw_code_ or raw.get("name") or "", used,
                                  name=raw.get("name") or "")
-        if fcode in SYSTEM_CODES:
-            continue                      # 系统字段自动补，别重复
+        if not fcode or fcode in SYSTEM_CODES:
+            # 系统内置字段（name/id/version…）由出包时自动补齐，AI 输出的
+            # 一律不当自定义字段。撞系统编码时 _norm_field_code 已按名称
+            # 重推了语义编码（奖项名称→award）；推不出来（就是「名称」）跳过。
+            # 用户 2026-12-20 明确要求：name 是内置字段，不许拿来当自定义字段用。
+            continue
+        if raw_code_ and raw_code_ != fcode and raw_code_ in SYSTEM_CODES:
+            notices.append(
+                f"字段「{raw.get('name') or raw_code_}」的编码 {raw_code_} 是系统内置字段，"
+                f"已改为业务编码 {fcode}（name 之类由系统自动补齐，不能当自定义字段用）")
+        elif raw_code_ and raw_code_ != fcode and not _valid_ai_code(raw_code_):
+            # 字段编码也会校验：AI 给的编码不合规（数字开头/含下划线/中文/超长拼音…）
+            # 时已归一到合规编码，出声让人知道改了什么
+            notices.append(
+                f"字段「{raw.get('name') or raw_code_}」的编码 {raw_code_} 不合规，已改为 {fcode}"
+                f"（小驼峰英文、字母开头、≤40 位，不用下划线/数字开头/中文）")
+        elif raw_code_ and raw_code_ != fcode and fcode in used:
+            notices.append(
+                f"字段「{raw.get('name') or raw_code_}」的编码 {raw_code_} 重复，已改为 {fcode}")
 
+        # 物理列名：由字段编码按 camel_to_snake 推出（<code>_），validate 出包前还会
+        # 再核一遍（编码格式/关键字/重复/物理列名冲突/列名关键字），这里不用另存 field_name。
         object_type = (raw.get("objectType") or "").strip()
         if ftype == "dic":
             # 选项字段不要求模型给字典 key——按字段编码自动生成即可
@@ -1009,7 +1112,9 @@ _NA_RE = re.compile(r"(?<![A-Za-z])N/A(?![A-Za-z])", re.I)
 
 
 def _split_choice_text(text: str) -> list[str]:
-    """候选值分隔（、，,；;|/），但保留 N/A 这个完整取值。"""
+    """候选值分隔（、，,；;|/），但保留 N/A 这个完整取值，括号/书名号里的不动。"""
+    from .reader import _split_outside_brackets
+
     marks: list[str] = []
 
     def _hold(m):
@@ -1018,7 +1123,7 @@ def _split_choice_text(text: str) -> list[str]:
 
     held = _NA_RE.sub(_hold, text or "")
     return [re.sub(r"\x00(\d+)\x00", lambda m: marks[int(m.group(1))], x)
-            for x in re.split(r"[,，;；|、/]+", held) if x.strip()]
+            for x in _split_outside_brackets(held)]
 
 
 def _clean_values(raw, cascade: bool = False, groups_hint=None
@@ -1188,7 +1293,7 @@ def generate(description: str, cfg: dict, known_objects: list | None = None,
     hints = parse_conditional_cascades(description)
     from . import pm_terms
     text, used = llm.chat_any(_fast_cfg(cfg), [
-        {"role": "system", "content": SYSTEM + "\n\n" + pm_terms.PROMPT + extra},
+        {"role": "system", "content": with_instructions(SYSTEM + "\n\n" + pm_terms.PROMPT + extra)},
         {"role": "user", "content": description.strip() + _cascade_prompt(hints)},
     ], timeout=timeout, max_tokens=_budget)
 
@@ -1249,7 +1354,7 @@ def fix_cascade_groups(bo: Bo, cfg: dict, timeout: int = 60) -> list[str]:
             # 两空一成）。预算 4000 + 失败重试，双保险。
             for attempt in range(3):
                 text, _ = llm.chat_any(_fast_cfg(cfg), [
-                    {"role": "system", "content": "你是配置助手，只输出 JSON，不要解释。"},
+                    {"role": "system", "content": with_instructions("你是配置助手，只输出 JSON，不要解释。")},
                     {"role": "user", "content": prompt},
                 ], timeout=timeout, max_tokens=4000)
                 if not (text or "").strip():
@@ -1361,7 +1466,7 @@ def fill_table_columns(bo: Bo, cfg: dict, description: str = "",
     for _ in range(3):
         try:
             text, _used = llm.chat_any(_fast_cfg(cfg), [
-                {"role": "system", "content": _COLUMN_SYSTEM},
+                {"role": "system", "content": with_instructions(_COLUMN_SYSTEM)},
                 {"role": "user", "content": prompt},
             ], timeout=timeout, max_tokens=4000)
         except Exception:
@@ -1523,3 +1628,37 @@ def merge_into(project: Project, bo: Bo) -> list[str]:
         bo.code = new_code
     project.bos.append(bo)
     return notices
+
+
+# ---------------------------------------------------- 全局指令（个人口径）注入
+
+INSTRUCTION_HEADER = "=== 全局指令（用户配置，与上面规则冲突时以此为准） ==="
+
+
+def user_instructions() -> str:
+    """读取本机配置的「全局指令」（个人口径）。
+
+    设置页「大模型」下面那一段，与数据查询共用同一份配置
+    （``~/.pp6kit/nlq.json`` 的 ``instructions``）。不同人本地部署各自填
+    自己的口径：命名偏好、必填习惯、编码规范……生成包的每个 AI 调用都会注入。
+    空串 = 没配。
+    """
+    try:
+        from .nlq import store as _nlq_store
+
+        return _nlq_store.load_instructions()
+    except Exception:
+        return ""
+
+
+def with_instructions(system_prompt: str, instructions: str | None = None) -> str:
+    """把全局指令拼到 system 提示词末尾（放在默认规则之后，便于模型以它为准）。
+
+    ``instructions=None`` 时自动读本机配置；传空串则显式不注入。
+    """
+    if instructions is None:
+        instructions = user_instructions()
+    text = (instructions or "").strip()
+    if not text:
+        return system_prompt
+    return f"{system_prompt}\n\n{INSTRUCTION_HEADER}\n{text}"

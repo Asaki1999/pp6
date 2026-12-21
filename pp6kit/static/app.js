@@ -148,6 +148,9 @@ const state = {
   pickedObjects: new Set(), objPickTouched: false,
   // 「业务对象」页签只看某一个对象（v22）：由第 3 步对象区的「查看」设置，空 = 全部
   objOnlyCode: "",
+  // 「表单预览」只看某个对象自己的表单（v23）：表单多（26 表 → 52 张）时按对象收窄，
+  // 空 = 全部表单；只影响展示，不影响出包勾选。
+  formOnlyBo: "",
   // 护栏 B 主通道（/api/build/preflight）的结果 {source:"preflight"|"zip", ...}
   scopeReport: null,
   scopeSeq: 0, scopeTimer: null, scopeStale: true,
@@ -1006,6 +1009,10 @@ function renderAll() {
   if (state.objOnlyCode && !(d.objects || []).some((o) => o.code === state.objOnlyCode)) {
     state.objOnlyCode = "";
   }
+  // 表单页签的「只看某对象的表单」同理：对象没了就回落全部
+  if (state.formOnlyBo && !(d.forms || []).some((f) => (f.boCode || "") === state.formOnlyBo)) {
+    state.formOnlyBo = "";
+  }
   state.scopeReport = null;
   state.scopeStale = false;
   // 模块级提示也走预检（/api/build/preflight 带 X-Modules）：勾掉「选择器」
@@ -1059,6 +1066,7 @@ function renderObjectPick() {
   if (!objects.length) { box.innerHTML = ""; return; }
   const picked = state.pickedObjects || new Set();
   const n = objects.filter((o) => picked.has(o.code)).length;
+  const nForms = (d.forms || []).length;
   const rows = objects.map((bo) => {
     const on = picked.has(bo.code);
     const errs = (d.issues || []).filter((i) => i.level === "error" && i.boCode === bo.code).length;
@@ -1072,6 +1080,8 @@ function renderObjectPick() {
         ${bo.flowDriven ? '<span class="chip">新建流程配置</span>' : ""}
         ${errs ? `<span class="chip warn" title="这个对象有 ${errs} 个错误，勾选时才会拦出包">${errs} 个错误</span>` : ""}
       </label>
+      <button type="button" class="linkbtn objpick-view" data-obj-form="${esc(bo.code)}"
+              title="只看这个对象的表单（在「表单预览」页签）"${forms ? "" : " disabled"}>表单</button>
       <button type="button" class="linkbtn objpick-view" data-obj-view="${esc(bo.code)}"
               title="只看这个对象的字段（在「业务对象」页签）">查看</button>
     </div>`;
@@ -1079,7 +1089,7 @@ function renderObjectPick() {
   box.innerHTML = `
     <div class="objpick-head">
       <span class="objpick-title">导出对象</span>
-      <span class="hint" id="objPickCount">已选 ${n} / ${objects.length} 个对象</span>
+      <span class="hint" id="objPickCount">已选 ${n} / ${objects.length} 个对象${nForms ? ` · 共 ${nForms} 个表单` : ""}</span>
       <span class="grow"></span>
       <button type="button" class="linkbtn" id="objPickAll">全选</button>
       <button type="button" class="linkbtn" id="objPickNone">全不选</button>
@@ -1094,6 +1104,9 @@ function renderObjectPick() {
   });
   $$("#objPick [data-obj-view]").forEach((btn) => {
     btn.onclick = () => viewObjectOnly(btn.dataset.objView);
+  });
+  $$("#objPick [data-obj-form]").forEach((btn) => {
+    btn.onclick = () => viewObjectForms(btn.dataset.objForm);
   });
   const all = $("#objPickAll");
   if (all) all.onclick = () => {
@@ -1115,6 +1128,21 @@ function viewObjectOnly(code) {
   showResultTab("objects");
   renderObjects();
   const panel = document.querySelector('.panel[data-panel="objects"]');
+  if (panel && typeof panel.scrollIntoView === "function") {
+    panel.scrollIntoView({ block: "start" });
+  }
+}
+
+/* 第 3 步对象区「表单」：切到「表单预览」页签、只列这个对象自己的表单。
+   state.formOnlyBo 为空 = 显示全部表单（顶部条「显示全部表单」回来）。 */
+function viewObjectForms(code) {
+  state.formOnlyBo = code || "";
+  const all = (state.data && state.data.forms) || [];
+  const hit = all.findIndex((f) => (f.boCode || "") === state.formOnlyBo);
+  state.formIndex = hit >= 0 ? hit : 0;
+  showResultTab("forms");
+  renderForms();
+  const panel = document.querySelector('.panel[data-panel="forms"]');
   if (panel && typeof panel.scrollIntoView === "function") {
     panel.scrollIntoView({ block: "start" });
   }
@@ -2081,6 +2109,7 @@ const MOD_LABEL = {};
 
 function renderObjects() {
   const panel = $('.panel[data-panel="objects"]');
+  const d = state.data;
   const objects = state.data.objects;
   if (!objects.length) {
     panel.innerHTML = `<div class="card"><div class="empty">还没有业务对象，请先在 1_业务对象 表里填写。</div></div>`;
@@ -2092,13 +2121,36 @@ function renderObjects() {
   const only = state.objOnlyCode
     ? objects.find((o) => o.code === state.objOnlyCode) : null;
   const shown = only ? [only] : objects;
+  const idx = only ? objects.indexOf(only) : -1;
+  const objByIdx = (k) => objects[(k + objects.length) % objects.length];
   const onlyBar = only
     ? `<div class="obj-only-bar" role="status">
-         <span>只看 <b>${esc(only.name)}</b> <span class="chip accent">${esc(only.code)}</span>
-           · ${only.fields.length} 个字段</span>
-         <button type="button" class="btn ghost sm" id="objOnlyAll">显示全部 ${objects.length} 个对象</button>
+         <div class="obj-only-row">
+           <span class="obj-only-title"><svg class="i sm" aria-hidden="true"><use href="#i-obj"/></svg>
+             <span>只看</span> <b>${esc(only.name)}</b>
+             <span class="chip accent">${esc(only.code)}</span>
+             <span class="obj-only-count">${only.fields.length} 个字段</span></span>
+           <span class="obj-only-nav">
+             <button type="button" class="btn sm nav-btn" id="objPrev"${objects.length < 2 ? " disabled" : ""}
+                title="上一个对象" aria-label="上一个对象"><svg class="i sm" aria-hidden="true"><use href="#i-chev-l"/></svg></button>
+             <span class="nav-count">${idx + 1}<i> / </i>${objects.length}</span>
+             <button type="button" class="btn sm nav-btn" id="objNext"${objects.length < 2 ? " disabled" : ""}
+                title="下一个对象" aria-label="下一个对象"><svg class="i sm" aria-hidden="true"><use href="#i-chev-r"/></svg></button>
+             <button type="button" class="btn ghost sm" id="objOnlyAll">显示全部 ${objects.length} 个对象</button>
+           </span>
+         </div>
        </div>`
-    : "";
+    : `<div class="obj-all-bar" role="status">
+         <div class="obj-all-row">
+           <span class="obj-all-title"><svg class="i sm" aria-hidden="true"><use href="#i-obj"/></svg>
+             <span>共 <b>${objects.length}</b> 个对象${d.forms && d.forms.length ? ` · ${d.forms.length} 个表单` : ""}</span></span>
+           <span class="obj-all-nav">
+             <span class="sub">只看</span>
+             ${objects.map((bo) => `<button type="button" class="obj-chip" data-obj-only="${esc(bo.code)}"
+                title="只看「${esc(bo.name)}」的字段">${esc(bo.name)} <span class="muted">${esc(bo.code)}</span></button>`).join("")}
+           </span>
+         </div>
+       </div>`;
   // 开关是「拨了就重新解析」，所以没有文件（理论上不会发生，示例也走 handleFile）
   // 时禁用并说清原因，而不是让人点了没反应
   const canToggle = !!state.file;
@@ -2142,9 +2194,16 @@ function renderObjects() {
     </div>
   `).join("");
 
-  // 「只看一个对象」的顶部条：回全量
+  // 「只看一个对象」的顶部条：回全量 / 上一个下一个
   const onlyAll = $("#objOnlyAll");
   if (onlyAll) onlyAll.onclick = () => { state.objOnlyCode = ""; renderObjects(); };
+  const prev = $("#objPrev"), next = $("#objNext");
+  if (prev) prev.onclick = () => { state.objOnlyCode = objByIdx(idx - 1).code; renderObjects(); };
+  if (next) next.onclick = () => { state.objOnlyCode = objByIdx(idx + 1).code; renderObjects(); };
+  // 显示全部时的「只看」快捷条：点对象名直接进单对象查看
+  $$('.panel[data-panel="objects"] [data-obj-only]').forEach((btn) => {
+    btn.onclick = () => viewObjectOnly(btn.dataset.objOnly);
+  });
 
   // 「关联项目」开关：改变即重新解析，所以只挂 change（不挂 click，
   // 避免和 label 的默认行为重复触发一次请求）
@@ -2202,19 +2261,47 @@ function tableColsText(f) {
 
 function renderForms() {
   const panel = $('.panel[data-panel="forms"]');
-  const forms = state.data.forms;
-  if (!forms.length) {
+  const allForms = state.data.forms;
+  if (!allForms.length) {
     panel.innerHTML = `<div class="card"><div class="empty">还没有表单，请先在 3_表单 与 4_表单控件 里填写。</div></div>`;
     return;
   }
-  if (state.formIndex >= forms.length) state.formIndex = 0;
-  const form = forms[state.formIndex];
+  // 按对象收窄（v23）：多表合并后 26 个对象有 52 张表单，全摊在一排里找不到；
+  // 点某个对象只剩它自己的表单（新建/详情…），再点「全部表单」回来。
+  // 只影响展示：state.formIndex 仍指向 state.data.forms 的下标，出包范围不变。
+  let list = allForms.map((f, i) => [f, i]);
+  if (state.formOnlyBo) list = list.filter(([f]) => (f.boCode || "") === state.formOnlyBo);
+  if (!list.length) {
+    state.formOnlyBo = "";
+    list = allForms.map((f, i) => [f, i]);
+  }
+  const forms = list.map(([f]) => f);
+  let shown = forms.findIndex((f) => allForms[state.formIndex] === f);
+  if (shown < 0) { shown = 0; state.formIndex = list[0][1]; }
+  const form = forms[shown];
+  const formNo = state.data.forms.indexOf(form);
+  const has = shown > 0, next = shown < forms.length - 1;
+  const scopeBar = state.formOnlyBo
+    ? `<div class="form-scope-bar" role="status">
+         <span class="form-scope-title"><svg class="i sm" aria-hidden="true"><use href="#i-obj"/></svg><span>只看</span> <b>${esc(form.boName || form.boCode || state.formOnlyBo)}</b> 的表单
+           <span class="form-scope-count">${forms.length} 张${state.data.forms.length !== forms.length ? `（共 ${state.data.forms.length} 张）` : ""}</span></span>
+         <button type="button" class="btn ghost sm" id="formOnlyAll">显示全部表单</button>
+       </div>`
+    : "";
 
   // 系统隐藏控件（主键 / 版本 / 拼音）不画在预览图纸上：
   // 它们对填写者本来就不可见，出包时仍按官方表单结构写进 XML（见 gen_form._HIDDEN_FIELDS）。
   panel.innerHTML = `
+    ${scopeBar}
+    <div class="form-nav">
+      <button type="button" class="btn sm nav-btn" id="formPrev"${has ? "" : " disabled"} title="上一张表单" aria-label="上一张表单"><svg class="i sm" aria-hidden="true"><use href="#i-chev-l"/></svg></button>
+      <span class="nav-count">${shown + 1}<i> / </i>${forms.length}</span>
+      <button type="button" class="btn sm nav-btn" id="formNext"${next ? "" : " disabled"} title="下一张表单" aria-label="下一张表单"><svg class="i sm" aria-hidden="true"><use href="#i-chev-r"/></svg></button>
+      <span class="grow"></span>
+      <span class="sub">${esc(form.boName || form.boCode || "未绑定")} · ${esc(KIND_LABEL[form.kind] || "")}</span>
+    </div>
     <div class="form-picker">
-      ${forms.map((f, i) => `<button data-idx="${i}" class="${i === state.formIndex ? "active" : ""}">${esc(f.name)}</button>`).join("")}
+      ${forms.map((f, i) => `<button data-idx="${shown === i ? list[i][1] : list[i][1]}" class="${i === shown ? "active" : ""}">${esc(f.name)}</button>`).join("")}
     </div>
     <div class="paper">
       <div class="paper-head">
@@ -2252,6 +2339,11 @@ function renderForms() {
       renderForms();
     };
   });
+  const fp = $("#formPrev"), fn = $("#formNext");
+  if (fp) fp.onclick = () => { state.formIndex = list[shown - 1][1]; renderForms(); };
+  if (fn) fn.onclick = () => { state.formIndex = list[shown + 1][1]; renderForms(); };
+  const fa = $("#formOnlyAll");
+  if (fa) fa.onclick = () => { state.formOnlyBo = ""; renderForms(); };
 }
 
 function controlHtml(cell) {
@@ -2302,30 +2394,286 @@ function renderLists() {
   panel.innerHTML = listCards + dsCards;
 }
 
+/* ============================================================================
+   v25 · 校验告警「按业务对象分组」（2026-12-20）
+
+   用户原话：「你这个告警看起来谁知道是哪个业务对象的 哪个地方有问题」
+   26 个对象 260 条告警平铺，where 只给 form key（create_research_platform）/
+   字段编码（字段 standard.status），人得自己猜这条属于谁。
+
+   这里只做**展示层翻译 + 分组**：issues 的结构（level/where/message/boCode）、
+   判定逻辑、阈值、告警文案一律不动；信息只增不减（原 where / message 文本照旧显示）。
+   -------------------------------------------------------------------------- */
+
+const ISSUE_GROUP_GLOBAL = "";            // 归不到具体业务对象的组键（流程 / 通用）
+const ISSUE_GROUP_GLOBAL_NAME = "全局";
+
+/** 这条解析结果里的业务对象；找不到 / 没有数据一律返回 null。 */
+function issueObjectByCode(code) {
+  if (!code) return null;
+  const list = (state.data && state.data.objects) || [];
+  return list.find((o) => o.code === code) || null;
+}
+
+/** 按表单 key（create_research_platform）找表单；找不到返回 null。 */
+function issueFormByKey(key) {
+  if (!key) return null;
+  const list = (state.data && state.data.forms) || [];
+  return list.find((f) => f.key === key) || null;
+}
+
+/**
+ * 拆 where 文本，判断这条告警说的是「哪种东西」。
+ * 认识的形态都来自本地校验的既有 where 文案（不改它们，只是读）：
+ *   `字段 <对象编码>.<字段编码>` → {kind:"field", boCode, code}
+ *   `表单 <表单key>`            → {kind:"form",  code}
+ *   `流程节点 <节点名>`          → {kind:"workflow-node", code:节点名}
+ *   `流程 <流程名>`              → {kind:"workflow",      code:流程名}
+ * 认不出来的 kind 落到 "other"，text 始终保留原 where。
+ */
+function issueParseWhere(where) {
+  const text = String(where == null ? "" : where).trim();
+  const out = { text, kind: "other", boCode: "", code: "" };
+  if (!text) return out;
+  let m = /^字段\s+([^.\s]+)\.(\S+)$/.exec(text);
+  if (m) { out.kind = "field"; out.boCode = m[1]; out.code = m[2]; return out; }
+  m = /^表单\s+(.+)$/.exec(text);
+  if (m) { out.kind = "form"; out.code = m[1].trim(); return out; }
+  m = /^流程节点\s+(.+)$/.exec(text);
+  if (m) { out.kind = "workflow-node"; out.code = m[1].trim(); return out; }
+  m = /^流程\s+(.+)$/.exec(text);
+  if (m) { out.kind = "workflow"; out.code = m[1].trim(); return out; }
+  return out;
+}
+
+/**
+ * 这条 issue 归到哪个业务对象（分组键）。
+ * 口径：优先 issue.boCode；空串或归不上任何对象的（流程 / 通用）→ 全局组 ""。
+ * boCode 非空但本份数据里没有这个对象时也保留在全局组里，绝不丢告警。
+ */
+function issueGroupCode(issue) {
+  const i = issue || {};
+  const parsed = issueParseWhere(i.where);
+  let raw = String(i.boCode == null ? "" : i.boCode).trim();
+  if (!raw && parsed.kind === "field") raw = String(parsed.boCode || "").trim();
+  if (!raw && parsed.kind === "form") {
+    const form = issueFormByKey(parsed.code);
+    raw = String((form && form.boCode) || "").trim();
+  }
+  if (!raw) return ISSUE_GROUP_GLOBAL;
+  return issueObjectByCode(raw) ? raw : ISSUE_GROUP_GLOBAL;
+}
+
+const ISSUE_KIND_LABEL = {
+  field: "字段",
+  form: "表单",
+  "workflow-node": "流程节点",
+  workflow: "流程",
+  other: "校验",
+};
+
+/** 字段中文名：先在所属对象的字段定义里按 code 找，找不到再看该对象表单控件的 label。 */
+function issueFieldTitle(boCode, fieldCode) {
+  const bo = issueObjectByCode(boCode);
+  if (bo && Array.isArray(bo.fields)) {
+    const f = bo.fields.find((x) => x && x.code === fieldCode);
+    if (f && f.name) return String(f.name);
+  }
+  const forms = (state.data && state.data.forms) || [];
+  for (const form of forms) {
+    if (!form || (form.boCode || "") !== (boCode || "")) continue;
+    const rows = Array.isArray(form.rows) ? form.rows : [];
+    for (const row of rows) {
+      const cell = (row || []).find((c) => c && c.name === fieldCode);
+      if (cell && cell.label) return String(cell.label);
+    }
+  }
+  return "";
+}
+
+/**
+ * 把一条 issue 翻成「看得懂它在说哪个对象的哪个地方」的标题。
+ * 返回：{kindLabel, primary, paren, objectName, objectCode, formKey}
+ *   field → primary=字段编码，paren=字段中文名（拿不到就空，不编造）
+ *   form  → primary=表单名（拿不到就用 key），paren=表单 key
+ *   流程/流程节点 → primary=流程名，paren=""
+ */
+function issueItemTitle(issue) {
+  const i = issue || {};
+  const parsed = issueParseWhere(i.where);
+  const groupCode = issueGroupCode(i);
+  const bo = issueObjectByCode(groupCode);
+  const out = {
+    kindLabel: ISSUE_KIND_LABEL[parsed.kind] || ISSUE_KIND_LABEL.other,
+    primary: parsed.text || "校验",
+    paren: "",
+    objectName: groupCode ? ((bo && bo.name) || groupCode) : ISSUE_GROUP_GLOBAL_NAME,
+    objectCode: groupCode ? groupCode : "",
+    formKey: "",
+  };
+  if (parsed.kind === "field") {
+    const boCode = groupCode || parsed.boCode;
+    out.primary = parsed.code;
+    out.paren = issueFieldTitle(boCode, parsed.code);
+    return out;
+  }
+  if (parsed.kind === "form") {
+    const form = issueFormByKey(parsed.code);
+    out.formKey = parsed.code;
+    out.primary = (form && form.name) || parsed.code;
+    out.paren = form ? parsed.code : "";
+    return out;
+  }
+  if (parsed.kind === "workflow" || parsed.kind === "workflow-node") {
+    out.primary = parsed.code || parsed.text;
+    return out;
+  }
+  return out;
+}
+
+/**
+ * 把 issues 按业务对象分桶。
+ * 顺序：先按 state.data.objects 的顺序（用户看对象的顺序），「全局」放最后；
+ * 组内先 error 后 warn（同级保持原顺序）。
+ * 每组的 open = 含 error，或排在头两组（其余默认折叠，用户可自己点开）。
+ * 返回 [{code, name, objectCode, errors, warns, open, rows:[{issue, idx}]}]
+ */
+function issueGroups(issues) {
+  const list = Array.isArray(issues) ? issues : [];
+  const objects = (state.data && state.data.objects) || [];
+  const levelOrder = { error: 0, warn: 1 };
+  const buckets = new Map();
+  list.forEach((issue, idx) => {
+    const code = issueGroupCode(issue);
+    if (!buckets.has(code)) buckets.set(code, []);
+    buckets.get(code).push({ issue, idx });
+  });
+
+  const codes = [];
+  objects.forEach((o) => { if (o && buckets.has(o.code) && codes.indexOf(o.code) < 0) codes.push(o.code); });
+  Array.from(buckets.keys()).forEach((c) => { if (c && codes.indexOf(c) < 0) codes.push(c); });
+  if (buckets.has(ISSUE_GROUP_GLOBAL)) codes.push(ISSUE_GROUP_GLOBAL);
+
+  return codes.map((code, order) => {
+    const rows = buckets.get(code).slice()
+      .sort((a, b) => (levelOrder[a.issue.level] ?? 2) - (levelOrder[b.issue.level] ?? 2) || a.idx - b.idx);
+    const errors = rows.filter((r) => r.issue.level === "error").length;
+    const warns = rows.filter((r) => r.issue.level === "warn").length;
+    // 本地校验还有 info 级（如「字段快照不可用」）——单独计数，别把组内条数对不上
+    const infos = rows.length - errors - warns;
+    const bo = issueObjectByCode(code);
+    return {
+      code,
+      name: code ? ((bo && bo.name) || code) : ISSUE_GROUP_GLOBAL_NAME,
+      objectCode: code,
+      errors,
+      warns,
+      infos,
+      open: errors > 0 || order < 2,
+      rows,
+    };
+  });
+}
+
+/** 属性选择器里的取值转义（对象编码 / 表单 key 里可能出现引号）。 */
+function issueSelValue(value) {
+  return String(value == null ? "" : value).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+/** 校验页签里「去表单预览」按钮：只有这个对象真有表单时才给。 */
+function issueFormLinkHtml(code) {
+  if (!code) return "";
+  const forms = ((state.data && state.data.forms) || []).filter((f) => (f.boCode || "") === code);
+  if (!forms.length) return "";
+  return `<button type="button" class="linkbtn iv-jump" data-iv-form="${esc(code)}"
+    title="只看 ${esc(((issueObjectByCode(code) || {}).name) || code)} 的表单">去表单预览 →</button>`;
+}
+
+/** 一条告警（组内）。保留原 where / message 文本，只在上面加一行人话标题。 */
+function issueRowHtml(row) {
+  const issue = (row && row.issue) || {};
+  const idx = row ? row.idx : -1;
+  // 级别照实写：本地校验还有 info 级（「字段快照不可用」），别一律叫警告
+  const raw = String(issue.level || "").toLowerCase();
+  const lv = raw === "error" ? "error" : raw === "warn" ? "warn" : "info";
+  const lvLabel = lv === "error" ? "错误" : lv === "warn" ? "警告" : "提示";
+  const t = issueItemTitle(issue);
+  const title = t.paren ? `${t.primary}（${t.paren}）` : t.primary;
+  const canJumpForm = t.formKey ? t.objectCode : "";
+  // 认不出的 where 形态（标题就是 where 原文，如 `1_业务对象`）与流程类（`流程 X`）
+  // 的 where 与标题是同一串字 → 别重复显示两行；原文没丢，标题就是它。
+  const whereText = String(issue.where || "").trim();
+  const dup = whereText === t.primary || whereText === `${t.kindLabel} ${t.primary}`;
+  const whereHtml = (whereText && !dup)
+    ? `<div class="where">${esc(whereText)}</div>`
+    : "";
+  return `<div class="issue ${lv}" data-iv-idx="${idx}" data-bo="${esc(t.objectCode)}">
+    <div class="lv">${lvLabel}</div>
+    <div class="iv-main">
+      <div class="iv-title">
+        <span class="iv-kind">${esc(t.kindLabel)}</span>
+        <span class="iv-name">${esc(title)}</span>
+        ${t.objectCode ? `<span class="iv-objtag" title="这条属于哪个业务对象">${esc(t.objectName)} · ${esc(t.objectCode)}</span>` : ""}
+        ${issueFormLinkHtml(canJumpForm)}
+      </div>
+      ${whereHtml}
+      <div class="iv-msg">${esc(issue.message || "")}</div>
+    </div>
+  </div>`;
+}
+
+/** 一个业务对象的分组（原生 details，可折叠；组头：对象名 + 编码 + 计数）。 */
+function issueGroupHtml(group) {
+  const infos = group.infos ? `<i> · </i><span class="iv-n">${group.infos}</span> 提示` : "";
+  const count = `<span class="iv-gcount"><span class="iv-n${group.errors ? " err" : ""}">${group.errors}</span> 错误<i> · </i><span class="iv-n${group.warns ? " wrn" : ""}">${group.warns}</span> 警告${infos}</span>`;
+  return `<details class="iv-group${group.errors ? " has-error" : ""}${group.code ? "" : " is-global"}"${group.open ? " open" : ""}
+    data-iv-group="${esc(group.code)}" data-iv-object="${esc(group.name)}">
+    <summary class="iv-gh">
+      <svg class="i sm iv-chev" aria-hidden="true"><use href="#i-chev-r"/></svg>
+      <span class="iv-gname">${esc(group.name)}</span>
+      ${group.code ? `<code class="iv-gcode">${esc(group.code)}</code>` : '<span class="iv-gnote">流程 / 通用，不针对某个对象</span>'}
+      <span class="grow"></span>
+      ${count}
+    </summary>
+    <div class="iv-list">${group.rows.map(issueRowHtml).join("")}</div>
+  </details>`;
+}
+
 function renderIssues() {
   const panel = $('.panel[data-panel="issues"]');
-  const issues = state.data.issues;
+  const issues = (state.data && state.data.issues) || [];
   if (!issues.length) {
     panel.innerHTML = `<div class="card">
       <div class="panel-head"><h3>校验结果</h3><span class="hint">本地校验</span></div>
       <div class="empty">没有任何问题，可以直接生成。</div></div>`;
     return;
   }
-  const order = { error: 0, warn: 1 };
-  const sorted = [...issues].sort((a, b) => (order[a.level] ?? 2) - (order[b.level] ?? 2));
   const errs = issues.filter((i) => i.level === "error").length;
   const warns = issues.filter((i) => i.level === "warn").length;
+  const groups = issueGroups(issues);
+  // 「全局」组不是业务对象：计数别把它算成第 27 个对象（用户会去找第 27 个是谁）
+  const objGroups = groups.filter((g) => g.code).length;
+  const globalGroups = groups.length - objGroups;
   panel.innerHTML = `<div class="card">
     <div class="panel-head"><h3>校验结果</h3>
-      <span class="hint">${errs} 个错误 · ${warns} 个警告</span></div>
-    ${sorted.map((i) => `
-    <div class="issue ${esc(i.level)}">
-      <div class="lv">${i.level === "error" ? "错误" : "警告"}</div>
-      <div>
-        <div class="where">${esc(i.where)}</div>
-        <div>${esc(i.message)}</div>
-      </div>
-    </div>`).join("")}</div>`;
+      <span class="hint">${errs} 个错误 · ${warns} 个警告 · ${objGroups} 个业务对象${globalGroups ? ` · 另有 ${globalGroups} 组全局（流程 / 通用）` : ""}</span></div>
+    <div class="iv-tools">
+      <span class="sub">按业务对象分组：点组名折叠 / 展开，每组内先错误后警告。原始位置写在标题下面一行。</span>
+      <span class="grow"></span>
+      <button type="button" class="linkbtn" data-iv-all="open">全部展开</button>
+      <button type="button" class="linkbtn" data-iv-all="close">全部收起</button>
+    </div>
+    <div class="iv-groups">${groups.map(issueGroupHtml).join("")}</div>
+  </div>`;
+  panel.querySelectorAll("[data-iv-all]").forEach((btn) => {
+    btn.onclick = () => {
+      const open = btn.dataset.ivAll !== "close";
+      panel.querySelectorAll("details.iv-group").forEach((d) => { d.open = open; });
+    };
+  });
+  panel.querySelectorAll("[data-iv-form]").forEach((btn) => {
+    btn.onclick = () => viewObjectForms(btn.dataset.ivForm);
+  });
 }
 
 /* 字段体检：跨对象/跨表单的疑似重复与冲突。只提示，不拦出包 */
@@ -4590,11 +4938,29 @@ function renderCheckRail() {
 
   const box = $("#railIssues");
   if (box) {
-    const rows = issues.slice(0, 4).map((i) => {
-      const icon = i.level === "error" ? "i-alert" : "i-alert";
-      return `<button type="button" class="issue ${esc(i.level)}" data-rail-issue="${esc(i.where || "")}">
+    // v25：行头必须说清「哪个业务对象 · 字段 / 表单」——原来只有一句 message +
+    // where（字段 standard.status / 表单 create_xxx），看不出属于谁。
+    // 计数口径（护栏 A）与条数上限（4 条）都没变；error 在前（同级保持原顺序）。
+    const allIssues = d.issues || [];
+    const lvOrder = { error: 0, warn: 1 };
+    const shown = issues.slice()
+      .sort((a, b) => (lvOrder[a.level] ?? 2) - (lvOrder[b.level] ?? 2))
+      .slice(0, 4);
+    const rows = shown.map((i) => {
+      const icon = "i-alert";
+      const idx = allIssues.indexOf(i);
+      const t = issueItemTitle(i);
+      const what = t.paren ? `${t.primary}（${t.paren}）` : t.primary;
+      const head = `${t.kindLabel} ${what}`;
+      const scope = `${t.objectName} · ${head}`;
+      return `<button type="button" class="issue ${esc(i.level)}" data-rail-issue="${esc(i.where || "")}"
+          data-rail-idx="${idx}" data-rail-bo="${esc(t.objectCode)}" title="${esc(scope)}">
         <svg class="i sm"><use href="#${icon}"/></svg>
-        <span>${esc(i.message)}<span class="where">${esc(i.where || "校验")}</span></span>
+        <span class="ri-body">
+          <span class="ri-scope"><span class="ri-obj">${esc(t.objectName)}</span><i> · </i>${esc(t.kindLabel)} <span class="ri-name">${esc(what)}</span></span>
+          <span class="ri-msg">${esc(i.message)}</span>
+          <span class="where">${esc(i.where || "校验")}</span>
+        </span>
       </button>`;
     }).join("");
     const info = issues.length === 0
@@ -4609,6 +4975,10 @@ function renderCheckRail() {
     box.innerHTML = rows + info + more;
     box.querySelectorAll("[data-rail-issue]").forEach((btn) => {
       btn.onclick = () => {
+        // v25：先按「这一条属于哪个对象 / 哪种地方」定位到校验页签里的同一条；
+        // idx 拿不到（例如「结构完整」那条提示）才退回按 where 猜页签的老逻辑。
+        const idx = Number(btn.dataset.railIdx);
+        if (Number.isFinite(idx) && idx >= 0) { gotoIssueItem(idx); return; }
         const where = btn.dataset.railIssue || "";
         if (/表单|控件/.test(where)) { showResultTab("forms"); return; }
         if (/列表|数据集/.test(where)) { showResultTab("lists"); return; }
@@ -4641,11 +5011,41 @@ function gotoIssues() {
   const panel = $('.panel[data-panel="issues"]');
   if (!panel) return;
   requestAnimationFrame(() => {
-    const first = panel.querySelector(".issue.error") || panel.querySelector(".issue");
+    // v25：告警现在按业务对象分组、可折叠 —— 目标那条可能藏在收起的组里，
+    // 先把它所在（有 error 优先）的组展开，再滚。折叠状态不该挡住「定位首条错误」。
+    const grp = panel.querySelector("details.iv-group.has-error") || panel.querySelector("details.iv-group");
+    if (grp) grp.open = true;
+    const first = (grp && grp.querySelector(".issue.error")) || panel.querySelector(".issue.error")
+      || (grp && grp.querySelector(".issue")) || panel.querySelector(".issue");
     if (!first) return;
     first.scrollIntoView({ block: "center", behavior: "smooth" });
     first.classList.add("flash");
     setTimeout(() => first.classList.remove("flash"), 1500);
+  });
+}
+
+/** 定位到「校验」页签里的某一条告警：切页签 → 展开它所在的组 → 滚进视野 + 闪一下。
+ *  idx 是 state.data.issues 的下标（右栏条目与校验页签条目带的是同一个 idx）；
+ *  找不到就退回 gotoIssues()，不做无声失败。 */
+function gotoIssueItem(idx) {
+  const tab = $('#tabs .tab[data-panel="check"]');
+  if (tab) tab.click();
+  const panel = $('.panel[data-panel="issues"]');
+  const issues = (state.data && state.data.issues) || [];
+  const n = Number(idx);
+  const issue = Number.isFinite(n) ? issues[n] : null;
+  if (!panel || !issue) { gotoIssues(); return; }
+  const groupCode = issueGroupCode(issue);
+  requestAnimationFrame(() => {
+    const det = panel.querySelector(`details.iv-group[data-iv-group="${issueSelValue(groupCode)}"]`);
+    if (det) det.open = true;
+    const el = panel.querySelector(`.issue[data-iv-idx="${n}"]`)
+      || (det && det.querySelector(".issue"))
+      || panel.querySelector(".issue.error") || panel.querySelector(".issue");
+    if (!el) return;
+    el.scrollIntoView({ block: "center", behavior: "smooth" });
+    el.classList.add("flash");
+    setTimeout(() => el.classList.remove("flash"), 1500);
   });
 }
 

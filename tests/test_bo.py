@@ -850,7 +850,7 @@ def _():
 
     payload = {
         "bo": {"code": "purchase", "name": "采购申请", "fields": [
-            {"code": "name", "name": "名称", "type": "varchar", "length": 100},
+            {"code": "title", "name": "标题", "type": "varchar", "length": 100},
             {"code": "classificationId", "name": "项目类型", "type": "object",
              "objectType": "project"},
             {"code": "amount", "name": "金额", "type": "number"},
@@ -860,10 +860,10 @@ def _():
         # 用户在预览里只勾了这两列
         "list": {"key": "purchase_list", "name": "采购申请列表", "boCode": "purchase",
                  "views": ["grid"],
-                 "columns": [{"code": "name", "label": "名称"},
+                 "columns": [{"code": "title", "label": "标题"},
                              {"code": "classificationId", "label": "项目类型"}],
-                 "sort": "", "titleField": "name", "boardGroup": "",
-                 "detailField": "name", "gantt": None},
+                 "sort": "", "titleField": "title", "boardGroup": "",
+                 "detailField": "title", "gantt": None},
     }
     xlsx_body, _ = W.ai_apply_bo(payload, None)
     wb = openpyxl.load_workbook(_io.BytesIO(xlsx_body), data_only=True)
@@ -871,11 +871,11 @@ def _():
     header = [c.value for c in ws[1]]
     col = header.index("显示字段") + 1
     got = ws.cell(row=3, column=col).value
-    assert got == "name,classificationId", got
+    assert got == "title,classificationId", got
     # 级联详情必须写回 Excel：只留在内存里，用户「下载 → 拖回出包」就丢了，
     # 表现是「列表上选了级联显示，导入后点不动」（2026-11-20 反馈）
     dcol = header.index("级联详情字段") + 1
-    assert ws.cell(row=3, column=dcol).value == "name", \
+    assert ws.cell(row=3, column=dcol).value == "title", \
         ws.cell(row=3, column=dcol).value
 
     zip_body, _ = W.build_zip(xlsx_body, [], {})
@@ -885,7 +885,7 @@ def _():
     node = next(ET.fromstring(z.read(tpl)).iter("dataTemplateTpl"))
     cols_json = _json.loads(node.get("displayColumns") or "[]")
     cols = [c["name"] for c in cols_json]
-    assert cols == ["name_", "classification_id_"], cols
+    assert cols == ["title_", "classification_id_"], cols
     clickable = [c for c in cols_json if (c.get("cascade_configuration") or {}).get("formKey")]
     assert clickable, "级联详情没生成 cascade_configuration：点列打不开详情表单"
     assert clickable[0]["cascade_configuration"]["type"] == "form"
@@ -1863,8 +1863,10 @@ def _():
         bo = res["bo"]
         assert bo.code == "projchange2" and bo.name == "项目变更二期", res
         # 字段数与快照一致（系统字段除外——那部分 build_bo 自动补）
+        # name 是系统内置字段：克隆时同样不当业务字段，出包时由 builder 自动补
         codes = [f.code for f in bo.fields]
-        for need in ("name", "changeType", "status", "level", "projectId", "items"):
+        assert "name" not in codes, codes
+        for need in ("changeType", "status", "level", "projectId", "items"):
             assert need in codes, codes
         level = bo.field_by_code("level")
         assert level.choices == ["高", "中", "低"], level.choices
@@ -3903,3 +3905,549 @@ def _():
         {"code": "duration", "name": "项目工期(单位:分钟)", "type": "number", "length": 10},
     ]}, trust_codes=True, prefer_code=True)
     assert bo_c.fields[0].name == "项目工期(单位:分钟)", bo_c.fields[0].name
+
+
+@case("BO98", "bo", "选项值按顿号/逗号切分时，括号与书名号里的分隔符不切", "P0",
+      ["《…目录(2020年、2022年、2023年版)》成果 是一个值，不被拆成 3 个",
+       "技术开发（委托研发/合作研发）里的 / 是值的一部分",
+       "2_字段 模板Excel → reader._parse_choices 读出的 8 行选项值，出包字典仍是 8 项",
+       "ai_bo._split_choice_text / ai_sheet._split_kids 同样不切括号内"])
+def _():
+    from pp6kit import ai_sheet, reader, ai_bo
+
+    src = ("国家重点研发计划\n国家自然科学基金研发成果\n"
+           "《中央企业科技创新成果推荐目录(2020年、2022年、2023年版)》成果\n"
+           "1025专项\"一期成果\n\"1025专项\"二期成果\n"
+           "原创技术策源地成果\n创新联合体成果其他省部级重大科技项目研发成果\n其他")
+    vals = reader._parse_choices(src)
+    assert len(vals) == 8, vals
+    assert vals[2] == "《中央企业科技创新成果推荐目录(2020年、2022年、2023年版)》成果"
+    assert "2022年" not in vals
+
+    assert reader._split_choices("甲、乙（丙/丁）、戊") == ["甲", "乙（丙/丁）", "戊"]
+    assert reader._split_choices("技术开发（委托研发/合作研发）、人才培养") == [
+        "技术开发（委托研发/合作研发）", "人才培养"]
+    assert reader._split_choices("A、N/A、B/C") == ["A", "N/A", "B", "C"]
+    assert ai_bo._split_choice_text("技术开发（委托研发/合作研发）、人才培养") == [
+        "技术开发（委托研发/合作研发）", "人才培养"]
+    assert ai_sheet._split_kids("技术开发（委托研发/合作研发）、人才培养") == [
+        "技术开发（委托研发/合作研发）", "人才培养"]
+
+    # 模型照抄 8 个候选值出包：字典项数与值完整
+    bo_c, _ = ai_bo.build_bo({"code": "t", "name": "T", "fields": [
+        {"code": "resultSource", "name": "成果来源", "type": "dic", "values": vals}]})
+    assert bo_c.fields[0].choices == vals, bo_c.fields[0].choices
+    assert len(bo_c.fields[0].choices) == 8
+
+
+@case("BO99", "bo", "各生成入口都注入本机「全局指令」（个人口径），未配置时不注入", "P0",
+      ["ai_bo.with_instructions 拼在默认规则之后、带「冲突时以此为准」的说明",
+       "ai_sheet.analyze / ai_bo.generate / ai_form.generate / ai_list.generate 的 system 都带全局指令",
+       "没配全局指令时 system 与原来一致，不多出一段",
+       "Nlq 与生成共用同一份 ~/.pp6kit/nlq.json 的 instructions"])
+def _():
+    import json as _json
+
+    from pp6kit import ai_bo, ai_form, ai_list, ai_sheet
+    from pp6kit.nlq import llm, store
+
+    # ① 注入函数的语义
+    s = ai_bo.with_instructions("BASE", "我的口径：金额按万元")
+    assert "BASE" in s and "我的口径：金额按万元" in s
+    assert "=== 全局指令" in s and "冲突时以此为准" in s
+    assert s.index("BASE") < s.index("全局指令"), "指令要拼在默认规则之后"
+    assert ai_bo.with_instructions("BASE", "") == "BASE"
+    assert ai_bo.with_instructions("BASE", None) == ai_bo.with_instructions("BASE", ai_bo.user_instructions())
+
+    # ② 端到端：设一条全局指令，各入口发出去的 system 都带它
+    store.save_instructions("BO99口径：金额一律按万元")
+    captured: list[str] = []
+
+    def fake_chat_any(cfg, msgs, timeout=60, max_tokens=None, **kw):
+        captured.append(msgs[0]["content"])
+        return _json.dumps({"code": "demo", "name": "演示", "fields": [
+            {"code": "amount", "name": "金额", "type": "number", "length": 20}]},
+            ensure_ascii=False), {"model": "mock"}
+
+    cfg = {"channels": [{"base_url": "http://x", "api_key": "k", "model": "m", "enabled": True}]}
+    orig = llm.chat_any
+    llm.chat_any = fake_chat_any
+    try:
+        summary = {"sheets": [{"name": "表1", "title": "表1", "kind": "form",
+                               "fields": [{"label": "金额", "note": "手动输入文本"}]}],
+                   "inventory": [], "sheetCount": 1, "notices": [], "crossDupes": []}
+        ai_sheet.analyze(summary, cfg, known_objects=[])
+        assert "BO99口径" in captured[-1], "analyze 没带全局指令"
+        captured.clear()
+        bo = ai_bo.generate("演示对象", cfg, known_objects=[])["bo"]
+        assert "BO99口径" in captured[-1], "generate 没带全局指令"
+        captured.clear()
+        ai_form.generate(bo, cfg)
+        assert "BO99口径" in captured[-1], "form 没带全局指令"
+        captured.clear()
+        ai_list.generate(bo, cfg)
+        assert "BO99口径" in captured[-1], "list 没带全局指令"
+    finally:
+        llm.chat_any = orig
+        store.save_instructions("")
+
+    # ③ 没配全局指令：system 里不该有这一段，也不该出现空段
+    msgs = ai_bo.with_instructions("BASE", "")
+    assert "全局指令" not in msgs or msgs == "BASE"
+    assert ai_bo.with_instructions(ai_bo.SYSTEM, "") == ai_bo.SYSTEM
+
+    # ④ 设置页：有独立「仅保存指令」按钮，不重测 Key 也能保存口径
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    html = (root / "pp6kit" / "static" / "index.html").read_text(encoding="utf-8")
+    js = (root / "pp6kit" / "static" / "query.js").read_text(encoding="utf-8")
+    assert 'id="qSaveInstr"' in html and 'id="qInstr"' in html
+    assert "qSaveInstr" in js and "全局指令已保存" in js
+    assert "本机个人的口径" in html and "对外生成" in html
+
+
+@case("BO100", "bo", "name 是系统内置字段：AI 把「XX名称」输出成 code=name 时改道具名业务编码，不再派生 name2",
+      "P0", ["build_bo 产出 awardName/standardName，无 name/name2",
+             "同对象内非系统撞码仍派生 foo2",
+             "撞系统字段（version）同样重推导并提示",
+             "「名称」单独出现被跳过，不留 name 业务字段"])
+def _():
+    from pp6kit import ai_bo
+
+    bo, notices = ai_bo.build_bo({
+        "code": "tech_award", "name": "科技奖项",
+        "fields": [
+            {"code": "name", "name": "奖项名称", "type": "varchar", "length": 200},
+            {"code": "name", "name": "标准名称", "type": "varchar"},
+            {"code": "name", "name": "名称"},
+            {"code": "amount", "name": "奖金金额", "type": "number"},
+        ],
+    })
+    codes = [f.code for f in bo.fields]
+    assert codes == ["awardName", "standardName", "amount"], codes
+    assert "name" not in codes and "name2" not in codes and "name3" not in codes
+    assert [f.name for f in bo.fields] == ["奖项名称", "标准名称", "奖金金额"]
+    assert all(not f.is_system for f in bo.fields), "业务字段不能标成系统字段"
+    txt = "\n".join(notices)
+    assert "系统内置字段" in txt and "awardName" in txt, notices
+
+    # 同对象内非系统撞码照旧派生
+    bo2, _ = ai_bo.build_bo({
+        "code": "demo", "name": "演示",
+        "fields": [
+            {"code": "foo", "name": "第一"},
+            {"code": "foo", "name": "第二"},
+        ],
+    })
+    assert [f.code for f in bo2.fields][:2] == ["foo", "foo2"]
+
+    # AI 把 version 当业务字段：同样重推导并提示（不再是 version2）
+    bo3, n3 = ai_bo.build_bo({
+        "code": "demo", "name": "演示",
+        "fields": [{"code": "version", "name": "版本号", "type": "varchar"}],
+    })
+    assert "version" not in [f.code for f in bo3.fields]
+    assert any("version" in x and "系统内置字段" in x for x in n3), n3
+
+    # SYSTEM_CODES 与 builder.SYSTEM_FIELDS 同一份 12 个口径
+    from pp6kit import builder
+    assert set(ai_bo.SYSTEM_CODES) == {s["code"] for s in builder.SYSTEM_FIELDS}
+    assert "name" in ai_bo.SYSTEM_CODES
+
+
+@case("BO101", "bo", "旧 Excel / 预览回传的 name 业务字段与表单控件出包归一：BO 拉回系统口径，表单不留 name 控件",
+      "P0", ["2_字段 里 code=name「奖项名称」varchar 200 → 出包 name=名称 varchar 10 isDefault:true",
+             "新建/详情表单都不含 name=\"name\" 控件，业务字段控件保留",
+             "4_表单控件 name 控件的 label 能对上业务字段 awardName 时补回该字段控件",
+             "预览回传（ai_apply_bo）里的 name 字段与控件一律不收"])
+def _():
+    import re as _re
+
+    from pp6kit import reader
+
+    def _sheets(fields, form_fields):
+        return {
+            S.S_BO: [{"对象名称": "科技奖项", "对象编码": "tech_award", "物理表名": "pp_tech_award",
+                      "对象类型": "object", "记录变更日志": "是", "流程驱动": "否", "关系类型": "PARENT"}],
+            S.S_FIELD: list(fields),
+            S.S_FORM: [{"表单key": "create_tech_award", "表单名称": "新建科技奖项",
+                        "对象编码": "tech_award", "表单类型": "新建表单", "布局": "一行两列",
+                        "状态": "deploy", "补隐藏字段": "是"}],
+            S.S_FORMFIELD: list(form_fields),
+        }
+
+    # ① 旧 Excel：name 当业务字段（varchar 200、isDefault:false）+ name 控件
+    z = build(_sheets(
+        [{"对象编码": "tech_award", "字段编码": "name", "字段名称": "奖项名称", "数据类型": "字符串",
+          "长度": 200, "允许空": "是", "建索引": "否", "扩展参数": '{"isDefault":false}'},
+         field("tech_award", "奖金金额", "数字", 精度=2)],
+        [{"表单key": "create_tech_award", "字段编码": "name", "显示标签": "奖项名称",
+          "控件类型": "text", "必填": "是"},
+         {"表单key": "create_tech_award", "字段编码": "奖金金额", "显示标签": "奖金金额",
+          "控件类型": "number", "必填": "是"}],
+    ))
+    t = texts(z)
+    bo = next(v for k, v in t.items() if k.startswith("bo/"))
+    attr = next((a for a in all_tags(bo, "attribute") if attrs(a).get("code") == "name"), "")
+    assert attr, "出包 BO 里必须有系统 name 字段"
+    a = attrs(attr)
+    assert a.get("length") == "10" and a.get("datatype") == "varchar", attr[:200]
+    assert "isDefault&quot;:true" in attr or '"isDefault":true' in attr or "&quot;isDefault&quot;:true" in attr, attr[:260]
+    assert a.get("name") == "奖项名称", "保留原来的中文显示名"
+    assert 'code="name2"' not in bo and "name2" not in bo, "不能派生 name2"
+
+    forms = {k: v for k, v in t.items() if k.startswith("form/")}
+    assert forms, "至少要有一张表单"
+    for k, v in forms.items():
+        assert not _re.search(r'<formField[^>]*\sname="name"', v), \
+            f"{k} 里还有 name 控件（name 是系统内置字段，不该上表单）"
+    create = next(v for k, v in forms.items() if "create_tech_award" in k)
+    assert "奖金金额" in create, "业务字段控件不能被顺手删掉"
+
+    # ② 字段编码已经是业务编码 awardName，控件还填 name：reader 要把它改连到业务字段
+    data2 = xlsx(_sheets(
+        [{"对象编码": "tech_award", "字段编码": "awardName", "字段名称": "奖项名称", "数据类型": "字符串",
+          "长度": 200, "允许空": "是", "建索引": "否"},
+         {"对象编码": "tech_award", "字段编码": "amount", "字段名称": "奖金金额", "数据类型": "数字",
+          "精度": 2, "允许空": "是", "建索引": "否"}],
+        [{"表单key": "create_tech_award", "字段编码": "name", "显示标签": "奖项名称",
+          "控件类型": "text", "必填": "是"},
+         {"表单key": "create_tech_award", "字段编码": "amount", "显示标签": "奖金金额",
+          "控件类型": "number", "必填": "是"}],
+    ))
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as fh:
+        fh.write(data2)
+        p = Path(fh.name)
+    try:
+        proj, errs, stats = reader.read_workbook(p)
+    finally:
+        p.unlink(missing_ok=True)
+    ff = [(x.name, x.label) for x in proj.forms[0].fields]
+    assert ("awardName", "奖项名称") in ff, ff
+    assert "name" not in [x[0] for x in ff], ff
+    assert any("系统内置字段" in x and "awardName" in x for x in proj.auto_notes), proj.auto_notes
+
+    # ③ 预览回传：bo.fields / 表单控件里带 name 的一律不收
+    from pp6kit import ai_bo
+    payload = {"bo": {
+        "code": "tech_award2", "name": "科技奖项二",
+        "fields": [
+            {"code": "name", "name": "奖项名称", "type": "varchar", "length": 200, "required": True},
+            {"code": "amount", "name": "奖金金额", "type": "number"},
+        ]},
+        "form": {"key": "create_tech_award2", "name": "新建科技奖项二", "fields": [
+            {"name": "name", "label": "奖项名称", "type": "text", "required": True},
+            {"name": "amount", "label": "奖金金额", "type": "number"},
+        ]}}
+    xdata, _n = webui.ai_apply_bo(payload)
+    xdata = webui.build_zip(xdata)[0]
+    xt = texts(xdata)
+    xbo = next(v for k, v in xt.items() if k.startswith("bo/"))
+    xa = next((attrs(a) for a in all_tags(xbo, "attribute") if attrs(a).get("code") == "name"), {})
+    assert xa.get("length") == "10" and "isDefault&quot;:true" in next(
+        (a for a in all_tags(xbo, "attribute") if attrs(a).get("code") == "name"), ""), "预览回传的 name 也要拉回系统口径"
+    for k, v in xt.items():
+        if k.startswith("form/"):
+            assert not _re.search(r'<formField[^>]*\sname="name"', v), f"{k} 里还有 name 控件"
+
+
+@case("BO102", "bo", "字段编码校验归一：非法编码（数字开头/下划线/中文/超长/脏字符）洗成合规小驼峰并出声",
+      "P0", ["build_bo 输出恒满足 _FIELD_CODE_RE 且不撞系统字段",
+             "_norm_field_code 回退路径不再产出 '____' / 60 个 a / 'x_' 这类脏编码",
+             "撞码截短到 39 再拼序号，不会死循环",
+             "不合规编码有 notice 说明改成了什么"])
+def _():
+    from pp6kit import ai_bo
+
+    bad_inputs = [
+        ("1abc", "", "f1abc"),
+        ("foo_bar", "", "fooBar"),
+        ("${x}", "", "x"),
+        ("中文编码", "", "field"),
+        ("a" * 60, "", "a" * 40),
+        ("---", "", "field"),
+        ("___", "", "field"),
+    ]
+    for raw, name, want in bad_inputs:
+        got = ai_bo._norm_field_code(raw, set(), name=name)
+        assert got == want, (raw, got, want)
+        assert ai_bo._FIELD_CODE_RE.match(got) and got not in ai_bo.SYSTEM_CODES, (raw, got)
+
+    # 撞码：40 位的串 + 已在 used → 截短到 39 再拼序号，不截回原串死循环
+    used = {"a" * 40}
+    got = ai_bo._norm_field_code("a" * 40, used, name="")
+    assert got == "a" * 39 + "2" and len(got) == 40, got
+    assert ai_bo._FIELD_CODE_RE.match(got)
+
+    # build_bo 端到端：AI 给的脏编码全部归一，列名合法且带尾下划线
+    bo, notices = ai_bo.build_bo({
+        "code": "tech_award", "name": "科技奖项",
+        "fields": [
+            {"code": "1abc", "name": "数字开头", "type": "varchar"},
+            {"code": "foo_bar", "name": "下划线", "type": "varchar"},
+            {"code": "order", "name": "顺序", "type": "number"},
+            {"code": "name", "name": "奖项名称", "type": "varchar"},
+            {"code": "foo", "name": "第一"},
+            {"code": "foo", "name": "第二"},
+            {"code": "名称", "name": "名称"},
+            {"code": "姓名", "name": "姓名"},
+        ],
+    })
+    codes = [f.code for f in bo.fields]
+    assert codes == ["shuZiKaiTou", "xiaHuaXian", "order", "awardName", "foo", "foo2"], codes
+    for f in bo.fields:
+        assert ai_bo._FIELD_CODE_RE.match(f.code), f.code
+        col = f.resolved_field_name()
+        assert re.match(r"^[a-z][a-z0-9_]*_$", col), (f.code, col)
+    txt = "\n".join(notices)
+    assert "不合规" in txt and "shuZiKaiTou" in txt, notices
+    assert "重复" in txt and "foo2" in txt, notices
+    assert "奖项名称" in txt and "awardName" in txt, notices
+
+
+@case("BO103", "bo", "物理列名校验：编码天然带尾下划线，手填列名非法/关键字/重复出包前报 error/warn",
+      "P0", ["合法编码 → 列名 <camel_to_snake>_，validate 不报编码/列名 error",
+             "数字开头/下划线/关键字编码出包前 validate 给 error/warn",
+             "物理列名手填成数据库关键字/重复 → error；不以下划线结尾 → warn"])
+def _():
+    from pp6kit import validate
+
+    # ① 合法编码：validate 不报该字段的编码/列名类问题
+    proj, _, _ = project_of(xlsx({
+        S.S_BO: [{"对象名称": "合同", "对象编码": "contract", "物理表名": "pp_contract"}],
+        S.S_FIELD: [field("contract", "合同金额", "数字")],
+    }))
+    iss = validate.validate(proj)
+    bad = [i for i in iss if "字段 contract." in i.where and ("编码" in i.message or "列名" in i.message)]
+    assert not bad, [(i.level, i.where, i.message) for i in bad]
+
+    # ② 数字开头/下划线/关键字列名：validate 按原有口径拦
+    proj2, _, _ = project_of(xlsx({
+        S.S_BO: [{"对象名称": "合同", "对象编码": "contract", "物理表名": "pp_contract"}],
+        S.S_FIELD: [
+            {"对象编码": "contract", "字段编码": "1abc", "字段名称": "数字开头",
+             "数据类型": "字符串", "长度": 50},
+            {"对象编码": "contract", "字段编码": "foo_bar", "字段名称": "下划线",
+             "数据类型": "字符串", "长度": 50},
+            {"对象编码": "contract", "字段编码": "order", "字段名称": "顺序",
+             "数据类型": "数字", "精度": 2, "物理列名": "order"},
+            {"对象编码": "contract", "字段编码": "remark", "字段名称": "备注",
+             "数据类型": "字符串", "长度": 50, "物理列名": "b-列"},
+        ],
+    }))
+    iss2 = validate.validate(proj2)
+    msgs = {(i.level, i.message) for i in iss2}
+    assert any(lv == "error" and "只能含字母数字下划线" in m for lv, m in msgs), msgs
+    assert any(lv == "warn" and "含下划线" in m for lv, m in msgs), msgs
+    # 编码 order 本身只是 warn（列名会自动补尾下划线 order_）；物理列名写坏了
+    # （b-列_）报「不符合下划线风格」
+    assert any(lv == "warn" and "编码 order 是数据库关键字" in m for lv, m in msgs), msgs
+    assert any(lv == "warn" and "不符合下划线风格" in m for lv, m in msgs), msgs
+
+    # ③ 物理列名重复：两个字段列名都填成同一个 → error
+    proj3, _, _ = project_of(xlsx({
+        S.S_BO: [{"对象名称": "合同", "对象编码": "contract", "物理表名": "pp_contract"}],
+        S.S_FIELD: [
+            {"对象编码": "contract", "字段编码": "amount1", "字段名称": "金额一",
+             "数据类型": "数字", "精度": 2, "物理列名": "same_col_"},
+            {"对象编码": "contract", "字段编码": "amount2", "字段名称": "金额二",
+             "数据类型": "数字", "精度": 2, "物理列名": "same_col_"},
+        ],
+    }))
+    iss3 = validate.validate(proj3)
+    assert any(i.level == "error" and "物理列名 same_col_ 与" in i.message for i in iss3), \
+        [(i.level, i.message) for i in iss3]
+
+    # ④ 物理列名不以下划线结尾：出包前 reader 已补（naming.field_column），
+    #    读进来的 field_name 永远带 _；validate 对纯编码推出的列名也不会报
+    proj4, _, _ = project_of(xlsx({
+        S.S_BO: [{"对象名称": "合同", "对象编码": "contract", "物理表名": "pp_contract"}],
+        S.S_FIELD: [{"对象编码": "contract", "字段编码": "amount", "字段名称": "金额",
+                     "数据类型": "数字", "精度": 2, "物理列名": "amount"}],
+    }))
+    assert proj4.bos[0].fields[0].resolved_field_name() == "amount_", \
+        proj4.bos[0].fields[0].resolved_field_name()
+
+
+@case("BO104", "bo", "预览回传的字段编码校验归一：不合规/重复编码归一、表单/列表/隐藏规则引用同步改",
+      "P0", ["1abc/foo_bar/超长/未填 均归一成合规编码，BO XML 字段编码与列名合法",
+             "撞码 → 加序号，不丢字段",
+             "表单控件引用旧编码 → 同步改成新编码，控件不丢",
+             "列表列/标题字段引用旧编码 → 同步改",
+             "归一有 notice 说明"])
+def _():
+    from pp6kit import webui
+
+    payload = {
+        "bo": {"code": "demo_bo", "name": "演示对象", "fields": [
+            {"code": "1abc", "name": "数字开头", "type": "varchar", "length": 50},
+            {"code": "foo_bar", "name": "下划线", "type": "varchar"},
+            {"code": "foo_bar", "name": "重复下划线", "type": "varchar"},
+            {"code": "order", "name": "顺序", "type": "number"},
+            {"code": "", "name": "未填编码", "type": "varchar"},
+            {"code": "a" * 60, "name": "超长编码", "type": "varchar"},
+        ]},
+        "form": {"key": "create_demo_bo", "name": "新建演示对象", "fields": [
+            {"name": "1abc", "label": "数字开头", "type": "text"},
+            {"name": "foo_bar", "label": "下划线", "type": "text"},
+            {"name": "order", "label": "顺序", "type": "number"},
+            {"name": "", "label": "未填编码", "type": "text"},
+        ]},
+        "list": {"columns": [{"code": "1abc"}, {"code": "foo_bar"}, {"code": "order"}],
+                 "titleField": "1abc"},
+    }
+    collected: list[str] = []
+    xdata, _n = webui.ai_apply_bo(payload, notices=collected)
+    zipb = webui.build_zip(xdata)[0]
+    xt = texts(zipb)
+    xbo = next(v for k, v in xt.items() if k.startswith("bo/"))
+    pairs = re.findall(r'<tns:attribute\s+code="([^"]+)"\s+fieldName="([^"]+)"\s+name="([^"]+)"', xbo)
+    got = [(c, fn, nm) for c, fn, nm in pairs if nm not in ("数字开头", "下划线", "重复下划线",
+                                                           "顺序", "未填编码", "超长编码")]
+    # 业务字段（非系统）的编码与列名
+    biz = [(c, fn) for c, fn, nm in pairs if c not in ("name", "id", "tenantId", "ip", "createBy",
+        "createTime", "updateBy", "updateTime", "deleted", "version", "baselineVersion",
+        "isDraft", "processNode", "processHandler", "processDefId", "processInstanceId")]
+    assert [c for c, _ in biz] == ["shuZiKaiTou", "xiaHuaXian", "chongFuXiaHuaXian",
+                                   "order", "weiTianBianMa", "chaoChangBianMa"], biz
+    for c, fn in biz:
+        assert re.match(r"^[a-z][a-zA-Z0-9]{0,39}$", c), c
+        assert fn == re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", c).lower() + "_" or fn.endswith("_"), (c, fn)
+        assert re.match(r"^[a-z][a-z0-9_]*_$", fn), (c, fn)
+
+    # 表单控件引用同步：旧编码 1abc/foo_bar 不再出现；新建表单里第一条 foo_bar
+    # 控件改挂 xiaHuaXian（去重的第二条 chongFuXiaHuaXian 没被表单引用 → 不出现）
+    form = next(v for k, v in xt.items() if k.startswith("form/") and "create_demo_bo" in k)
+    for old in ('name="1abc"', 'name="foo_bar"'):
+        assert old not in form, f"表单控件还引用旧编码 {old}"
+    for new in ("shuZiKaiTou", "xiaHuaXian", "order"):
+        assert f'name="{new}"' in form, f"表单控件缺 {new}：{form[:500]}"
+    # 详情表单按对象全部业务字段重出 → 去重后的第二条字段也在
+    detail = next(v for k, v in xt.items() if k.startswith("form/") and "detail_demo_bo" in k)
+    for new in ("shuZiKaiTou", "xiaHuaXian", "chongFuXiaHuaXian", "order", "weiTianBianMa"):
+        assert f'name="{new}"' in detail, f"详情表单缺 {new}"
+
+    # 列表列引用同步：列表 XML 里列按物理列名（xia_hua_xian_）写，
+    # 用编码回读确认列 / 标题字段都改成了新编码
+    from pp6kit import reader as _reader
+    import tempfile as _tf
+    from pathlib import Path as _P
+    with _tf.NamedTemporaryFile(suffix=".xlsx", delete=False) as _fh:
+        _fh.write(xdata)
+        _p = _P(_fh.name)
+    try:
+        _proj, _errs, _ = _reader.read_workbook(_p)
+    finally:
+        _p.unlink(missing_ok=True)
+    _lst = _proj.lists[0]
+    assert _lst.columns == ["shuZiKaiTou", "xiaHuaXian", "order"], _lst.columns
+    assert _lst.title_field == "shuZiKaiTou", _lst.title_field
+
+    txt = "\n".join(collected)
+    assert "1abc" in txt and "shuZiKaiTou" in txt, collected
+    assert "foo_bar" in txt and "xiaHuaXian" in txt, collected
+
+
+@case("BO105", "bo", "反解旧包时保留 name 业务字段、系统字段标 is_system、字典候选值回填",
+      "P1", ["inspect 不再吞掉 code=name 的业务字段（业务名收进 options 扩展）",
+             "id/createTime 等系统字段 is_system=True；流程字段 is_system=False",
+             "BO_ATTR 自定义字典的候选值按 sn 回填 choices（反解 Excel 选项值列不为空）"])
+def _():
+    import zipfile as _zipfile
+    import tempfile as _tf
+    from pathlib import Path as _Path
+
+    from pp6kit import inspect as _ins
+    from pp6kit.inspect import _NAME_MARK
+
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<tns:bodefs xmlns:tns="http://www.ankepower.com/iform-bo-def">'
+        '<tns:bodefentity id="1" tblName="pp_demo_old" code="demo_old" name="演示旧包" '
+        'boType="object" isCreateTable="Y" pk="id" moduleId="9" mode="workflow">'
+        '<tns:attribute code="name" fieldName="name_" name="专有技术名称" desc="填写，如一种XXX技术" '
+        'type="base" datatype="varchar" dataTypeNew="varchar" options="{&quot;isDefault&quot;:false}" '
+        'isnull="Y" isindex="N" sn="1" length="200"/>'
+        '<tns:attribute code="techType" fieldName="tech_type_" name="专有技术类型" type="base" '
+        'datatype="varchar" dataTypeNew="dic" objectType="demo_old_techType" '
+        'options="{&quot;isMultiple&quot;:false,&quot;optionSource&quot;:&quot;BO_ATTR_DIC_TYPE&quot;,&quot;isDefault&quot;:false}" '
+        'isnull="Y" isindex="N" sn="2" length="200"/>'
+        '<tns:attribute code="id" fieldName="id_" name="主键" type="base" datatype="varchar" '
+        'dataTypeNew="varchar" options="{&quot;isDefault&quot;:true}" isnull="Y" isindex="Y" sn="3" length="64"/>'
+        '<tns:attribute code="createTime" fieldName="create_time_" name="创建时间" type="base" '
+        'datatype="datetime" dataTypeNew="datetime" options="{&quot;isDefault&quot;:true}" '
+        'isnull="Y" isindex="N" sn="4"/>'
+        '</tns:bodefentity>'
+        '<tns:dictionaryTypeList>'
+        '<tns:dictionaryType typeKey="demo_old_techType" name="专有技术类型选项" struType="0" sn="1" typeScope="BO_ATTR"/>'
+        '</tns:dictionaryTypeList>'
+        '<tns:dictionaryList>'
+        '<tns:dictionary typeKey="demo_old_techType" key="a2462300" name="对产品" sn="1" disabled="false"/>'
+        '<tns:dictionary typeKey="demo_old_techType" key="a1bbcd36" name="方法或者其改进" sn="2" disabled="false"/>'
+        '</tns:dictionaryList></tns:bodefs>'
+    )
+    with _tf.NamedTemporaryFile(suffix=".zip", delete=False) as fh:
+        zp = _Path(fh.name)
+    with _zipfile.ZipFile(zp, "w") as z:
+        z.writestr("bo/001-demo_old.xml", xml)
+    try:
+        proj, _notes = _ins.inspect_path(zp)
+        bo = proj.bos[0]
+        by = {f.code: f for f in bo.fields}
+        # name 业务字段被保留，业务名收进扩展
+        assert "name" in by and by["name"].options.get(_NAME_MARK) == "专有技术名称", by.get("name")
+        assert by["name"].name == "专有技术名称" and by["name"].length == 200
+        # 系统字段标 is_system；业务字段不标
+        assert "id" not in by and "createTime" not in by, list(by)
+        assert not by["techType"].is_system
+        # 自定义字典候选值按 sn 回填
+        assert by["techType"].choices == ["对产品", "方法或者其改进"], by["techType"].choices
+    finally:
+        zp.unlink(missing_ok=True)
+
+
+@case("BO106", "bo", "出包归一：name 被当业务字段的旧包 → name 拉回系统口径（varchar 10/isDefault）",
+      "P0", ["name 拉回 varchar 10 isDefault=true（系统内置）",
+             "原「专有技术名称」换到具名业务编码 proprietaryTechName，长度/类型不变",
+             "name 的显示名保留业务中文名，desc 回填字段说明",
+             "≤10 字中文名落成 name 的显示名；>10 字用系统「名称」且 XML 不残留 _import_* 键"])
+def _():
+    import json as _json
+    import re as _re
+
+    def _mk(nm: str, desc: str):
+        return build({
+            S.S_BO: [{"对象名称": "新增专有技术", "对象编码": "prop_tech",
+                      "物理表名": "pp_prop_tech", "流程驱动": "是"}],
+            S.S_FIELD: [
+                {"对象编码": "prop_tech", "序号": 1, "字段编码": "name",
+                 "字段名称": nm, "数据类型": "字符串", "长度": 200,
+                 "扩展参数": _json.dumps({"_import_name": nm, "_import_desc": desc},
+                                         ensure_ascii=False),
+                 "字段说明": desc},
+            ],
+        })
+
+    import html as _html
+    x = pick(_mk("专有技术名称", "填写，如一种XXX技术"), "bo/")
+    tags = {a["code"]: a for a in (attrs(t) for t in all_tags(x, "attribute"))}
+    nm = tags["name"]
+    assert nm["length"] == "10" and nm["dataTypeNew"] == "varchar", nm
+    assert nm["name"] == "专有技术名称" and nm["desc"] == "填写，如一种XXX技术", nm
+    opt = _json.loads(_html.unescape(nm["options"]))
+    assert opt["isDefault"] is True and "_import_desc" not in opt, opt
+    assert "proprietaryTechnologyName" in tags, list(tags)
+    bf = tags["proprietaryTechnologyName"]
+    assert bf["name"] == "专有技术名称" and bf["length"] == "200", bf
+    assert bf["fieldName"] == "proprietary_technology_name_", bf
+    assert "_import_" not in x
+
+    # ≤10 字：「奖项名称」直接落成 name 的显示名（系统本来就允许中文显示名）
+    x2 = pick(_mk("奖项名称", "获奖名称"), "bo/")
+    t2 = {a["code"]: a for a in (attrs(t) for t in all_tags(x2, "attribute"))}
+    assert t2["name"]["name"] == "奖项名称" and t2["name"]["length"] == "10", t2["name"]
+    assert "awardName" in t2, list(t2)

@@ -1038,12 +1038,12 @@ def _():
     data = xlsx({
         S.S_BO: [{"对象名称": "合同", "对象编码": "contract",
                   "物理表名": "pp_contract", "流程驱动": "否"}],
-        S.S_FIELD: [{"对象编码": "contract", "字段名称": "名称",
-                     "字段编码": "name", "数据类型": "字符串"}],
+        S.S_FIELD: [{"对象编码": "contract", "字段名称": "合同名称",
+                     "字段编码": "contractName", "数据类型": "字符串"}],
         S.S_FORM: [{"表单key": "create_contract", "表单名称": "新建合同",
                     "对象编码": "contract", "表单类型": "新建表单"}],
-        S.S_FORMFIELD: [{"表单key": "create_contract", "字段编码": "name",
-                         "显示标签": "名称", "控件类型": "text"}],
+        S.S_FORMFIELD: [{"表单key": "create_contract", "字段编码": "contractName",
+                         "显示标签": "合同名称", "控件类型": "text"}],
     })
     body, name = webui.build_zip(data, ["bo", "form", "list"],
                                  object_scope="workflow", workflow_all=True)

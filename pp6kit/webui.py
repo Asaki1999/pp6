@@ -1837,7 +1837,7 @@ def _clone_name(desc: str, snap, cfg) -> tuple[str, str, list[str]]:
     try:
         from .nlq import llm
         text, _used = llm.chat_any(ai_bo._fast_cfg(cfg), [
-            {"role": "system", "content": "你只输出 JSON，不解释。"},
+            {"role": "system", "content": ai_bo.with_instructions("你只输出 JSON，不解释。")},
             {"role": "user", "content":
                 "用户要参照已有业务对象克隆出一个新的业务对象。\n"
                 f"原对象：{old_name}（编码 {old_code}）\n"
@@ -1875,7 +1875,7 @@ def _clone_code_for(name: str, snap, cfg) -> tuple[str, list[str]]:
     try:
         from .nlq import llm
         text, _used = llm.chat_any(ai_bo._fast_cfg(cfg), [
-            {"role": "system", "content": "你只输出 JSON，不解释。"},
+            {"role": "system", "content": ai_bo.with_instructions("你只输出 JSON，不解释。")},
             {"role": "user", "content":
                 "用户要把一个已有业务对象克隆成新对象，新对象名称已经由用户定好。\n"
                 f"源对象：{old_name}（编码 {old_code}）\n"
@@ -2258,6 +2258,61 @@ def ai_generate_bo(payload: dict, projlink_header: str | None = None) -> dict:
                       link_decisions=link_decisions, model=bo_res["model"])
 
 
+def _strip_system_fields_from_bo(bo, notices: list[str]) -> None:
+    """把 AI 结果里「系统内置字段编码」的字段剔掉（name/id/version…）。
+
+    用户 2026-12-20：name 是系统内置字段（系统「名称」，varchar 10、
+    isDefault=true），AI 把它当自定义字段输出（如「奖项名称」code=name、
+    name2/name3 派生）必须拦住：
+      - 直接从 bo.fields 移除（出包时 builder.ensure_system_fields 自动补齐
+        系统口径的 name，isDefault=true）；
+      - 同名控件（新建表单/详情表单）里的 name 控件在 _finish_bo 里一并去掉；
+      - 记一条 notice 给人看。
+    只处理编码就是系统字段的；业务字段（awardName）不受影响。
+    """
+    from . import ai_bo as _ai_bo
+    sys_codes = set(_ai_bo.SYSTEM_CODES)
+    hit = [f for f in bo.fields if f.code in sys_codes]
+    if not hit:
+        return
+    bo.fields = [f for f in bo.fields if f.code not in sys_codes]
+    if notices is not None:
+        shown = "、".join(f"{f.code}（{f.name}）" for f in hit[:6])
+        notices.append(
+            f"AI 把系统内置字段当成了自定义字段：{shown}；已按系统字段处理"
+            f"（name 等由系统自动补齐，不再作为业务字段/表单控件）")
+
+
+def _drop_system_form_controls(form_payload: dict | None, bo) -> None:
+    """表单 payload 里的系统字段控件（name/id/version…）去掉。
+
+    预览表单由 ai_form 生成（已按系统字段过滤），但用户可能从旧会话回传
+    带 name 控件的布局；出包前统一清一遍。hideRules/cascades 引用这些控件
+    的也一并清掉（控件没了，规则是悬空的）。
+    """
+    if not isinstance(form_payload, dict):
+        return
+    from . import ai_bo as _ai_bo
+    sys_codes = set(_ai_bo.SYSTEM_CODES)
+    fields = form_payload.get("fields") or []
+    kept = [ff for ff in fields if str(ff.get("name") or "").strip() not in sys_codes]
+    if len(kept) == len(fields):
+        return
+    form_payload["fields"] = kept
+    names = {str(ff.get("name") or "").strip() for ff in kept}
+    rules = form_payload.get("hideRules")
+    if isinstance(rules, list):
+        form_payload["hideRules"] = [
+            r for r in rules
+            if isinstance(r, dict)
+            and str(r.get("target") or "").strip() in names
+            and str(r.get("source") or "").strip() in names]
+    casc = form_payload.get("cascades")
+    if isinstance(casc, dict):
+        form_payload["cascades"] = {
+            k: v for k, v in casc.items() if k in names and v in names}
+
+
 def _finish_bo(bo, *, notices: list[str], steps: list[dict],
                want_form: bool, want_list: bool, cfg: dict,
                link_target, link_decisions, model: str) -> dict:
@@ -2267,6 +2322,13 @@ def _finish_bo(bo, *, notices: list[str], steps: list[dict],
     结构完全一致——前端只认一套字段，不用按入口分支。
     """
     pool = objects.ensure()
+
+    # AI 生成的业务对象里，name 是系统内置字段（系统「名称」，varchar 10），
+    # 不是业务字段：AI 若照旧把它输出成自定义字段（哪怕带「奖项名称」这种
+    # 中文名），预览/下载的 Excel 里也要剔掉——出包时 builder 自动补齐
+    # 系统 name，业务上的「XX名称」在 ai_bo.build_bo 已换成具名编码。
+    # 用户 2026-12-20：name 是内置字段，不许当自定义字段用。
+    _strip_system_fields_from_bo(bo, notices)
 
     # 编码撞库硬校验（2026-11-26 用户要求）：连着库时，新对象的 code 不许和
     # 系统已有对象一样——AI 起的名撞了库，导入就会跟线上对象搅在一起。
@@ -2294,6 +2356,9 @@ def _finish_bo(bo, *, notices: list[str], steps: list[dict],
         # 控件位置由我们定（置顶 + linkdata），不交给模型
         if _prepend_link_control(form_payload, link_field):
             notices.append(f"表单里已把「{link_field.name}」放到第一行（先选它，再由联动带出其它字段）")
+        # 系统内置字段（name/id/version…）不当业务控件：模型偶尔照旧把 name
+        # 排进分组，这里统一清掉（含引用它的 hideRules/cascades）
+        _drop_system_form_controls(form_payload, bo)
 
     if want_form:
         notices.append("出包时会自动补一张只读详情表单：新建走新建表单，查看/流程走详情表单")
@@ -2595,6 +2660,8 @@ def ai_from_sheet(data: bytes, hint: str = "", with_form: bool = True,
     res = ai_sheet.analyze(summary, cfg, known_objects=pool, hint=hint)
     bo = res["bo"]
     notices.extend(res["notices"])
+    # 同 ai_generate_bo：AI 结果里系统内置字段（name/id/version…）不许当业务字段
+    _strip_system_fields_from_bo(bo, notices)
     steps.append({"step": "映射字段", "model": res["model"], "seconds": res["seconds"]})
 
     # 与 ai_generate_bo 同一道闸：识别出的对象编码不许撞库（撞了就在这里报错，
@@ -2620,6 +2687,7 @@ def ai_from_sheet(data: bytes, hint: str = "", with_form: bool = True,
             steps.append({"step": "表单", "error": str(exc)[:120]})
         if _prepend_link_control(form_payload, link_field):
             notices.append(f"表单里已把「{link_field.name}」放到第一行（先选它，再由联动带出其它字段）")
+        _drop_system_form_controls(form_payload, bo)
 
     list_payload = None
     if with_list:
@@ -3044,8 +3112,26 @@ def _apply_ai_item(proj, item: dict, ctx: "_ApplyCtx"):
     from .model import table_name_for
     bo = Bo(code=data["code"], name=data.get("name") or data["code"],
             tbl_name=table_name_for(data["code"]), desc=data.get("desc") or "")
+    # 系统内置字段编码（name/id/version…）：预览回传里若还带着它们（AI 把
+    # name 当自定义字段生成的旧结果），这里一律不当业务字段落 Excel——
+    # 出包时 builder.ensure_system_fields 会按系统口径补齐（is_system、
+    # isDefault=true、varchar 10）。用户 2026-12-20：name 是内置字段。
+    _SYS_CODES = set(ai_bo.SYSTEM_CODES)
+    # 字段编码校验归一：预览回传这条路不经过 ai_bo.build_bo，但编码口径必须一致
+    # （用户 2026-12-20：「你生成的字段编码和数据库字段也做校验了吗？」）。
+    # 旧行为是 `code=f.get("code") or f"field{i}"` 原样落盘——用户/AI 改出
+    # 数字开头、含下划线、中文、超长、重复的编码要等到出包 validate 才报。
+    # 现在先过一遍 ai_bo.norm_field_code 归一（由它去重；系统内置编码照旧跳过）。
+    _code_used: set[str] = set()
+    _code_src: dict[str, str] = {}       # 旧编码 → 归一后的编码（表单控件同步改）
+    # 同一次回传里重复出现的业务编码：第 2 次起的每条单独给一个定值新编码（-2、
+    # -3…），不能按「旧编码→新编码」的单值映射——否则两条控件都指到第一个字段上
+    # （实测 foo_bar 两条字段 + 两条控件 → 控件都叫 yiJi，第二个字段丢了控件）。
+    _dup_code: dict[int, str] = {}       # payload 下标 → 该字段专属的新编码
+    _payload_idx: list[int] = []         # 与 payload_fields 一一对应的原下标
     sn = 0
     for i, f in enumerate(payload_fields, start=1):
+        _payload_idx.append(i - 1)
         # 只有「就是范式那条」（编码 == target.link_code）才摘出去，在循环后按
         # sn = max+1 重注入。**复用来的非范式编码必须留在循环里**：AI 常自己给一个
         # 「所属项目」（suoShuXiangMu），预览侧按口径复用它并打了 isLink；若这里
@@ -3057,6 +3143,34 @@ def _apply_ai_item(proj, item: dict, ctx: "_ApplyCtx"):
                 and (not f.get("objectType") or f.get("objectType") == link_target.code)
                 and str(f.get("code") or "") == link_payload_code):
             continue                 # 范式链接字段统一在循环后按 max+1 注入
+        _raw_code = str(f.get("code") or "").strip()
+        _raw_name = str(f.get("name") or "").strip()
+        if _raw_code in _SYS_CODES:
+            continue                 # 系统内置字段：出包自动补齐，不当业务字段
+        _fcode = ai_bo.norm_field_code(_raw_code or _raw_name or f"field{i}",
+                                       _code_used, name=_raw_name)
+        if not _fcode or _fcode in _SYS_CODES:
+            # 推不出合规业务编码（如单纯叫「名称」）→ 跳过，别落脏编码
+            if notices is not None:
+                notices.append(
+                    f"业务对象 {bo.code}: 字段「{_raw_name or _raw_code}」的编码 {_raw_code} "
+                    f"无法归一成合规业务编码，已跳过")
+            continue
+        if _raw_code and _fcode != _raw_code:
+            # 编码被归一（不合规字符/超长/拼音串/重复）。第一条映射才写进「旧→新」；
+            # 同一旧编码的第 2 条起按 payload 下标记专属新码，表单控件按顺序对回
+            # 自己的字段（否则两条控件都指到第一个字段上）。
+            if _raw_code not in _code_src:
+                _code_src[_raw_code] = _fcode
+            else:
+                _dup_code[i - 1] = _fcode
+            if notices is not None:
+                notices.append(
+                    f"业务对象 {bo.code}: 字段「{_raw_name or _raw_code}」的编码 {_raw_code} "
+                    f"不合规或重复，已改为 {_fcode}（小驼峰英文、字母开头、≤40 位，不用下划线/数字开头/中文）")
+        elif not _raw_code and notices is not None:
+            notices.append(
+                f"业务对象 {bo.code}: 字段「{_raw_name or _fcode}」未填编码，已生成 {_fcode}")
         sn += 1
         _groups = dict(f.get("choiceGroups") or {})
         _choices = list(f.get("choices") or [])
@@ -3075,7 +3189,7 @@ def _apply_ai_item(proj, item: dict, ctx: "_ApplyCtx"):
         _fname_clean = ai_bo.clean_ai_field_name(f.get("name") or f.get("code") or f"字段{i}")
         bo.fields.append(BoField(
             bo_code=bo.code,
-            code=f.get("code") or f"field{i}",
+            code=_fcode,
             name=_fname_clean,
             type_new=_ftype,
             length=_flen,
@@ -3183,10 +3297,33 @@ def _apply_ai_item(proj, item: dict, ctx: "_ApplyCtx"):
                 src_of[f.code] = f.dict_key()
             elif f.type_new == "object":
                 src_of[f.code] = f.object_type
+        # 旧编码（payload 里）→ 归一后字段序列里对应哪几条：控件按顺序对回自己的字段。
+        # 例：payload 两条 foo_bar → 字段 xiaHuaXian、chongFuXiaHuaXian；控件 1 走
+        # 第一条，控件 2 走 _dup_code（专属新码）。
+        _seq_by_payload: dict[str, list[str]] = {}
+        for _pf, _idx in zip(payload_fields, _payload_idx):
+            _c = str(_pf.get("code") or "").strip()
+            if _c and _idx in _dup_code:
+                _seq_by_payload.setdefault(_c, []).append(_dup_code[_idx])
+            elif _c and _c in _code_src:
+                _seq_by_payload.setdefault(_c, []).append(_code_src[_c])
+        name_count: dict[str, int] = {}
         for ff in form_data["fields"]:
             fname = (ff.get("name") or "").strip()
             ftype = ff.get("type") or "text"
+            # 字段编码被归一（不合规/重复→新编码）时，控件的字段引用跟着改，
+            # 否则控件引用的旧编码在字段里不存在 → 表单整条控件丢失。
+            if ftype not in CONTAINERS and fname in _code_src:
+                _k = name_count.get(fname, 0)
+                _seq = _seq_by_payload.get(fname) or []
+                if _k < len(_seq):
+                    fname = _seq[_k]
+                name_count[ff.get("name") or ""] = _k + 1   # 计数键用原旧编码
             if fname and ftype not in CONTAINERS and fname not in valid:
+                continue
+            if fname in _SYS_CODES and ftype not in CONTAINERS:
+                # 系统内置字段（name/id/version…）的控件不是业务控件，
+                # 出包时一并去掉（用户 2026-12-20：name 是内置字段）
                 continue
             if fname in src_of and ftype in ("select", "dictionary", "linkdata", "selectObject"):
                 # dic/object 控件：取值来源永远重算，陈旧值直接丢弃
@@ -3197,13 +3334,16 @@ def _apply_ai_item(proj, item: dict, ctx: "_ApplyCtx"):
                     ftype = "linkdata"
             else:
                 vs = ff.get("valueSource") or src_of.get(fname) or ""
+            _cp = (ff.get("cascadeParent") or "").strip()
+            if _cp in _code_src:
+                _cp = _code_src[_cp]        # 级联父级引用的是旧编码，同步改
             form.fields.append(FormField(
                 form_key=form.key,
                 name=fname,
                 label=ff.get("label") or fname,
                 field_type=ftype,
                 value_source=vs,
-                cascade_parent=(ff.get("cascadeParent") or ""),
+                cascade_parent=_cp,
                 placeholder=ff.get("placeholder") or "请输入",
                 required=bool(ff.get("required")),
                 readonly=bool(ff.get("readonly")),
@@ -3221,6 +3361,8 @@ def _apply_ai_item(proj, item: dict, ctx: "_ApplyCtx"):
             for child, parent in pairs.items():
                 child = (child or "").strip()
                 parent = (parent or "").strip()
+                child = _code_src.get(child, child)
+                parent = _code_src.get(parent, parent)
                 if child in names and parent in names:
                     for ff in form.fields:
                         if ff.name == child:
@@ -3231,6 +3373,9 @@ def _apply_ai_item(proj, item: dict, ctx: "_ApplyCtx"):
                 continue
             target = (rule.get("target") or "").strip()
             source = (rule.get("source") or "").strip()
+            # 隐藏规则里的字段引用同样按「旧编码 → 新编码」同步
+            target = _code_src.get(target, target)
+            source = _code_src.get(source, source)
             if target not in names or source not in names:
                 continue
             op_raw = (rule.get("operator") or "等于").strip()
@@ -3285,17 +3430,23 @@ def _apply_ai_item(proj, item: dict, ctx: "_ApplyCtx"):
             proj.forms.append(_bp._make(
                 bo, FORM_DETAIL, _replace(_base, fields=[]), group_src=_base))
 
+    if not _code_src:
+        _code_src = {}
+    # 列表字段引用同步：编码被归一的字段，列/排序/标题/分组字段跟着改成新编码
+    _fix_code = lambda c: _code_src.get(c, c)   # noqa: E731
+
     # ---- 列表：优先用 AI 配的列和视图
     list_data = item.get("list")
     if list_data and list_data.get("columns"):
         cols = [c.get("code") if isinstance(c, dict) else str(c)
                 for c in list_data["columns"]]
+        cols = [_fix_code(c) for c in cols if c]
         # 同理：列 / 排序 / 分组字段被删掉后也要剔除
         cols = [c for c in cols if c and c in valid]
-        sort_f = (list_data.get("sort") or "").split(" ")[0]
+        sort_f = _fix_code((list_data.get("sort") or "").split(" ")[0])
         if sort_f and sort_f not in valid:
             sort_f = ""
-        title_f = list_data.get("titleField") or ""
+        title_f = _fix_code(list_data.get("titleField") or "")
         if title_f and title_f not in valid:
             title_f = ""
         proj.lists.append(ListDef(
@@ -3307,11 +3458,11 @@ def _apply_ai_item(proj, item: dict, ctx: "_ApplyCtx"):
             sort_field=sort_f,
             sort_dir=("asc" if (list_data.get("sort") or "").endswith("asc") else "desc"),
             title_field=title_f,
-            board_group=list_data.get("boardGroup") or "",
-            gantt_start=((list_data.get("gantt") or {}).get("start") or ""),
-            gantt_end=((list_data.get("gantt") or {}).get("end") or ""),
+            board_group=_fix_code(list_data.get("boardGroup") or ""),
+            gantt_start=_fix_code((list_data.get("gantt") or {}).get("start") or ""),
+            gantt_end=_fix_code((list_data.get("gantt") or {}).get("end") or ""),
             # 级联详情字段：用户在预览的下拉里选的（前端 state 带回来）
-            detail_field=(list_data.get("detailField") or "").strip(),
+            detail_field=_fix_code((list_data.get("detailField") or "").strip()),
         ))
     else:
         proj.lists.append(ListDef(

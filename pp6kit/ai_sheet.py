@@ -471,7 +471,9 @@ _NA_RE = re.compile(r"(?<![A-Za-z])N/A(?![A-Za-z])", re.I)
 
 
 def _split_kids(text: str) -> list[str]:
-    """子项分隔（、，,；;|/），N/A 保留完整。"""
+    """子项分隔（、，,；;|/），N/A 保留完整，括号/书名号里的不动。"""
+    from .reader import _split_outside_brackets
+
     marks: list[str] = []
 
     def _hold(m):
@@ -480,7 +482,7 @@ def _split_kids(text: str) -> list[str]:
 
     held = _NA_RE.sub(_hold, str(text or ""))
     return [re.sub(r"\x00(\d+)\x00", lambda m: marks[int(m.group(1))], x).strip()
-            for x in re.split(r"[,，;；|、/]+", held) if x.strip()]
+            for x in _split_outside_brackets(held)]
 
 
 def _add_group(groups: dict[str, list[str]], parent: str, kids_text: str) -> None:
@@ -2116,8 +2118,10 @@ def analyze(summary: dict, cfg: dict, known_objects: list | None = None,
     # 每个字段约 120~200 token（编码+名称+类型+候选值），按 240 留余量；
     # 另加 2000 的推理余量 —— deepseek-flash 一次推理就能烧 1800+ token。
     budget = max(8000, min(32000, 4000 + n_expect * 240))
+    # system 统一拼一次：全局指令（个人口径）放在默认规则之后，冲突以它为准
+    sys_prompt = ai_bo.with_instructions(ai_bo.SYSTEM + SHEET_EXTRA + known)
     msgs = [
-        {"role": "system", "content": ai_bo.SYSTEM + SHEET_EXTRA + known},
+        {"role": "system", "content": sys_prompt},
         {"role": "user", "content": user},
     ]
     text, used = llm.chat_any(_fast_cfg(cfg), msgs, timeout=timeout,
@@ -2194,7 +2198,7 @@ def analyze(summary: dict, cfg: dict, known_objects: list | None = None,
     if n_expect and _missing:
         _got = _spec_names(spec)
         text3, _ = llm.chat_any(_fast_cfg(cfg), [
-            {"role": "system", "content": ai_bo.SYSTEM + SHEET_EXTRA + known},
+            {"role": "system", "content": sys_prompt},
             {"role": "user", "content":
                 user + "\n\n===== 补充任务 =====\n"
                 f"你之前只输出了 {len(_got)} 个字段，下面这些字段漏掉了：\n"

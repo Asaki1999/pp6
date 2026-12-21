@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from . import blueprint, gen_bo, gen_form, gen_tpl, gen_workflow, links, modules as mod_def
+from . import blueprint, gen_bo, gen_form, gen_tpl, gen_workflow, links, modules as mod_def, naming
 from .gen_form import Snippets
 from .ids import new_id
 from .model import (
@@ -49,8 +49,10 @@ from .model import (
 #   系统建的对象对不上。
 SYSTEM_FIELDS: list[dict] = [
     # 名称：系统新建对象的第一个默认字段（截图实测 varchar(10)）。
-    # 用户字段表里自己定义了「名称」时（编码自动生成 name）会自动跳过，
-    # 以用户的定义为准（如 project_create 的「项目名称」是 varchar 200）。
+    # ⚠ name 是系统内置字段（isDefault=true、varchar 10），**不是业务字段**：
+    # 用户 2026-12-20 明确要求，AI 把「奖项名称」之类输出成 code=name 属于把
+    # 内置字段当自定义字段用——出包时一律拉回系统口径（is_system=True、
+    # 长度 10），业务上的「XX名称」由 ai_bo 换成具名编码（awardName 等）。
     {"code": "name", "name": "名称", "type_new": "varchar", "length": 10},
     {"code": "id", "name": "主键", "type_new": "varchar", "length": 64, "is_index": True},
     {"code": "tenantId", "name": "租户ID", "type_new": "varchar", "length": 64, "is_index": True},
@@ -274,7 +276,7 @@ def ensure_workflow_fields(bo: Bo) -> list[str]:
     return ["processState"]
 
 
-def ensure_system_fields(bo: Bo) -> list[str]:
+def ensure_system_fields(bo: Bo, project: Project | None = None) -> list[str]:
     added = []
     have = {f.code for f in bo.fields}
     is_platform = any(bo.code.startswith(h) for h in _PLATFORM_CODE_HINT)
@@ -306,9 +308,64 @@ def ensure_system_fields(bo: Bo) -> list[str]:
         ))
         added.append(spec_["code"])
     # 老包 / 反解 Excel 里**已经有**的系统字段：规格也拉回统一口径。
-    # 只改类型/长度/索引，不动 code / fieldName / sn（存量包铁律）；
-    # name 除外——它可能是用户自建的「项目名称 varchar 200」。
-    reserved = {s["code"]: s for s in SYSTEM_FIELDS if s["code"] != "name"}
+    # 只改类型/长度/索引，不动 code / fieldName / sn（存量包铁律）。
+    # name 也在这张表里：用户 2026-12-20 口径是「name 是系统内置字段，
+    # 不许当自定义字段用」——哪怕是 AI 用 code=name 装出来的「奖项名称」
+    # （varchar 200、isDefault=false），出包时一样拉回系统口径
+    # （is_system=True → options.isDefault=true、length 10）；
+    # 显示名保留原来的中文（如「奖项名称」），业务语义仍能看出是哪个名称。
+    reserved = {s["code"]: s for s in SYSTEM_FIELDS}
+    # 先把业务字段（排在 name 后面的那些）占用的编码算出来：name 拆出来的
+    # 业务字段（proprietaryTechName…）不许撞它们，撞了就派生后缀。
+    _used_before = {f.code for f in bo.fields}
+    # name 被当业务字段用的旧包（如「专有技术名称」varchar 200）：反解把它原来
+    # 的业务中文名/描述收在 options 扩展（inspect._NAME_MARK/_DESC_MARK）；也可能
+    # 直接是一份手填 Excel（code=name、name=「奖项名称」）。无论哪条路，出包都要
+    # 把它换回一个合规的业务字段——name 本身拉回系统口径（isDefault=true、
+    # varchar 10），原来的业务内容挂到具名编码（proprietaryTechName/awardName…），
+    # 字段不丢。业务名 ≤10 字落成 name 的显示名（系统本来就允许显示名是中文，
+    # 如「项目名称」），>10 字塞 options 扩展，避免把 2_字段 显示名列撑宽。
+    _n_orig = bo.field_by_code("name")
+    _n_new = None
+    if _n_orig is not None:
+        from . import ai_bo
+        _raw = _n_orig.options.get("_import_name") or ""
+        _raw = str(_raw or "").strip() or (_n_orig.name if _n_orig.name and _n_orig.name != "名称" else "")
+        _dsc = str(_n_orig.options.get("_import_desc") or "").strip() or (_n_orig.desc or "")
+        _sn = _n_orig.sn
+        _orig_type = _n_orig.type_new
+        _orig_len = _n_orig.length
+        _orig_dv = _n_orig.default_value
+        _orig_opt = {k: v for k, v in _n_orig.options.items()
+                     if k not in ("_import_name", "_import_desc")}
+        _n_orig.options = _orig_opt
+        if _raw:
+            # 语义英文优先（专有技术名称→proprietaryTechName、奖项名称→awardName），
+            # 词典查不到才退拼音；再走 norm_field_code 归一保证合口径、不撞系统字段
+            # 语义英文（词典，专有技术名称→proprietaryTechName）→ 退拼音
+            _seed = (naming.semantic_code(_raw, limit=40)
+                     or naming.to_english(_raw, camel=True) or "bizName")
+            # 独立命名空间：name 自己的编码不算撞（它马上会被复用为系统 name）；
+            # 用 norm_field_code 归一，撞库/撞系统字段会派生/退拼音
+            _code = ai_bo.norm_field_code(_seed, set(_used_before) - {"name"}, name=_raw)
+            if _code and _code not in _used_before:
+                _n_new = BoField(
+                    bo_code=bo.code, code=_code, name=_raw, type_new=_orig_type,
+                    length=_orig_len, default_value=_orig_dv, options=_orig_opt,
+                    desc=_dsc or _raw, sn=_sn,
+                )
+                bo.fields.append(_n_new)
+                added.append(f"name→{_code}")
+        # name 自己的显示名：≤10 字可放到 name 上；>10 字用系统名「名称」+ 扩展
+        if _raw and len(_raw) <= 10:
+            _n_orig.name = _raw
+        elif _raw:
+            _n_orig.name = "名称"
+            _n_orig.options["_import_name"] = _raw
+        if _dsc and len(_dsc) <= 10:
+            _n_orig.desc = _dsc
+        elif _dsc:
+            _n_orig.options["_import_desc"] = _dsc
     for f in bo.fields:
         spec_ = reserved.get(f.code)
         if spec_ is None:
@@ -318,7 +375,28 @@ def ensure_system_fields(bo: Bo) -> list[str]:
             f.length = spec_["length"]
         if spec_.get("is_index"):
             f.is_index = True
+        # 自己加的扩展键（_import_*）不进 XML；原样 options 里的 isDefault 等保留
+        for k in (k for k in list(f.options) if k.startswith("_import_")):
+            f.options.pop(k, None)
         f.is_system = True
+    # 表单控件 / 列表列里引用旧编码 name 的，跟着 name 拆出来的业务字段一起改名
+    # （只在 project 传进来时做；不传就只动 bo 自身，老调用方式不受影响）
+    if _n_new is not None and project is not None:
+        for _f in getattr(project, "forms", []) or []:
+            for _ff in _f.fields:
+                if _ff.name == "name" and _f.bo_code == bo.code:
+                    _ff.name = _n_new.code
+                    if not _ff.label or _ff.label == "名称":
+                        _ff.label = _n_new.name
+        _new_col = _n_new.resolved_field_name()
+        for _lst in getattr(project, "lists", []) or []:
+            if _lst.bo_code == bo.code:
+                _lst.columns = [_new_col if c in ("name", "name_") else c
+                                for c in _lst.columns]
+                if _lst.title_field == "name":
+                    _lst.title_field = _n_new.code
+                if _lst.options.pop("_import_name", False) and _new_col not in _lst.columns:
+                    _lst.columns.append(_new_col)
     return added
 
 
@@ -1318,7 +1396,7 @@ def build(project: Project, snippets: dict, out_dir: Path | None = None,
                     res.notices.append(
                         f"业务对象 {bo.code}: 有流程，已补流程状态字段 {', '.join(extra)}"
                         f"（选项 待发起/进行中/已完成/已失败，与流程里的 BusinessState 同源）")
-            added = ensure_system_fields(bo)
+            added = ensure_system_fields(bo, project)
             if added:
                 res.notices.append(f"业务对象 {bo.code}: 已自动补齐系统字段 {', '.join(added)}")
 

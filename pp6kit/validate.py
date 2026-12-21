@@ -27,7 +27,8 @@ CAMEL_RE = re.compile(r"^[a-z][a-zA-Z0-9]*$")
 CONTAINER_TYPES = {"grid", "grid_layout", "tabs", "card", "fieldset", "tablelayout", "label", "attachment"}
 
 # 生成时会自动补齐的系统字段，不在 Excel 里出现属正常
-SYSTEM_CODES = {"id", "tenantId", "ip", "deleted", "createBy", "createTime",
+# （含 name：系统「名称」字段，varchar 10，不是业务字段）
+SYSTEM_CODES = {"name", "id", "tenantId", "ip", "deleted", "createBy", "createTime",
                 "updateTime", "version", "updateBy"}
 
 

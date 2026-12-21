@@ -189,11 +189,88 @@ def _fix_columns(bo, columns: list[str], where: str, auto_notes: list[str]) -> l
     return fixed
 
 
+def _restore_name_control(form, bo, sys_code: str, label: str,
+                          auto_notes: list[str]) -> None:
+    """一个系统内置字段控件（如 name）被剔掉后，给该对象对应的业务字段补回控件。
+
+    2026-12-20 用户口径：name 是系统内置字段（系统「名称」，varchar 10），
+    不许当自定义字段/表单控件用。旧 Excel / AI 生成里「奖项名称」常被写成
+    code=name 的控件——reader 已经把它从 4_表单控件 剔掉；若对象里对应的
+    「奖项名称」业务字段（出包时归一为 awardName）还在，表单上得补一个它的
+    控件，否则这个字段导入后在表单里填不了。label 用来精确对上哪个字段。
+    """
+    from .blueprint import control_for
+
+    if bo is None:
+        return
+    fields = [f for f in bo.fields
+              if not getattr(f, "is_system", False) and f.code != sys_code]
+    if not fields:
+        return
+    # 优先按控件上的中文标签精确对上（「奖项名称」→ 业务字段 awardName 奖项名称）；
+    # 标签对不上（旧 Excel 没写 label）时才退到「该对象唯一的名称类字段」。
+    hit = next((f for f in fields if f.name == label), None) if label else None
+    if hit is None:
+        cand = [f for f in fields
+                if f.name == "名称" or f.name.endswith(("名称", "名字", "姓名"))]
+        if len(cand) == 1:
+            hit = cand[0]
+    if hit is None:
+        return
+    if any(x.name == hit.code for x in form.fields):
+        return
+    # 业务字段编码就是系统编码（旧 Excel 的 name 字段还没归一）→ 这个控件
+    # 保持原样（原来的 label/必填等）再补回去，出包/兜底会把它拉回系统口径。
+    if hit.code == sys_code:
+        return
+    ctrl = control_for(hit, form.kind)
+    form.fields.append(FormField(
+        form_key=form.key,
+        name=hit.code,
+        label=hit.name,
+        field_type=ctrl,
+        value_source="" if ctrl == "selectObject" else hit.value_source(),
+        placeholder="请输入",
+        full_row=hit.type_new in ("clob", "table"),
+    ))
+    note = (f"表单 {form.key}: 控件「{label or sys_code}」编码是系统内置字段 "
+            f"{sys_code}，已改为业务字段 {hit.code} 的控件（{sys_code} 由系统自带，"
+            f"不出现在表单上）")
+    if note not in auto_notes:
+        auto_notes.append(note)
+
+
 _NA_RE = re.compile(r"(?<![A-Za-z])N/A(?![A-Za-z])", re.I)
 
 
+# 与 ai_sheet._split_outside 同一套口径：括号/书名号里的分隔符是值的一部分
+# （「技术开发（委托研发/合作研发）」「《…目录(2020年、2022年、2023年版)》成果」），
+# 不能在深度 >0 时切——切了会把 8 个值拆成 10 个。
+_CHOICE_BRACKET_OPEN = "（(《【「"
+_CHOICE_BRACKET_CLOSE = "）)》】」"
+
+
+def _split_outside_brackets(text: str, seps: str = ",，;；|、/") -> list[str]:
+    """按 seps 切，但括号/书名号里面的分隔符不动。"""
+    out: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in text or "":
+        if ch in _CHOICE_BRACKET_OPEN:
+            depth += 1
+        elif ch in _CHOICE_BRACKET_CLOSE:
+            depth = max(0, depth - 1)
+        if depth == 0 and ch in seps:
+            out.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    out.append("".join(buf))
+    return [x.strip() for x in out if x.strip()]
+
+
 def _split_choices(text) -> list[str]:
-    """候选值分隔：、，,；;| 和 /。
+    """候选值分隔：、，,；;| 和 /，但括号/书名号里的不动。
 
     例外：「N/A」是一个完整取值，不能被斜杠拆成 N 和 A（尹姣定表里
     战略类别/项目注册类别都有这个值）。先占位再切，切完还原。
@@ -206,7 +283,7 @@ def _split_choices(text) -> list[str]:
         return f"\x00{len(marks) - 1}\x00"
 
     held = _NA_RE.sub(_hold, raw)
-    parts = [x.strip() for x in re.split(r"[,，;；|、/]+", held) if x.strip()]
+    parts = _split_outside_brackets(held)
     out = []
     for x in parts:
         out.append(re.sub(r"\x00(\d+)\x00", lambda m: marks[int(m.group(1))], x))
@@ -626,6 +703,7 @@ def read_workbook(path: Path) -> tuple[Project, list[str], dict]:
 
     # ---- 表单控件
     if spec.S_FORMFIELD in wb.sheetnames:
+        from .blueprint import SYSTEM_FIELD_CODES, control_for
         ws = wb[spec.S_FORMFIELD]
         for row_no, get in SheetReader(ws, spec.COLUMNS[spec.S_FORMFIELD], errors, spec.S_FORMFIELD).rows():
             fkey = str(get("form_key") or "").strip()
@@ -636,6 +714,18 @@ def read_workbook(path: Path) -> tuple[Project, list[str], dict]:
             if form is None:
                 errors.append(f"[{spec.S_FORMFIELD}] 第{row_no}行: 表单key {fkey} 在 3_表单 中不存在")
                 continue
+            if name == "name":
+                # name 是系统内置字段（系统「名称」，varchar 10、isDefault=true），
+                # 不是业务字段：AI 生成/旧 Excel 常把它当 「奖项名称」自定义控件
+                # 写进 4_表单控件。线上表单不带 name 控件——这里剔掉控件，并给
+                # 该对象那个「奖项名称」业务字段（awardName…）补回控件（否则导入
+                # 后表单上填不了它）；业务字段编码本身还是 name（旧 Excel 未归一）
+                # 时 restore 什么都不补——出包会把该字段拉回系统口径。
+                _restore_name_control(form, proj.bo(form.bo_code), name,
+                                      str(get("label") or "").strip(), auto_notes)
+                continue
+            # 其余系统字段（createBy/createTime…）照旧收下：导入表单里的系统
+            # 字段要由 validate 报错拦下（VAL12 手册硬性约束），不在 reader 静默吞。
             form.fields.append(
                 FormField(
                     form_key=fkey,

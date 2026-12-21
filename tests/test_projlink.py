@@ -2855,7 +2855,7 @@ def _():
              "zip 注释是「合同对齐」不是「项目对齐」"])
 def _():
     pkg = build(sheets([
-        field("contract", "合同名称", "字符串", 长度=200, **{"字段编码": "name"}),
+        field("contract", "合同名称", "字符串", 长度=200, **{"字段编码": "contractName"}),
         field("contract", "合同编号", "字符串", 长度=64, 建索引="是",
               **{"字段编码": "code"}),
         field("contract", "合同金额", "数字", 精度=2, **{"字段编码": "amount"}),

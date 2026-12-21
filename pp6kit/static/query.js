@@ -551,6 +551,25 @@ Q.get("qSaveLlm").onclick = async () => {
 };
 
 
+/* 只保存全局指令：不动 Key / 模型 / 数据库——换一句口径不用把 Key 重测一遍。
+   没配 Key 的人也能先把口径填上（生成链路注入它，与是否有 Key 无关）。 */
+if (Q.get("qSaveInstr")) {
+  Q.get("qSaveInstr").onclick = async () => {
+    const btn = Q.get("qSaveInstr");
+    btn.disabled = true;
+    try {
+      await qApi("/api/nlq/save-config", {
+        instructions: Q.get("qInstr").value.trim(),
+      });
+      toast("全局指令已保存");
+    } catch (e) {
+      toast("保存失败：" + e.message);
+    } finally {
+      btn.disabled = false;
+    }
+  };
+}
+
 /* ---------------- 来源标识：一眼看出是规则还是 AI ---------------- */
 const ORIGIN = {
   rule:   { icon: "⚙", label: "规则生成", cls: "src-rule",

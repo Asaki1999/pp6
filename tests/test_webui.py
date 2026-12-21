@@ -2130,8 +2130,9 @@ def _():
     from pp6kit import objects, webui
 
     def bo(code: str, name: str) -> dict:
+        # 字段必须是业务字段（name 是系统内置字段，回传时会被剔除）
         return {"code": code, "name": name,
-                "fields": [{"code": "name", "name": "名称", "type": "varchar"}]}
+                "fields": [{"code": "title", "name": "标题", "type": "varchar"}]}
 
     # ① 批内编码重复：后者剔除，指名道姓
     out: dict = {}
@@ -3541,3 +3542,350 @@ def _():
     _seg = _html.unescape(form_xml[max(0, _i - 900):_i + 900])
     _m = _re.search(r'"field_type":"([^"]+)","name":"province"', _seg)
     assert _m and _m.group(1) in ("text", "textarea"), _m.group(0) if _m else "未找到 province 控件"
+
+
+@case("WEB95", "webui", "多表合并后的业务对象/表单切换查看：对象只看条/上一个下一个/表单按对象收窄 + 表单导航（--browser）", "P0",
+      ["用户 2026-12-20：「还有我导入多个 sheet 页的需求 生成的业务对象和表单 我怎么切换看呢？」",
+       "业务对象页签：显示全部时顶部 .obj-all-bar 给「共 N 个对象 · 只看 [对象名…]」快捷条（data-obj-only）；"
+       "只看单个时 .obj-only-bar 给 ‹ 上一个 / n / N / 下一个 ›（#objPrev/#objNext，首尾回绕）+ #objOnlyAll",
+       "表单预览：顶部 .form-nav（#formPrev/#formNext + n/N + 绑定对象）；「导出对象」每行加「表单」[data-obj-form] → "
+       "viewObjectForms 切到表单页签只列该对象的表单（.form-scope-bar + #formOnlyAll 显示全部表单）",
+       "浏览器实测用桩模型合并 3 对象 → 点快捷条只显示 1 张卡、点下一个切到第 2 个、点「表单」只剩 2 张且全是该对象的、再点显示全部回 6 张",
+       "浏览器实测默认跳过；tools/regress.py --browser 才跑"])
+def _():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    sd = root / "pp6kit" / "static"
+    app = (sd / "app.js").read_text(encoding="utf-8")
+    css = (sd / "style.css").read_text(encoding="utf-8")
+    # ---- ① 静态：结构与绑定 ----
+    assert "formOnlyBo: \"\"" in app and "state.formOnlyBo = \"\";" in app.split("function renderAll()", 1)[1][:6500], \
+        "formOnlyBo 状态或换文件兜底清理缺失"
+    ro = app.split("function renderObjects()", 1)[1].split("\n/* 字段行", 1)[0]
+    assert 'class="obj-all-bar"' in ro and 'data-obj-only="${esc(bo.code)}"' in ro, "业务对象页签没有「只看某个对象」快捷条"
+    assert 'id="objPrev"' in ro and 'id="objNext"' in ro and "objByIdx(" in ro, "只看单个对象时没有上一个/下一个"
+    assert "const objByIdx = (k) => objects[(k + objects.length) % objects.length];" in ro, "上一个/下一个没有回绕"
+    op = app.split("function renderObjectPick()", 1)[1].split("\nfunction ", 1)[0]
+    assert 'data-obj-form="${esc(bo.code)}"' in op and 'data-obj-view="${esc(bo.code)}"' in op, "对象区行没有「表单」「查看」两个入口"
+    vf = app.split("function viewObjectForms(code)", 1)[1].split("\nfunction ", 1)[0]
+    assert 'state.formOnlyBo = code || ""' in vf and 'showResultTab("forms")' in vf and "renderForms()" in vf
+    rf = app.split("function renderForms()", 1)[1].split("\nfunction controlHtml", 1)[0]
+    assert "list = list.filter(([f]) => (f.boCode || \"\") === state.formOnlyBo);" in rf, "renderForms 没有按 formOnlyBo 过滤"
+    assert 'class="form-nav"' in rf and 'id="formPrev"' in rf and 'id="formNext"' in rf
+    assert 'class="form-scope-bar"' in rf and 'id="formOnlyAll"' in rf
+    assert 'if (fa) fa.onclick = () => { state.formOnlyBo = ""; renderForms(); };' in rf
+    # ✱ 只有展示不改出包：X-Objects 仍来自 pickedObjects，formOnlyBo 不进请求头
+    bh = app.split("function buildHeaders(list)", 1)[1][:1200]
+    assert "formOnlyBo" not in bh and "objOnlyCode" not in bh
+    # ---- ② 样式层 v23：末尾、断点、字号、无旧主色 ----
+    mark = "v23 多表后的对象/表单切换（2026-12-20）"
+    assert mark in css, "v23 层不见了"
+    seg = css[css.rindex(mark):]
+    assert ".obj-all-bar" in seg and ".obj-chip" in seg and ".form-nav" in seg and ".form-scope-bar" in seg
+    assert "@media (max-width: 720px)" in seg and "@media (max-width: 1120px)" in seg
+    assert "#1677ff" not in seg, "v23 层出现了旧主色字面量"
+    sizes = set(__import__("re").findall(r"font-size:\s*([0-9.]+)px", seg))
+    assert sizes <= {"12", "14", "16", "20", "24"}, f"v23 层字号越界：{sizes}"
+
+    # ---- ③ 浏览器实测（--browser 才跑） ----
+    import shutil as _shutil
+    from pathlib import Path as _P
+    if not _P("/Applications/Google Chrome.app").exists() and not _shutil.which("chrome"):
+        skip("没装 Chrome")
+    if "--browser" not in __import__("sys").argv:
+        skip("浏览器实测默认跳过（tools/regress.py --browser 才跑）")
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception:  # noqa: BLE001
+        skip("没装 playwright")
+    import base64 as _b64
+    from pp6kit import ai_bo, ai_form, ai_list, webui
+
+    names = ["科技创新成果", "专利申请", "科技奖励"]
+    table_code = {"科技创新成果": ("科技创新成果", "tech_achievement"),
+                  "专利申请": ("专利申请", "patent_apply"),
+                  "科技奖励": ("科技奖励", "tech_award")}
+    items = []
+    for n in names:
+        nm, code = table_code[n]
+        bo, _ = ai_bo.build_bo({"name": nm, "code": code, "fields": [
+            {"code": "mingCheng", "name": "名称", "type": "varchar", "length": 200},
+            {"code": "zhuangTai", "name": "状态", "type": "varchar", "length": 50}]}, [])
+        form, _ = ai_form.build_form({"groups": [{"title": "基本信息", "fields": [f.code for f in bo.fields]}], "required": []},
+                                     bo, f"create_{bo.code}", name=f"新建{bo.name}")
+        lst, _ = ai_list.build_list({"columns": [f.code for f in bo.fields]}, bo)
+        items.append({"sheet": n, "bo": ai_bo.to_dict(bo), "form": ai_form.to_dict(form), "list": ai_list.to_dict(lst, bo)})
+    raw, _xname = webui.ai_apply_bo({"items": items}, None, [], None)
+
+    with sync_playwright() as p:
+        b = p.chromium.launch(channel="chrome")
+        pg = b.new_context(viewport={"width": 1440, "height": 900}).new_page()
+        pg.on("dialog", lambda d: d.accept())
+        pg.goto(server() + "/", wait_until="networkidle")
+        pg.evaluate("""async (b64) => {
+            const bin = atob(b64); const arr = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+            const f = new File([arr], "多表合并底稿.xlsx", {type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"});
+            await handleFile(f);
+        }""", _b64.b64encode(raw).decode())
+        pg.wait_for_selector("#modList input[data-mod]", timeout=60000)
+        pg.wait_for_timeout(500)
+
+        # 业务对象页签：显示全部 + 快捷条
+        pg.click('#tabs .tab[data-panel="objects"]')
+        pg.wait_for_timeout(250)
+        bar = pg.evaluate("() => document.querySelector('.panel[data-panel=\"objects\"] .obj-all-bar')?.textContent.replace(/\\s+/g,' ').trim() || ''")
+        assert "共 3 个对象" in bar, bar
+        assert pg.evaluate("() => document.querySelectorAll('.panel[data-panel=\"objects\"] .card').length") == 3
+
+        # 点「科技创新成果」→ 只显示 1 张卡，1 / 3
+        pg.click('.panel[data-panel="objects"] [data-obj-only="tech_achievement"]')
+        pg.wait_for_timeout(250)
+        only = pg.evaluate("() => document.querySelector('.panel[data-panel=\"objects\"] .obj-only-bar')?.textContent.replace(/\\s+/g,' ').trim() || ''")
+        assert "只看 科技创新成果" in only and "1 / 3" in only, only
+        assert pg.evaluate("() => document.querySelectorAll('.panel[data-panel=\"objects\"] .card').length") == 1
+
+        # 下一个 → 专利申请（2 / 3）；再下一个 → 科技奖励（3 / 3）
+        pg.click("#objNext"); pg.wait_for_timeout(200)
+        only2 = pg.evaluate("() => document.querySelector('.panel[data-panel=\"objects\"] .obj-only-bar').textContent.replace(/\\s+/g,' ').trim()")
+        assert "专利申请" in only2 and "2 / 3" in only2, only2
+        pg.click("#objNext"); pg.wait_for_timeout(200)
+        only3 = pg.evaluate("() => document.querySelector('.panel[data-panel=\"objects\"] .obj-only-bar').textContent.replace(/\\s+/g,' ').trim()")
+        assert "科技奖励" in only3 and "3 / 3" in only3, only3
+        pg.click("#objOnlyAll"); pg.wait_for_timeout(200)
+        assert pg.evaluate("() => document.querySelectorAll('.panel[data-panel=\"objects\"] .card').length") == 3
+
+        # 表单预览：全部 6 张 + 导航条 + 药丸点击跳转
+        pg.click('#tabs .tab[data-panel="forms"]'); pg.wait_for_timeout(250)
+        nav = pg.evaluate("() => document.querySelector('.panel[data-panel=\"forms\"] .form-nav')?.textContent.replace(/\\s+/g,' ').trim() || ''")
+        pills = pg.evaluate("() => [...document.querySelectorAll('.panel[data-panel=\"forms\"] .form-picker button')].map(b=>b.textContent.trim())")
+        assert len(pills) == 6 and "1 / 6" in nav, (pills, nav)
+        pg.click("#formNext"); pg.wait_for_timeout(200)
+        assert "2 / 6" in pg.evaluate("() => document.querySelector('.panel[data-panel=\"forms\"] .form-nav').textContent")
+        pg.click('.panel[data-panel="forms"] .form-picker button:has-text("科技奖励详情")'); pg.wait_for_timeout(200)
+        assert "6 / 6" in pg.evaluate("() => document.querySelector('.panel[data-panel=\"forms\"] .form-nav').textContent")
+
+        # 「表单」入口：导出模块对象区点专利的「表单」→ 只剩 2 张专利表单；显示全部回 6 张
+        pg.click('#tabs .tab[data-panel="mods"]'); pg.wait_for_timeout(200)
+        pg.click('#objPick [data-obj-form="patent_apply"]'); pg.wait_for_timeout(300)
+        scope = pg.evaluate("() => document.querySelector('.panel[data-panel=\"forms\"] .form-scope-bar')?.textContent.replace(/\\s+/g,' ').trim() || ''")
+        pills2 = pg.evaluate("() => [...document.querySelectorAll('.panel[data-panel=\"forms\"] .form-picker button')].map(b=>b.textContent.trim())")
+        assert "只看 专利申请 的表单" in scope and len(pills2) == 2 and all("专利" in x for x in pills2), (scope, pills2)
+        pg.click("#formOnlyAll"); pg.wait_for_timeout(200)
+        assert pg.evaluate("() => document.querySelectorAll('.panel[data-panel=\"forms\"] .form-picker button').length") == 6
+        b.close()
+
+
+@case("WEB96", "webui", "v24 多表切换 UI 重做：步进器统一 30px 方、范围条同语言、药丸对齐纸面、对象行呼吸位", "P1",
+      ["评审 2026-12-20 实测：对象页/表单页切换控件是两套语言（文字按钮 vs 箭头）、三条栏三种长相",
+       "v24 层在文件末尾：.nav-btn 30px 方形（压回 v15 的 min-width:52px）、.nav-count 等宽数字、范围条左 3px 主色标",
+       "表单页签药丸行 padding 28px 与纸面左缘对齐（原先 0，左缘比纸面少 28px）",
+       "导出对象行 padding-right 6 恢复「查看」贴边问题",
+       "浏览器实测：步进器 30×30、药丸左缘 == 纸面左缘、字号纪律满足"])
+def _():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    sd = root / "pp6kit" / "static"
+    css = (sd / "style.css").read_text(encoding="utf-8")
+    app = (sd / "app.js").read_text(encoding="utf-8")
+
+    # ① 静态：v24 层存在且在末尾、无旧主色、字号纪律
+    mark = "v24 多表切换 UI 重做（2026-12-20）"
+    assert mark in css, "v24 层不见了"
+    seg = css[css.rindex(mark):]
+    assert "#1677ff" not in seg, "v24 层出现了旧主色字面量"
+    sizes = set(__import__("re").findall(r"font-size:\s*([0-9.]+)px", seg))
+    assert sizes <= {"12", "14", "16", "20", "24"}, f"v24 层字号越界：{sizes}"
+    for tok in (".nav-btn", ".nav-count", ".obj-all-row", ".obj-only-row", ".form-scope-title"):
+        assert tok in seg, f"v24 层缺 {tok}"
+    assert "nav-btn" in app and 'id="formPrev"' in app and 'id="objPrev"' in app, "步进器结构没上"
+    assert "i-chev-l" in app and "i-chev-r" in app, "步进器没用左右箭头"
+
+    # ② 浏览器实测（--browser 才跑）
+    if not Path("/Applications/Google Chrome.app").exists():
+        skip("没装 Chrome")
+    import sys as _sys
+    if "--browser" not in _sys.argv:
+        skip("浏览器实测默认跳过（tools/regress.py --browser 才跑）")
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception:  # noqa: BLE001
+        skip("没装 playwright")
+    import base64 as _b64
+    from pp6kit import ai_bo, webui
+
+    names = ["科技创新成果", "专利申请"]
+    items = []
+    for n in names:
+        bo, _ = ai_bo.build_bo({"name": n, "code": "ob_" + str(len(items)),
+                                "fields": [{"code": "mingCheng", "name": "名称", "type": "varchar", "length": 200}]}, [])
+        items.append({"sheet": n, "bo": ai_bo.to_dict(bo)})
+    raw, _xname = webui.ai_apply_bo({"items": items}, None, [], None)
+
+    with sync_playwright() as p:
+        b = p.chromium.launch(channel="chrome")
+        pg = b.new_context(viewport={"width": 1440, "height": 900}).new_page()
+        pg.on("dialog", lambda d: d.accept())
+        pg.goto(server() + "/", wait_until="networkidle")
+        pg.evaluate("""async (b64) => {
+            const bin = atob(b64); const arr = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+            const f = new File([arr], "v24多表.xlsx", {type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"});
+            await handleFile(f);
+        }""", _b64.b64encode(raw).decode())
+        pg.wait_for_selector("#modList input[data-mod]", timeout=60000)
+        pg.wait_for_timeout(400)
+
+        # 业务对象页签：显示全部 → 只看一个 → 步进器 30×30 + 计数字号
+        pg.click('#tabs .tab[data-panel="objects"]'); pg.wait_for_timeout(250)
+        pg.click('.panel[data-panel="objects"] [data-obj-only]'); pg.wait_for_timeout(250)
+        box = pg.evaluate("""() => { const e=document.querySelector('#objPrev'); const r=e.getBoundingClientRect(); return [Math.round(r.width), Math.round(r.height)]; }""")
+        assert box == [30, 30], f"对象步进器不是 30×30：{box}"
+
+        # 表单页签：步进器 30×30、药丸左缘 == 纸面左缘
+        pg.click('#tabs .tab[data-panel="forms"]'); pg.wait_for_timeout(250)
+        box2 = pg.evaluate("""() => { const e=document.querySelector('#formNext'); const r=e.getBoundingClientRect(); return [Math.round(r.width), Math.round(r.height)]; }""")
+        assert box2 == [30, 30], f"表单步进器不是 30×30：{box2}"
+        left = pg.evaluate("""() => { const g=document.querySelector('.form-picker button'); const paper=document.querySelector('.paper'); const cs=getComputedStyle(paper); return [Math.round(g.getBoundingClientRect().left), Math.round(paper.getBoundingClientRect().left + parseFloat(cs.borderLeftWidth) + parseFloat(cs.paddingLeft))]; }""")
+        assert abs(left[0] - left[1]) <= 1, f"药丸左缘 {left[0]} 与纸面内容左缘 {left[1]} 不齐"
+
+        # 导出对象行「查看」不贴边
+        pg.click('#tabs .tab[data-panel="mods"]'); pg.wait_for_timeout(250)
+        pad = pg.evaluate("""() => { const r=document.querySelector('.objpick-row'); return getComputedStyle(r).paddingRight; }""")
+        assert pad == "6px", f"对象行 padding-right 不是 6px：{pad}"
+        b.close()
+
+
+@case("WEB97", "webui", "v25 校验告警按业务对象分组：260 条告警切成「对象组 + 全局组」，可折叠，行头带对象与字段/表单", "P1",
+      ["用户 2026-12-20：「你这个告警看起来谁知道是哪个业务对象的 哪个地方有问题」",
+       "根因：issues[].where 只给 form key（create_xxx）/ 字段编码（字段 standard.status），",
+       "      26 个对象 260 条平铺；而前端 state.data 里本来就有 objects[].fields 与 forms[].name 能翻译，只是没用",
+       "做法（只改展示层，判定逻辑 / 阈值 / 告警文案 / issues 结构一律不动）：",
+       "  「校验」页签按 boCode 分组（details.iv-group 原生折叠）：组头 = 对象名 + 对象编码 + 「N 错误 · M 警告」，",
+       "  含 error 的组与头两组默认展开，组内先 error 后 warn，boCode 为空 / 归不上对象的归「全局」组（流程告警）",
+       "  每条标题 = 类型标签 + 字段编码（中文字段名）/ 表单名（表单 key）；原 where / message 文本保留",
+       "  「全局」组不是业务对象，计数口径如实写「26 个业务对象 · 另有 1 组全局」",
+       "右栏 #railIssues：最多仍 4 条，行头 = 「对象名 · 字段/表单 名字」，带 data-rail-idx，点条目定位到校验页签同一条",
+       "node 探针真跑纯函数（issueParseWhere / issueGroupCode / issueItemTitle / issueGroups）+ 真渲染 renderIssues/renderCheckRail"])
+def _():
+    import re
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    sd = root / "pp6kit" / "static"
+    app = (sd / "app.js").read_text(encoding="utf-8")
+    css = (sd / "style.css").read_text(encoding="utf-8")
+
+    # ---- ① 静态：纯函数与 DOM 钩子都在；判定/网关口径原样不动 ----
+    for fn in ("function issueParseWhere(", "function issueGroupCode(", "function issueItemTitle(",
+               "function issueGroups(", "function issueRowHtml(", "function issueGroupHtml(",
+               "function gotoIssueItem(", "function renderIssues(", "function renderCheckRail("):
+        assert fn in app, f"app.js 缺 {fn}"
+    for tok in ('details class="iv-group', "data-iv-group=", "data-iv-idx=", "data-iv-form=",
+                'data-iv-all="open"', 'data-iv-all="close"', "data-rail-idx=", "data-rail-bo=",
+                "ri-scope", "iv-objtag"):
+        assert tok in app, f"app.js 缺 {tok}"
+    # 判据只有 errorsInScope() 一处（护栏 A）、7 页签映射表、gotoIssues 的 .issue.error 契约都不许动
+    assert "function errorsInScope(" in app and '"check-extra", "issues", "fields"' in app
+    assert "function gotoIssues(" in app and ".issue.error" in app
+    # 只读 issues：前端没有回写 where / message / level（改判定就不是展示层的事了）
+    assert not re.search(r"(issue\.where|issue\.message|issue\.level|i\.where|i\.message|i\.level)\s*=\s*[^=]", app), \
+        "前端回写了 issues 里的原文 / 级别"
+    # 分组必须保留原始 where / message 文本（信息只增不减）
+    assert 'esc(issue.message || "")' in app and "esc(whereText)" in app and 'i.where || "校验"' in app
+
+    # ---- ② 样式层 v25：文件末尾、自带断点、字号五档、无旧主色 ----
+    mark = "v25 校验告警按对象分组（2026-12-20）"
+    assert mark in css, "v25 层不见了"
+    seg = css[css.rindex(mark):]
+    assert "#1677ff" not in seg, "v25 层出现了旧主色字面量"
+    sizes = set(re.findall(r"font-size:\s*([0-9.]+)px", seg))
+    assert sizes <= {"12", "14", "16", "20", "24"}, f"v25 层字号越界：{sizes}"
+    for tok in (".iv-tools", "details.iv-group", ".iv-gh", ".iv-chev", ".iv-gname", ".iv-gcode",
+                ".iv-gcount", ".iv-kind", ".iv-name", ".iv-objtag", ".iv-jump", ".iv-msg",
+                ".ri-scope", ".ri-obj", ".ri-name", ".ri-msg"):
+        assert tok in seg, f"v25 层缺 {tok}"
+    assert "@media (max-width: 1120px)" in seg and "@media (max-width: 720px)" in seg
+    assert "@media (prefers-reduced-motion: reduce)" in seg
+    # 层序：v23 → v24 → v25，v25 必须是最后一个层标记（后写者胜）
+    marks = ["v23 多表后的对象/表单切换（2026-12-20）", "v24 多表切换 UI 重做（2026-12-20）", mark]
+    assert css.rindex(marks[0]) < css.rindex(marks[1]) < css.rindex(marks[2]), "层序被改了"
+    # 陷阱：WEB95/WEB96 的 seg 取到文件末尾，会把 v25 段一起读进去 → 这两段也必须仍然干净
+    for old in marks[:2]:
+        seg_old = css[css.rindex(old):]
+        assert "#1677ff" not in seg_old, f"{old[:3]} 段（含 v25）又出现了旧主色"
+        assert set(re.findall(r"font-size:\s*([0-9.]+)px", seg_old)) <= {"12", "14", "16", "20", "24"}, \
+            f"{old[:3]} 段（含 v25）字号越界"
+
+    # ---- ③ node 探针：真跑 app.js 的纯函数 + 真渲染两个面板 ----
+    node = shutil.which("node")
+    if not node:
+        skip("没装 node：v25 告警分组的前端探针跳过（静态断言仍生效）")
+    probe = Path(__file__).resolve().parent / "fe_issue_group_probe.js"
+    assert probe.is_file(), f"缺少前端探针 {probe}"
+    proc = subprocess.run([node, str(probe), str(sd / "app.js")],
+                          capture_output=True, text=True, timeout=180)
+    assert proc.returncode == 0, f"node 探针失败：\n{proc.stderr[-1200:]}"
+    lines = [ln for ln in proc.stdout.strip().splitlines() if ln.strip()]
+    assert lines, "node 探针没有输出"
+    out = json.loads(lines[-1])
+
+    # where 的四种既有形态都认得，认不出的落到 other（不猜、不编）
+    assert (out["kindField"], out["kindForm"], out["kindNode"], out["kindFlow"]) == \
+        ("field", "form", "workflow-node", "workflow"), out
+    assert out["kindOther"] == "other" and out["kindEmpty"] == "other", out
+    assert out["fieldParse"] == ["bo_1", "f0", "字段 bo_1.f0"], out["fieldParse"]
+
+    # 分组键：boCode 优先；空串 / 归不上对象 → 全局 ""；boCode 缺了能从 where 反查
+    assert out["codeByField"] == "bo_1" and out["codeByBoCodeOnly"] == "bo_2", out
+    assert out["codeEmptyBo"] == "", "boCode 为空的流程告警没进全局组"
+    assert out["codeUnknownBo"] == "", "归不上对象的 boCode 应该并进全局组（告警不能丢）"
+    assert out["codeFormFallback"] == "bo_1", "boCode 缺失时没从表单 key 反查所属对象"
+
+    # 人话标题：字段 = 编码 + 中文名；表单 = 表单名 + key；流程 = 流程名
+    assert out["titleField"][:3] == ["字段", "f0", "字段1_0"], out["titleField"]
+    assert out["titleField"][3:] == ["对象1", "bo_1"], out["titleField"]
+    assert out["titleForm"][:3] == ["表单", "新建对象1", "create_bo_1"], out["titleForm"]
+    assert out["titleForm"][4] == "create_bo_1", out["titleForm"]
+    assert out["titleFlow"][:3] == ["流程", "流程0", ""], out["titleFlow"]
+    assert out["titleFlow"][3] == "全局", out["titleFlow"]
+    assert out["titleOther"][:2] == ["校验", "业务对象 standard"], "认不出的 where 要原样保留"
+
+    # 260 条 → 26 个对象组 + 1 个全局组，一条不丢
+    assert out["groupCount"] == 27 and out["objectGroupCount"] == 26, (out["groupCount"], out["objectGroupCount"])
+    assert out["sumRows"] == 260, f"分组丢了告警：{out['sumRows']}"
+    assert out["sumErrors"] == 1 and out["sumWarns"] == 259, (out["sumErrors"], out["sumWarns"])
+    assert out["firstGroup"] == ["bo_0", "对象0", 0, 7], out["firstGroup"]
+    assert out["lastGroup"] == ["", "全局", 78], f"全局组不在最后 / 条数不对：{out['lastGroup']}"
+    # 默认展开：含 error 的组 + 头两组；组内先 error 后 warn
+    assert out["openFlags"] == [["bo_0", True], ["bo_1", True], ["bo_2", False], ["bo_3", True]], out["openFlags"]
+    assert out["errorGroupOpen"] is True, "含 error 的组没有默认展开"
+    assert out["errorFirstInGroup"] is True, "组内不是先 error 后 warn"
+
+    # renderIssues 真渲染：27 个 details、组件头/标题/原 where/原文案/全局组都在
+    assert out["issuesHtmlGroups"] == 27, out["issuesHtmlGroups"]
+    assert out["issuesHtmlHasGlobal"] is True, "全局组没渲染出来"
+    assert out["issuesHtmlHasObjectName"] is True, "组头没有对象名 + 编码"
+    assert out["issuesHtmlHasFieldTitle"] is True, "字段标题里没有中文字段名"
+    assert out["issuesHtmlHasFormTitle"] is True, "表单标题里没有表单名 / form key"
+    assert out["issuesHtmlHasWhere"] is True, "原 where 文本丢了"
+    assert out["issuesHtmlHasMessage"] is True, "原 message 文本丢了"
+    assert out["issuesHtmlHasCount"] is True, "没有「N 错误 · M 警告」计数"
+    assert out["issuesHtmlHasSkipWhereDup"] is True, "流程告警把同一串字重复显示了两遍"
+    assert out["issuesHtmlHasTools"] is True, "缺「全部展开 / 全部收起」"
+    assert out["issuesHtmlHasFormJump"] is True, "表单告警缺「去表单预览」入口"
+
+    # renderCheckRail：最多 4 条，行头带「对象名 · 字段/表单」，并能反查回 idx
+    assert out["railLimit4"] is True, f"右栏条数不是 4：{out['railRowCount']}"
+    assert out["railHasObject"] is True and out["railHasScope"] is True, "右栏行头没有业务对象名"
+    assert out["railHasKindField"] is True, "右栏行头没写清是字段（带字段中文名）"
+    assert out["railHasWhere"] is True, "右栏把原 where 丢了"
+
+    # gotoIssueItem：DOM 是 stub，至少要能跑通不抛
+    assert out["gotoIssueItem"] is True, out["gotoIssueItem"]
+    assert out["fnKinds"] == "function,function,function,function,function,function", out["fnKinds"]
+

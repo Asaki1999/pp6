@@ -3681,7 +3681,10 @@ def _bo_field_from_raw(raw: dict, bo_code: str) -> BoField:
     type_new = str(raw.get("type") or raw.get("type_new") or "varchar").strip() or "varchar"
     choices = raw.get("choices")
     if isinstance(choices, str):
-        choices = [c.strip() for c in re.split(r"[,，;；、/\n\r]+", choices) if c.strip()]
+        from .reader import _split_outside_brackets
+
+        # 与 reader 同一套分隔口径（括号/书名号里的顿号、逗号不切）
+        choices = _split_outside_brackets(choices, ",，;；、/\n\r")
     return BoField(
         bo_code=bo_code,
         code=str(raw.get("code") or "").strip(),

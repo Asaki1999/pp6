@@ -270,9 +270,10 @@ def generate(data: bytes, instruction: str, focus: str = "",
         f"【用户要求】\n{instruction}\n\n"
         "请输出完整 JSON。"
     )
+    wf_sys = ai_bo.with_instructions(SYSTEM)
     text, used = llm.chat_any(
         ai_bo._fast_cfg(cfg or {}),
-        [{"role": "system", "content": SYSTEM},
+        [{"role": "system", "content": wf_sys},
          {"role": "user", "content": user}],
         timeout=timeout, max_tokens=8000,
     )
@@ -282,7 +283,7 @@ def generate(data: bytes, instruction: str, focus: str = "",
         # 截断就再来一次，预算翻倍并明说
         text2, used = llm.chat_any(
             ai_bo._fast_cfg(cfg or {}),
-            [{"role": "system", "content": SYSTEM},
+            [{"role": "system", "content": wf_sys},
              {"role": "user", "content": user + "\n\n上次输出不是合法 JSON，请重新输出完整 JSON，"
                                                   "节点多时把 name 写短，不要省略任何字段。"}],
             timeout=timeout, max_tokens=16000,

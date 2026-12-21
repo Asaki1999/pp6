@@ -22,8 +22,21 @@ from .model import (
     TableColumn,
 )
 
-_SYSTEM_CODES = {"id", "tenantId", "ip", "deleted", "createBy", "createTime",
-                 "updateTime", "version", "updateBy"}
+# 系统内置字段编码（含 name「名称」）——与 builder.SYSTEM_FIELDS /
+# blueprint.SYSTEM_FIELD_CODES 同一口径。
+_SYSTEM_CODES = {"name", "id", "tenantId", "ip", "deleted", "createBy", "createTime",
+                 "updateTime", "version", "updateBy", "baselineVersion", "isDraft"}
+# 流程冗余字段（系统反写用，不是业务字段）
+_PROCESS_CODES = {"processDefId", "processInstanceId", "processNode",
+                  "processHandler", "processName", "processCode", "processState"}
+# 旧包里 name 被当成业务字段（如「专有技术名称」varchar 200 isDefault=false）：
+# 反解时把原来那份业务字段名收进 options 扩展，出包时 ensure_system_fields
+# 把 name 拉回系统口径（varchar 10）后据此给它换回一个业务编码（proprietaryTechName），
+# 原来的「专有技术名称」还在。若业务名 ≤10 字就落成 name 的显示名（系统允许
+# 显示名改中文，如「项目名称」），>10 字放 options 扩展（2_字段 的显示名列不加长）。
+_NAME_MARK = "_import_name"
+_DESC_MARK = "_import_desc"
+_DESC_LONG = 10
 _CONTAINER = {"grid", "grid_layout", "tabs", "card", "fieldset", "tablelayout", "label"}
 
 
@@ -125,14 +138,26 @@ def _parse_bo(root) -> Bo | None:
 
     for sn, attr in enumerate(_children(ent, "attribute"), start=1):
         code = attr.attrib.get("code", "")
-        if code in _SYSTEM_CODES:
+        # 系统内置字段：出包时 builder.ensure_system_fields 按系统口径补齐
+        # （varchar 10、isDefault 等），这里不再收入字段清单。
+        # 唯一要捞回的是 name 被当业务字段用的旧包（如「专有技术名称」
+        # varchar 200）：原样的 name 规格反解不出来，于是把原业务名/描述收进
+        # options 扩展，出包归一（builder.ensure_system_fields）时据此把
+        # 业务内容换回一个合规的业务编码（proprietaryTechName）；原代码本身
+        # 的编码不保留（用业务名重新推导）。
+        if code in _SYSTEM_CODES and code != "name":
             continue
-        opts = {}
+        attr_opts = {}
         if attr.attrib.get("options"):
             try:
-                opts = json.loads(attr.attrib["options"])
+                attr_opts = json.loads(attr.attrib["options"])
             except json.JSONDecodeError:
-                opts = {}
+                attr_opts = {}
+        _is_name_biz = (code == "name"
+                        and str(attr_opts.get("isDefault", "")).lower() != "true")
+        if code in _SYSTEM_CODES and not _is_name_biz:
+            continue
+        opts = dict(attr_opts)
         # 级联写在 options 里。这里把它提到 cascade_parent 单一来源，并从 opts 删掉：
         # 否则用户在 Excel 里清空「级联父字段」，opts 里的旧值还是会被原样带出去，
         # 级联就关不掉了。
@@ -198,6 +223,23 @@ def _parse_bo(root) -> Bo | None:
                 dict_name = meta.get("name", "")
                 dict_stru = meta.get("struType", "") or "1"
                 dict_items = list(dic_items_by_type.get(object_type, []))
+        # 自定义字典（BO_ATTR）的候选值：按字典块里的 sn 顺序回填 choices。
+        # 不回填的话反解出来的 Excel「选项值」列是空的 → 再出包字典块整个丢，
+        # 导入后选项列表空（本包 techType/belongUnit/processNode/processState
+        # 的字典块都在，反解出来却是空的）。
+        choices: list[str] = []
+        if type_new == "dic":
+            if dict_ref:
+                choices = [i["name"] for i in dict_items if i.get("name")]
+            elif object_type in dic_items_by_type:
+                items = sorted(dic_items_by_type[object_type], key=lambda d: d["sn"])
+                choices = [i["name"] for i in items if i.get("name")]
+        is_sys = code in _SYSTEM_CODES
+        # name 被当业务字段用的旧包：原业务中文名等进 options 扩展
+        if _is_name_biz:
+            opts[_NAME_MARK] = attr.attrib.get("name", code)
+            if attr.attrib.get("desc"):
+                opts[_DESC_MARK] = attr.attrib.get("desc", "")
         bo.fields.append(BoField(
             bo_code=bo.code,
             code=code,
@@ -214,14 +256,13 @@ def _parse_bo(root) -> Bo | None:
             desc=attr.attrib.get("desc", ""),
             field_name=attr.attrib.get("fieldName", ""),
             sn=int(attr.attrib.get("sn", sn)) if attr.attrib.get("sn", "").isdigit() else sn,
+            is_system=is_sys,
             cascade_parent=cascade_parent,
             dict_ref=dict_ref,
             dict_name=dict_name,
             dict_stru=dict_stru,
             dict_items=dict_items,
-            # 全局字典的候选值要落进 choices：Excel「选项值」列只认中文名，
-            # 不填的话确认版 Excel 里这一格是空的，下次出包字典就没值了
-            choices=[i["name"] for i in dict_items if i.get("name")] if dict_ref else [],
+            choices=choices,
             table_columns=table_columns,
         ))
 
@@ -377,8 +418,8 @@ def _parse_form(root, notes: list[str] | None = None
         name = f.attrib.get("name", "")
         if ftype in _CONTAINER or ftype == "hidden" or name.startswith("grid_"):
             continue
-        if name in ("id", "version", "pinyin"):
-            continue
+        if name in ("id", "version", "pinyin", "name"):
+            continue          # name 是系统内置字段，不是业务控件
         try:
             opts = json.loads(f.attrib.get("fieldOptions", "{}"))
         except json.JSONDecodeError:
@@ -548,6 +589,19 @@ def inspect_path(path: Path) -> tuple[Project, list[str]]:
             notes.append(
                 f"列表 {lst.key}: 列 {', '.join(dropped)} 对应系统内置字段或已删除字段，已省略"
             )
+        # title_field 也是物理列名（列表标题列）：能对上就转回字段编码，对不上置空
+        if lst.title_field:
+            lst.title_field = by_col.get(lst.title_field, "")
+    # 列表列里剔掉的旧 name_（系统内置字段没有编码）记回 options 扩展：
+    # 出包时 builder.ensure_system_fields 会把 name 拆成业务字段，列表列据此
+    # 换回新业务字段的物理列，不让这一列静默消失
+    for lst in proj.lists:
+        bo = proj.bo(lst.bo_code)
+        if bo is None:
+            continue
+        nm = bo.field_by_code("name")
+        if nm is not None and nm.options.get(_NAME_MARK) and "name_" not in lst.columns:
+            lst.options[_NAME_MARK] = True
     proj.module_id = next((b.module_id for b in proj.bos if b.module_id), "")
     proj.type_id = next((b.type_id for b in proj.bos if b.type_id), "")
     return proj, notes

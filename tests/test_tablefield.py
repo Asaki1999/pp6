@@ -319,7 +319,7 @@ def _():
 
     # 新建表单：控件表只写了 name，planExcel 应该自动补出来
     create_forms = _forms(_zip(_sheets(formfields=[
-        {"表单key": f"create_{BO}", "字段编码": "name",
+        {"表单key": f"create_{BO}", "字段编码": "mingCheng",
          "显示标签": "项目名称", "控件类型": "text"},
     ])))
     create_key = next(k for k in create_forms if f"create_{BO}" in k)
@@ -328,7 +328,7 @@ def _():
 
     # 条件专用表单：同样只写 name，不该被塞进表格控件
     cond_forms = _forms(_zip(_sheets(formkind="条件专用表单", formfields=[
-        {"表单key": f"create_{BO}", "字段编码": "name",
+        {"表单key": f"create_{BO}", "字段编码": "mingCheng",
          "显示标签": "项目名称", "控件类型": "text"},
     ])))
     # 只检查条件专用那张；自动补的详情表单本来就应该有全部字段

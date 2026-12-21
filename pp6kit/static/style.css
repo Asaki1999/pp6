@@ -8530,7 +8530,7 @@ body.v3 .panel[data-panel="objects"] .obj-only-bar {
 }
 body.v3 .panel[data-panel="objects"] .obj-only-bar b { font-weight: 600; }
 body.v3 .panel[data-panel="objects"] .obj-only-bar .chip { height: 18px; padding: 0 6px; font-size: 12px; }
-body.v3 .panel[data-panel="objects"] .obj-only-bar .btn { flex: none; height: 28px; font-size: 12px; }
+body.v3 .panel[data-panel="objects"] .obj-only-bar .btn:not(.nav-btn) { flex: none; height: 28px; font-size: 12px; }
 
 /* 只看一个对象时卡片只有一张，表格 6 列要撑满卡片宽：固定表格布局让列宽
    按下面比例分（字段名/备注给宽一点），单元格自然换行，不再「一列一个字」竖排。
@@ -8561,4 +8561,406 @@ body.v3 .panel[data-panel="objects"] .tbl-wrap td code {
   body.v3 .objpick-row .objpick-pick { min-width: 0; flex-wrap: nowrap; overflow: hidden; }
   body.v3 .objpick-row .objpick-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   body.v3 .panel[data-panel="objects"] .obj-only-bar { flex-direction: column; align-items: flex-start; gap: 6px; }
+}
+
+/* ==========================================================================
+   v23 多表后的对象/表单切换（2026-12-20）
+   ─────────────────────────────────────────────────────────────────────────
+   用户：「导入多个 sheet 页，生成的业务对象和表单我怎么切换看呢？」
+     · 26 个对象合并后：「业务对象」页签是一长串 26 张卡，「表单预览」的
+       .form-picker 是一排 52 个药丸，找不到某对象的表单 → 给「按对象看」入口
+     · 「业务对象」显示全部时顶部加 .obj-all-bar：共 N 个对象 + 只看 [对象名…]
+       快捷条（点一个直接进单对象查看）；只看单个时 .obj-only-bar 右侧加
+       「‹ 上一个  n / N  下一个 ›」(.obj-only-nav) 与「显示全部」并排
+     · 「表单预览」顶部加 .form-nav：「‹ 上一张  n / N  下一张 ›」+ 当前绑定对象；
+       只看某对象时再加 .form-scope-bar（左：只看 <对象> 的表单 · N 张，右：显示全部表单 #formOnlyAll）
+     · 「导出对象」每行「查看」旁再加「表单」（[data-obj-form] → viewObjectForms）
+   自带 @media 断点；只用语义变量与 12/14 字号，不写旧主色字面量。
+   ========================================================================== */
+
+body.v3 .panel[data-panel="objects"] .obj-all-bar,
+body.v3 .panel[data-panel="objects"] .obj-only-bar {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap;
+}
+body.v3 .panel[data-panel="objects"] .obj-all-bar {
+  margin: 0 0 10px; padding: 8px 12px;
+  border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 8px;
+  background: var(--surface-2, #f7f8fa);
+  font-size: 14px; color: var(--text);
+}
+body.v3 .panel[data-panel="objects"] .obj-all-bar b { font-weight: 600; }
+body.v3 .panel[data-panel="objects"] .obj-all-nav,
+body.v3 .panel[data-panel="objects"] .obj-only-nav {
+  display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap;
+}
+body.v3 .panel[data-panel="objects"] .obj-chip {
+  display: inline-flex; align-items: center; gap: 4px;
+  height: 26px; padding: 0 8px;
+  border: 1px solid var(--border); border-radius: 999px;
+  background: var(--surface); color: var(--text-2);
+  font-size: 12px; cursor: pointer;
+  transition: border-color var(--v13-dur) var(--v13-ease), background var(--v13-dur) var(--v13-ease);
+}
+body.v3 .panel[data-panel="objects"] .obj-chip:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+body.v3 .panel[data-panel="objects"] .obj-chip:focus-visible { outline: 2px solid var(--v13-ring, var(--accent)); outline-offset: 1px; }
+body.v3 .panel[data-panel="objects"] .obj-chip .muted { font-size: 12px; }
+body.v3 .panel[data-panel="objects"] .obj-only-nav .btn:not(.nav-btn) { height: 28px; font-size: 12px; }
+body.v3 .panel[data-panel="objects"] .obj-only-nav .sub { font-size: 12px; color: var(--muted); }
+
+/* 表单预览：顶部导航条 + 只看某对象的范围条 */
+body.v3 .panel[data-panel="forms"] .form-nav,
+body.v3 .panel[data-panel="forms"] .form-scope-bar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 12px 16px 0;
+  font-size: 14px; color: var(--text);
+}
+body.v3 .panel[data-panel="forms"] .form-nav .btn:not(.nav-btn),
+body.v3 .panel[data-panel="forms"] .form-scope-bar .btn:not(.nav-btn) { height: 28px; font-size: 12px; }
+body.v3 .panel[data-panel="forms"] .form-nav .sub,
+body.v3 .panel[data-panel="forms"] .form-nav .sub.muted { font-size: 12px; color: var(--muted); }
+body.v3 .panel[data-panel="forms"] .form-scope-bar {
+  justify-content: space-between;
+  margin: 12px 16px 0; padding: 8px 12px;
+  border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 8px;
+  background: var(--surface-2, #f7f8fa);
+}
+body.v3 .panel[data-panel="forms"] .form-scope-bar b { font-weight: 600; }
+body.v3 .panel[data-panel="forms"] .form-picker { padding-top: 10px; }
+
+@media (max-width: 1120px) {
+  body.v3 .panel[data-panel="forms"] .form-nav { padding-top: 10px; }
+}
+@media (max-width: 720px) {
+  body.v3 .panel[data-panel="objects"] .obj-all-bar,
+  body.v3 .panel[data-panel="objects"] .obj-only-bar { flex-direction: column; align-items: flex-start; }
+  body.v3 .panel[data-panel="forms"] .form-nav,
+  body.v3 .panel[data-panel="forms"] .form-scope-bar { flex-wrap: wrap; gap: 6px; }
+  body.v3 .panel[data-panel="forms"] .form-scope-bar { align-items: flex-start; }
+}
+
+/* ==========================================================================
+   v24 多表切换 UI 重做（2026-12-20）
+   ─────────────────────────────────────────────────────────────────────────
+   评审结论（截图实测 · 1440 宽 · 4 对象 12 表单）：功能对，但这一层 UI 不合格 ——
+     · 两套语言：对象页用「‹ 上一个 / 下一个 ›」文字按钮，表单页用「‹ 上一张」，
+       全站没有任何左右箭头 → 改成一致的「‹ 1 / 4 ›」步进器（.nav-btn + .nav-count）
+     · 三条栏三种长相：.obj-all-bar / .obj-only-bar / .form-scope-bar 各画各的 →
+       统一 40px 条、1px 边 + 左 3px 主色标、白底圆角 10、头部带 16px 图标
+     · .obj-chip 26px 高 / 12px 字 + 淡边 → 普通 chip，不像能点 → 提到 30px、
+       13px 字、实线边，hover 主色
+     · 导出对象行被 v22 的 `gap:0; padding-right:4` 压到「查看」贴右边框 2px →
+       行内恢复 2px 呼吸位
+     · 表单页签药丸行没有左右内边距，左缘 241 与纸面 269 不齐 → 对齐纸面 28px 栅格
+   只追加；作用域 body.v3；自带断点；字号只用 12/14/16；不出现旧主色字面量。
+   ========================================================================== */
+
+/* ---------- 通用步进器 ---------- */
+/* .btn.sm 在 v15 层被钉了 min-width:52px（那是给文字按钮的），箭头按钮必须压回 30 方 */
+body.v3 .nav-btn,
+body.v3 .btn.sm.nav-btn,
+body.v3 .btn.sm.nav-btn:hover,
+body.v3 .btn.sm.nav-btn:disabled {
+  width: 30px; min-width: 30px; height: 30px; padding: 0; margin: 0; border-radius: 8px;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  color: var(--text-2);
+  box-shadow: none;
+  transition: background var(--v13-dur) var(--v13-ease),
+              border-color var(--v13-dur) var(--v13-ease),
+              color var(--v13-dur) var(--v13-ease);
+}
+body.v3 .nav-btn .i,
+body.v3 .btn.sm.nav-btn .i { width: 16px; height: 16px; stroke-width: 2; }
+body.v3 .nav-btn:hover:not(:disabled),
+body.v3 .btn.sm.nav-btn:hover:not(:disabled) {
+  background: var(--accent-soft); border-color: var(--accent); color: var(--accent-2);
+}
+body.v3 .nav-btn:active:not(:disabled) { transform: translateY(1px); }
+body.v3 .nav-btn:disabled,
+body.v3 .btn.sm.nav-btn:disabled {
+  background: var(--surface-2); border-color: var(--border); color: var(--faint);
+  cursor: not-allowed; opacity: 1;
+}
+body.v3 .nav-count {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 62px; height: 30px; padding: 0 6px;
+  font-size: 14px; font-weight: 600; color: var(--text);
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+body.v3 .nav-count i { font-style: normal; font-weight: 400; color: var(--faint); margin: 0 1px; }
+
+/* ---------- 对象页签：显示全部 条 ---------- */
+body.v3 .panel[data-panel="objects"] .obj-all-bar {
+  margin: 0 0 10px; padding: 8px 12px;
+  border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 10px;
+  background: var(--surface);
+}
+body.v3 .panel[data-panel="objects"] .obj-all-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  width: 100%;
+}
+body.v3 .panel[data-panel="objects"] .obj-all-title {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 14px; font-weight: 500; color: var(--text); white-space: nowrap;
+}
+body.v3 .panel[data-panel="objects"] .obj-all-title .i {
+  width: 16px; height: 16px; color: var(--accent); stroke-width: 1.8;
+}
+body.v3 .panel[data-panel="objects"] .obj-all-title b { font-weight: 600; }
+body.v3 .panel[data-panel="objects"] .obj-all-nav {
+  display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap;
+}
+body.v3 .panel[data-panel="objects"] .obj-all-nav .sub { font-size: 12px; color: var(--muted); }
+body.v3 .panel[data-panel="objects"] .obj-chip {
+  display: inline-flex; align-items: center; gap: 5px;
+  height: 30px; padding: 0 10px;
+  border: 1px solid var(--border-strong); border-radius: 8px;
+  background: var(--surface); color: var(--text); font-size: 14px;
+}
+body.v3 .panel[data-panel="objects"] .obj-chip .muted { font-size: 12px; color: var(--muted); font-weight: 400; }
+body.v3 .panel[data-panel="objects"] .obj-chip:hover {
+  border-color: var(--accent); background: var(--accent-soft); color: var(--accent-2);
+}
+body.v3 .panel[data-panel="objects"] .obj-chip:hover .muted { color: var(--accent-2); }
+
+/* ---------- 对象页签：只看单个 条 ---------- */
+body.v3 .panel[data-panel="objects"] .obj-only-bar {
+  margin: 0 0 10px; padding: 8px 12px;
+  border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 10px;
+  background: var(--surface);
+}
+body.v3 .panel[data-panel="objects"] .obj-only-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  width: 100%;
+}
+body.v3 .panel[data-panel="objects"] .obj-only-title {
+  display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0;
+  font-size: 14px; color: var(--text);
+}
+body.v3 .panel[data-panel="objects"] .obj-only-title .i {
+  width: 16px; height: 16px; color: var(--accent); stroke-width: 1.8;
+}
+body.v3 .panel[data-panel="objects"] .obj-only-title b { font-weight: 600; }
+body.v3 .panel[data-panel="objects"] .obj-only-title .chip {
+  height: 20px; padding: 0 6px; font-size: 12px; display: inline-flex; align-items: center;
+}
+body.v3 .panel[data-panel="objects"] .obj-only-count { font-size: 12px; color: var(--muted); }
+body.v3 .panel[data-panel="objects"] .obj-only-nav {
+  display: inline-flex; align-items: center; gap: 4px; flex: none;
+}
+body.v3 .panel[data-panel="objects"] .obj-only-nav .btn.ghost.sm {
+  height: 30px; padding: 0 10px; font-size: 12px; font-weight: 500; margin-left: 4px;
+}
+
+/* ---------- 表单预览：范围条 ---------- */
+body.v3 .panel[data-panel="forms"] .form-scope-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  margin: 12px 16px 0; padding: 8px 12px;
+  border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 10px;
+  background: var(--surface);
+  font-size: 14px; color: var(--text);
+}
+body.v3 .panel[data-panel="forms"] .form-scope-title {
+  display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0;
+}
+body.v3 .panel[data-panel="forms"] .form-scope-title .i {
+  width: 16px; height: 16px; color: var(--accent); stroke-width: 1.8;
+}
+body.v3 .panel[data-panel="forms"] .form-scope-title b { font-weight: 600; }
+body.v3 .panel[data-panel="forms"] .form-scope-count { font-size: 12px; color: var(--muted); }
+body.v3 .panel[data-panel="forms"] .form-scope-bar .btn.ghost.sm {
+  height: 30px; padding: 0 10px; font-size: 12px; font-weight: 500; flex: none;
+}
+
+/* ---------- 表单预览：导航行 ---------- */
+body.v3 .panel[data-panel="forms"] .form-nav {
+  display: flex; align-items: center; gap: 4px; flex-wrap: wrap;
+  padding: 12px 16px 0;
+  font-size: 14px; color: var(--text);
+}
+body.v3 .panel[data-panel="forms"] .form-nav .sub,
+body.v3 .panel[data-panel="forms"] .form-nav .sub.muted { font-size: 12px; color: var(--muted); }
+body.v3 .panel[data-panel="forms"] .form-nav > .sub { margin-left: 6px; }
+
+/* ---------- 表单预览：药丸行与纸面对齐 ---------- */
+body.v3 .panel[data-panel="forms"] .form-picker { padding: 12px 28px 0; gap: 8px; }
+body.v3 .panel[data-panel="forms"] .form-picker button {
+  height: 32px; padding: 0 14px; border-radius: 8px;
+  border: 1px solid var(--border-strong); background: var(--surface); color: var(--text-2);
+  font-size: 14px;
+}
+body.v3 .panel[data-panel="forms"] .form-picker button:hover {
+  border-color: var(--accent); color: var(--accent-2); background: var(--accent-soft);
+}
+body.v3 .panel[data-panel="forms"] .form-picker button.active {
+  border-color: var(--accent); background: var(--accent-soft); color: var(--accent-2); font-weight: 600;
+}
+
+/* ---------- 导出模块：对象行「表单 / 查看」呼吸位（v22 把行挤到贴边） ---------- */
+body.v3 .objpick-row { padding-right: 6px; }
+body.v3 .objpick-row .objpick-view { padding: 0 8px; height: 24px; line-height: 24px; }
+
+@media (max-width: 1120px) {
+  body.v3 .panel[data-panel="forms"] .form-picker { padding: 10px 16px 0; }
+}
+@media (max-width: 720px) {
+  body.v3 .panel[data-panel="objects"] .obj-all-row,
+  body.v3 .panel[data-panel="objects"] .obj-only-row { flex-direction: column; align-items: flex-start; }
+  body.v3 .panel[data-panel="objects"] .obj-only-nav { width: 100%; }
+  body.v3 .panel[data-panel="objects"] .obj-only-nav .btn.ghost.sm { margin-left: auto; }
+  body.v3 .panel[data-panel="forms"] .form-picker { padding: 10px 16px 0; }
+  body.v3 .panel[data-panel="forms"] .form-scope-bar { align-items: flex-start; }
+}
+@media (prefers-reduced-motion: reduce) {
+  body.v3 .nav-btn, body.v3 .obj-chip { transition: none; }
+}
+
+/* ==========================================================================
+   v25 校验告警按对象分组（2026-12-20）
+   ─────────────────────────────────────────────────────────────────────────
+   用户：「你这个告警看起来谁知道是哪个业务对象的 哪个地方有问题」
+     · 26 个对象 260 条告警平铺成一长条；where 只给表单 key（create_xxx）/
+       字段编码（字段 standard.status），看不出这条属于哪个对象、哪个地方
+     · 「校验」页签改成按业务对象分组：details.iv-group（原生折叠），组头 =
+       对象名 + 对象编码 + 「N 错误 · M 警告」；含 error 的组与头两组默认展开
+     · 组内每条一行人话标题（iv-kind + iv-name）：字段 → 编码（中文名），
+       表单 → 表单名（表单 key）；原 where / message 文本原样保留在下面两行
+     · 右栏 #railIssues 行头加「对象名 · 字段/表单 名字」，点条目直接定位到
+       校验页签里的同一条（展开所属组 + 滚进视野 + 闪一下）
+   只追加；作用域 body.v3；自带断点；字号只用 12/14/16/20/24；
+   语义色只用蓝（accent）/ 红（danger）/ 琥珀（warn），颜色一律走变量。
+   ========================================================================== */
+
+/* ---------- 校验页签：顶部说明 + 全部展开 / 收起 ---------- */
+body.v3 .panel[data-panel="issues"] .iv-tools {
+  display: flex; align-items: center; gap: 6px 12px; flex-wrap: wrap;
+  padding: 4px 20px 12px;
+  border-bottom: 1px solid var(--border);
+}
+body.v3 .panel[data-panel="issues"] .iv-tools .sub { font-size: 12px; color: var(--muted); }
+body.v3 .panel[data-panel="issues"] .iv-tools .linkbtn { font-size: 12px; }
+
+/* ---------- 校验页签：按业务对象分的组 ---------- */
+body.v3 .panel[data-panel="issues"] .iv-groups { padding: 0; }
+body.v3 .panel[data-panel="issues"] details.iv-group {
+  border-bottom: 1px solid var(--border);
+  background: none;
+}
+body.v3 .panel[data-panel="issues"] details.iv-group:last-child { border-bottom: 0; }
+body.v3 .panel[data-panel="issues"] details.iv-group > summary.iv-gh {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 12px 20px;
+  list-style: none; cursor: pointer;
+  font-size: 14px; color: var(--text);
+  transition: background var(--v13-dur, .14s) var(--v13-ease, ease);
+}
+body.v3 .panel[data-panel="issues"] details.iv-group > summary.iv-gh::-webkit-details-marker { display: none; }
+body.v3 .panel[data-panel="issues"] details.iv-group > summary.iv-gh:hover { background: var(--surface-2); }
+body.v3 .panel[data-panel="issues"] details.iv-group > summary.iv-gh:focus-visible {
+  outline: 2px solid var(--v13-ring, var(--accent)); outline-offset: -2px;
+}
+body.v3 .panel[data-panel="issues"] .iv-chev {
+  width: 16px; height: 16px; flex: none; color: var(--muted);
+  transition: transform var(--v13-dur, .14s) var(--v13-ease, ease),
+              color var(--v13-dur, .14s) var(--v13-ease, ease);
+}
+body.v3 .panel[data-panel="issues"] details.iv-group[open] > summary.iv-gh .iv-chev { transform: rotate(90deg); }
+body.v3 .panel[data-panel="issues"] details.iv-group.has-error > summary.iv-gh .iv-chev { color: var(--danger); }
+body.v3 .panel[data-panel="issues"] details.iv-group.has-error > summary.iv-gh .iv-gname { color: var(--danger); }
+body.v3 .panel[data-panel="issues"] .iv-gname { font-size: 14px; font-weight: 600; color: var(--text); }
+body.v3 .panel[data-panel="issues"] .iv-gcode {
+  font-family: var(--mono); font-size: 12px; color: var(--muted);
+  padding: 1px 6px; border-radius: 4px; background: var(--surface-3);
+}
+body.v3 .panel[data-panel="issues"] .iv-gnote { font-size: 12px; color: var(--muted); }
+body.v3 .panel[data-panel="issues"] .iv-gcount {
+  font-size: 12px; color: var(--muted); white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+body.v3 .panel[data-panel="issues"] .iv-gcount .iv-n { font-weight: 600; color: var(--text-2); }
+body.v3 .panel[data-panel="issues"] .iv-gcount .iv-n.err { color: var(--danger); }
+body.v3 .panel[data-panel="issues"] .iv-gcount .iv-n.wrn { color: var(--warn); }
+body.v3 .panel[data-panel="issues"] .iv-gcount i { font-style: normal; color: var(--faint); }
+body.v3 .panel[data-panel="issues"] .iv-groups .iv-list { border-top: 1px solid var(--border); background: var(--surface-2); }
+
+/* ---------- 组内一条告警：人话标题 + 原 where + 原文 message ---------- */
+body.v3 .panel[data-panel="issues"] .iv-list .issue {
+  display: flex; align-items: flex-start; gap: 10px;
+  padding: 10px 20px 10px 34px;
+  border-bottom: 1px solid var(--border);
+  background: none;
+  font-size: 14px;
+}
+body.v3 .panel[data-panel="issues"] .iv-list .issue:last-child { border-bottom: 0; }
+body.v3 .panel[data-panel="issues"] .iv-main { flex: 1 1 auto; min-width: 0; }
+body.v3 .panel[data-panel="issues"] .iv-title {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  font-size: 14px; line-height: 1.5;
+}
+body.v3 .panel[data-panel="issues"] .iv-kind {
+  display: inline-flex; align-items: center; height: 20px; padding: 0 6px;
+  border-radius: 4px; background: var(--surface-3); color: var(--text-2);
+  font-size: 12px; font-weight: 500; flex: none;
+}
+body.v3 .panel[data-panel="issues"] .iv-name {
+  font-size: 14px; font-weight: 600; color: var(--text);
+  word-break: break-word;
+}
+body.v3 .panel[data-panel="issues"] .iv-objtag {
+  font-size: 12px; color: var(--muted);
+  padding: 0 6px; border-radius: 4px; border: 1px solid var(--border);
+  white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis;
+}
+body.v3 .panel[data-panel="issues"] .iv-jump { font-size: 12px; margin-left: auto; flex: none; }
+body.v3 .panel[data-panel="issues"] .iv-main .where {
+  display: block; margin-top: 2px;
+  font-family: var(--mono); font-size: 12px; color: var(--muted);
+  word-break: break-all;
+}
+body.v3 .panel[data-panel="issues"] .iv-msg {
+  margin-top: 4px; font-size: 14px; line-height: 1.6; color: var(--text-2);
+  word-break: break-word;
+}
+
+/* ---------- 右栏校验卡：行头带「业务对象 · 字段/表单」 ---------- */
+body.v3 #railIssues .ri-body { display: block; min-width: 0; flex: 1 1 auto; }
+/* 行头一行（超长省略，全文在按钮 title 里）：右栏只有 4 条，挤成 142px 高会把
+   下载按钮顶出首屏 —— 行长必须和改之前同量级（行高 ≈ 90px）。 */
+body.v3 #railIssues .ri-scope {
+  display: block; font-size: 12px; line-height: 1.5; color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+body.v3 #railIssues .ri-obj { font-weight: 600; color: var(--accent-2); }
+body.v3 #railIssues .ri-scope i { font-style: normal; color: var(--faint); }
+body.v3 #railIssues .ri-name { font-weight: 600; color: var(--text); }
+body.v3 #railIssues .ri-msg {
+  margin-top: 2px;
+  font-size: 12px; line-height: 1.5; color: var(--text-2);
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden; word-break: break-word;
+}
+/* where 里是对象编码 / 表单 key 这种长 token：单行省略，不打断 token 也不顶出右缘 */
+body.v3 #railIssues .where {
+  display: block;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
+@media (max-width: 1120px) {
+  body.v3 .panel[data-panel="issues"] .iv-tools { padding: 4px 14px 10px; }
+  body.v3 .panel[data-panel="issues"] details.iv-group > summary.iv-gh { padding: 10px 14px; }
+  body.v3 .panel[data-panel="issues"] .iv-list .issue { padding: 10px 14px 10px 24px; }
+}
+@media (max-width: 720px) {
+  body.v3 .panel[data-panel="issues"] .iv-tools { flex-direction: column; align-items: flex-start; gap: 6px; }
+  body.v3 .panel[data-panel="issues"] details.iv-group > summary.iv-gh { align-items: flex-start; gap: 6px; }
+  body.v3 .panel[data-panel="issues"] .iv-gcount { white-space: normal; }
+  body.v3 .panel[data-panel="issues"] .iv-list .issue { padding: 10px 12px; gap: 8px; }
+  body.v3 .panel[data-panel="issues"] .iv-jump { margin-left: 0; }
+  body.v3 .panel[data-panel="issues"] .iv-objtag { max-width: 100%; }
+  body.v3 #railIssues .ri-scope { font-size: 12px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  body.v3 .panel[data-panel="issues"] .iv-chev,
+  body.v3 .panel[data-panel="issues"] details.iv-group > summary.iv-gh { transition: none; }
 }

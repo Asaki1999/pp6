@@ -28,7 +28,7 @@ from .model import (
     HideRule,
 )
 from .nlq import llm
-from .ai_bo import _extract_json, _fast_cfg
+from .ai_bo import _extract_json, _fast_cfg, with_instructions
 
 SYSTEM = """你是 PowerProject V6 的实施顾问，负责设计数据录入表单。
 
@@ -70,7 +70,8 @@ JSON 结构：
 
 硬性规则：
 1. 每个字段编码必须来自给定的字段清单，**不能编造**
-2. 每个字段**只能出现一次**，且必须全部用上
+2. 每个字段**只能出现一次**，且必须全部用上（系统内置字段不在字段清单里：
+   name 是系统「名称」字段，由系统自带，分组里不要写 name）
 3. 分组标题 2~6 个字，不要起「其他」「杂项」这种
 4. 组内字段顺序按填写习惯排（先填什么后填什么）
 5. 必填只能有依据地给：字段清单标「必填」的**必须**进 required；
@@ -80,10 +81,22 @@ JSON 结构：
 """
 
 
+def _is_system_field(f) -> bool:
+    """系统内置字段：出包时自动补齐、系统自带控件，不进 AI 表单布局。
+
+    name 是系统「名称」字段（builder.SYSTEM_FIELDS 第一项），无论 is_system
+    有没有被标上（Excel 往返不落这个标记），一律按系统字段处理——表单上不该
+    有 name 的业务控件（用户 2026-12-20 明确要求）。
+    """
+    return bool(getattr(f, "is_system", False)) or f.code == "name"
+
+
 def _norm_groups(spec: dict, bo: Bo) -> tuple[list[dict], list[str]]:
     """把 AI 的分组规整到对象字段上。对不上的剔除，重复的只留第一次。"""
     notices: list[str] = []
-    by_code = {f.code: f for f in bo.fields}
+    # 系统内置字段（name/id/createBy…）不进表单控件：由系统自带，AI 表单分组里
+    # 引用了它按「不存在」跳过；补漏也只补业务字段。
+    by_code = {f.code: f for f in bo.fields if not _is_system_field(f)}
     seen: set[str] = set()
     groups: list[dict] = []
 
@@ -103,7 +116,7 @@ def _norm_groups(spec: dict, bo: Bo) -> tuple[list[dict], list[str]]:
             groups.append({"title": title, "codes": codes})
 
     # AI 漏掉的字段补到最后一组，不能丢——丢了等于数据录不进去
-    missing = [f.code for f in bo.fields if f.code not in seen]
+    missing = [f.code for f in by_code.values() if f.code not in seen]
     if missing:
         if groups:
             groups[-1]["codes"].extend(missing)
@@ -117,7 +130,7 @@ def build_form(spec: dict, bo: Bo, form_key: str, kind: str = FORM_CREATE,
                name: str = "", layout: int = 2) -> tuple[Form, list[str]]:
     """把 AI 的布局 JSON 落成 Form 模型。"""
     groups, notices = _norm_groups(spec, bo)
-    by_code = {f.code: f for f in bo.fields}
+    by_code = {f.code: f for f in bo.fields if not _is_system_field(f)}
 
     required = {str(x).strip() for x in (spec.get("required") or [])}
     full_row = {str(x).strip() for x in (spec.get("fullRow") or [])}
@@ -271,6 +284,8 @@ def _compact_fields(bo: Bo) -> list[dict]:
     """
     out: list[dict] = []
     for f in bo.fields:
+        if _is_system_field(f):
+            continue                # 系统内置字段不归 AI 排布局，也不进控件
         item = {"code": f.code, "name": f.name,
                 "type": fieldtypes.labels().get(f.type_new, f.type_new)}
         # 必填/只读状态必须传给模型：bo 字段的 required 来自源表「（必填）」标注，
@@ -298,8 +313,9 @@ def generate(bo: Bo, cfg: dict, form_name: str = "", timeout: int = 90) -> dict:
         "字段": _compact_fields(bo),
     }
     t0 = time.time()
+    sys_prompt = with_instructions(SYSTEM)
     msgs = [
-        {"role": "system", "content": SYSTEM},
+        {"role": "system", "content": sys_prompt},
         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
     ]
     # 表格布局的 JSON 很小（分组 + 字段名清单），但推理型模型会先消耗一大段思考 token，
@@ -310,7 +326,7 @@ def generate(bo: Bo, cfg: dict, form_name: str = "", timeout: int = 90) -> dict:
         spec = _extract_json(text)
     except json.JSONDecodeError as exc:
         retry_msgs = [
-            {"role": "system", "content": SYSTEM + "\n\n只输出 JSON，字段名照抄，不要任何多余内容。"},
+            {"role": "system", "content": with_instructions(SYSTEM + "\n\n只输出 JSON，字段名照抄，不要任何多余内容。")},
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
         ]
         try:

@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 
 from . import fieldtypes
-from .ai_bo import _extract_json, _fast_cfg
+from .ai_bo import _extract_json, _fast_cfg, with_instructions
 from .model import Bo, ListDef
 from .nlq import llm
 
@@ -229,7 +229,7 @@ def generate(bo: Bo, cfg: dict, timeout: int = 90) -> dict:
     payload = {"对象名称": bo.name, "对象编码": bo.code, "字段": _compact(bo)}
     t0 = time.time()
     text, used = llm.chat_any(_fast_cfg(cfg), [
-        {"role": "system", "content": SYSTEM},
+        {"role": "system", "content": with_instructions(SYSTEM)},
         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
     ], timeout=timeout, max_tokens=800)
 

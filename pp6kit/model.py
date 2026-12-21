@@ -1398,6 +1398,9 @@ class ListDef:
     # 留空 = 不开详情联动。出处：用户给的会议列表导出包（config-sync-20261113002727），
     # 「会议名称」列的 cascade_configuration 指向 meeting_details 详情表单。
     detail_field: str = ""
+    # 反解/出包内部标记（不进 XML）：inspect 时列表里剔掉的旧 name_ 列记下来，
+    # builder.ensure_system_fields 把 name 拆出业务字段后据此把列换回新物理列。
+    options: dict = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------- 数据集

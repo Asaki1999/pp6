@@ -39,7 +39,10 @@ SYSTEM = """你在帮用户**修改**一个已经设计好的业务对象。
    i18n / dic / object / userGroupCate / table / autoNumber / formula
 
    ▸ 新增字段的 code 规范（与系统原生对象 project/task/contract 一致）：
-   - 「名称」→ name；「编号」→ code；「描述」→ description/notes
+   - **`name` 是系统内置字段（系统「名称」，varchar 10），不是自定义字段，不要用**：
+     「XX名称」用业务词（奖项名称→awardName、项目名称→projectName）；单纯叫「名称」的
+     由系统自带 name 承担
+   - 「编号」→ code；「描述」→ description/notes
    - 「关联某对象」→ 对象Id，多个用 对象Ids（所属项目→projectId、处理人→handlerIds）
    - 「是否XX」→ isXxx（是否里程碑→isMilestone）
    - 日期 → xxxDate；金额 → xxxAmount；20 字符以内，不含下划线
@@ -52,7 +55,7 @@ SYSTEM = """你在帮用户**修改**一个已经设计好的业务对象。
    没提到的字段，isMultiple 原样照抄
 7. 删字段：从 fields 里去掉，同时从 form.fields 和 list.columns 里也去掉
 8. 改类型：如果改成 dic 但原来没有候选值，在 choices 里给几个合理的默认值
-9. 用户说"精简/合并"时，优先删掉重复含义的，不要动系统字段（id/创建人/创建时间等）
+9. 用户说"精简/合并"时，优先删掉重复含义的，不要动系统字段（id/name/创建人/创建时间等）
 10. **每个字段都必须带上 values 字段**（非选项字段给空数组 []），不要省略
 11. **改对象编码**：用户说「编码改成 xxx / 换个编码 / 不要叫这个」时，改 bo.code，
     并保持 name 不变。编码只能是小写字母+数字+下划线、字母开头
@@ -187,7 +190,7 @@ def refine(payload: dict, cfg: dict, timeout: int = 150,
     _n_fields = len((current.get("bo") or {}).get("fields") or [])
     _budget = max(8000, min(32000, 4000 + _n_fields * 240))
     _msgs = [
-        {"role": "system", "content": SYSTEM},
+        {"role": "system", "content": ai_bo.with_instructions(SYSTEM)},
         {"role": "user", "content": user},
     ]
     text, used = llm.chat_any(ai_bo._fast_cfg(cfg), _msgs,
@@ -410,8 +413,11 @@ def _regroup(form_spec: dict, bo) -> list[dict]:
     """把扁平的表单字段按 group 重新聚合成分组，供 build_form 用。"""
     order: list[str] = []
     bucket: dict[str, list[str]] = {}
-    by_label = {f.name: f.code for f in bo.fields}
-    by_code = {f.code: f.code for f in bo.fields}
+    # 系统内置字段（name/id/version…）不进表单分组：微调也只是重排业务字段
+    from .ai_form import _is_system_field
+    biz = [f for f in bo.fields if not _is_system_field(f)]
+    by_label = {f.name: f.code for f in biz}
+    by_code = {f.code: f.code for f in biz}
 
     for f in form_spec.get("fields") or []:
         key = str(f.get("name") or f.get("label") or "").strip()
@@ -426,7 +432,7 @@ def _regroup(form_spec: dict, bo) -> list[dict]:
             bucket[group].append(code)
 
     if not order:      # 模型没给表单字段，就按对象字段一次性给
-        return [{"title": "基本信息", "fields": [f.code for f in bo.fields]}]
+        return [{"title": "基本信息", "fields": [f.code for f in biz]}]
     return [{"title": t, "fields": bucket[t]} for t in order]
 
 

@@ -29,9 +29,20 @@ def _src_fields() -> list[dict]:
 
     snap = projlink.snapshot_from_zip(_zip_bytes(), "package_upload",
                                       projlink.TargetObject(code="project"))
+    # name 是系统内置字段：克隆时不当业务字段（出包时 builder 自动补齐系统 name）。
+    # 但源包里 name 如果是「被当业务字段用」的旧包（如项目对象的名称字段
+    # varchar 200 isDefault=false），反解后它会留在快照里、克隆产物里改名成
+    # 具名业务字段（proprietaryTechName 之类）——基准也要把它算上，否则
+    # 「字段数 = 源对象字段数」会少 1。
+    from pp6kit import ai_bo
+    from pp6kit.inspect import _NAME_MARK
+    def _keep(f) -> bool:
+        if f.code not in ai_bo.SYSTEM_CODES:
+            return True
+        return bool(getattr(f, "options", {}).get(_NAME_MARK))
     return [{"code": f.code, "name": f.name, "type": f.type_new,
              "fieldName": f.field_name, "objectType": f.object_type,
-             "length": f.length} for f in snap.fields]
+             "length": f.length} for f in snap.fields if _keep(f)]
 
 
 @case("CLONE01", "clone", "克隆预检：zip → 对象清单（名称/字段数/流程标记/建议编码）", "P0",
@@ -82,6 +93,11 @@ def clone_fields_copied_verbatim():
             # 否则指向原对象的私有候选值（导入后是空下拉）。这里断言「换成了新前缀」。
             assert a["objectType"].startswith("projchange2"), a
             a = dict(a, objectType=b["objectType"])
+        if b["code"] == "name":
+            # 源包把 name 当业务字段用（项目名称 varchar 200）：克隆产物必须把它
+            # 换成具名业务编码（projectName），其余逐键相等（sn/长度/类型不变）
+            assert a["code"] == "projectName", a
+            a = dict(a, code=b["code"], fieldName=b["fieldName"])
         assert a == b, f"字段被改动了：{a} != {b}"
 
     # 返回结构与 /api/ai/bo 同构（前端只认一套）

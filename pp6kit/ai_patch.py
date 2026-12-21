@@ -146,7 +146,7 @@ def free_fields(data: bytes, cfg: dict, filename: str = "", sheet: str = "",
             f"===== 表格内容 =====\n{text}")
 
     raw, _ = llm.chat_any(ai_bo._fast_cfg(cfg), [
-        {"role": "system", "content": FREE_SYSTEM},
+        {"role": "system", "content": ai_bo.with_instructions(FREE_SYSTEM)},
         {"role": "user", "content": user},
     ], timeout=timeout, max_tokens=4000)
     try:
@@ -219,7 +219,7 @@ def adjust(payload: dict, cfg: dict, timeout: int = 120) -> dict:
                       ensure_ascii=False, indent=1)
     if len(body) > 12000:
         body = body[:12000] + "\n…（草稿太长，已截断）"
-    msgs = [{"role": "system", "content": ADJUST_SYSTEM}, *history,
+    msgs = [{"role": "system", "content": ai_bo.with_instructions(ADJUST_SYSTEM)}, *history,
             {"role": "user", "content": body}]
     raw, _ = llm.chat_any(ai_bo._fast_cfg(cfg), msgs, timeout=timeout, max_tokens=4000)
     try:

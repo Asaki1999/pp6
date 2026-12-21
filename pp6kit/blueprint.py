@@ -71,6 +71,12 @@ PROCESS_FIELD_CODES = {"processDefId", "processInstanceId", "processNode",
                        "processHandler", "processName", "processCode",
                        "processState"}
 
+# 系统内置字段编码（与 builder.SYSTEM_FIELDS 同一口径，含 name「名称」varchar 10）。
+# 它们由系统自带、出包时自动补齐，不是业务字段，表单上也不该有它们的控件。
+SYSTEM_FIELD_CODES = {"name", "id", "tenantId", "ip", "createBy", "createTime",
+                      "updateBy", "updateTime", "deleted", "version",
+                      "baselineVersion", "isDraft"}
+
 _NAME_TEMPLATE = {
     FORM_CREATE: "新建{obj}",
     FORM_DETAIL: "{obj}详情",
@@ -143,6 +149,11 @@ def fields_from_bo(bo: Bo, kind: str, form_key: str = "") -> list[FormField]:
     out: list[FormField] = []
     for f in sorted(bo.fields, key=lambda x: (0 if x.is_link else 1, x.sn)):
         if f.code in PROCESS_FIELD_CODES:
+            continue
+        # 系统内置字段（name/id/tenantId/createBy…）是系统自带字段，表单上
+        # 不该有它们的业务控件（用户 2026-12-20：name 是内置字段，不许当自定义
+        # 字段用）。is_system 没标上的（Excel 往返不落这个标记）按编码兜底。
+        if f.is_system or f.code in SYSTEM_FIELD_CODES:
             continue
         out.append(
             FormField(
@@ -259,7 +270,10 @@ def _make(bo: Bo, kind: str, src: Form | None, group_src: Form | None = None) ->
     elif src is not None and src.fields:
         # 用户手填了控件就用他的；但「标准全套」空壳（src.fields 为空）不能
         # 落到这里——那是要按 kind 现推的（新建→linkdata、详情→selectObject）。
-        form.fields = [replace(f, form_key=key) for f in src.fields]
+        # 系统内置字段（name/id/version…）的控件不是业务控件，一律剔掉
+        # （用户 2026-12-20：name 是内置字段，不许当自定义字段/表单控件用）。
+        form.fields = [replace(f, form_key=key) for f in src.fields
+                       if f.name not in SYSTEM_FIELD_CODES]
     else:
         # 必须传真实 kind：以前写死 FORM_DETAIL，导致新建表单里的关联对象
         # 也按详情口径出成 selectObject，值来源/联动整条链都没接上
