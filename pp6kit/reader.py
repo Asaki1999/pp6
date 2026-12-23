@@ -687,8 +687,9 @@ def read_workbook(path: Path) -> tuple[Project, list[str], dict]:
                     bo_code=_resolve_bo_code(proj, str(get("bo_code") or "").strip(), "表单", auto_notes),
                     form_type=str(get("form_type") or "form").strip(),
                     layout=1 if layout_raw in ("一行一列", "1") else 2,
-                    layout_style=("flat" if str(get("layout_style") or "").strip()
-                                  in ("拖拽布局V1.0", "拖拽布局", "flat", "drag") else "grouped"),
+                    # 默认不带分组（2026-12-22 用户要求）；只有显式写「字段分组」才分组
+                    layout_style=("grouped" if str(get("layout_style") or "").strip()
+                                  in ("字段分组", "分组", "grouped") else "flat"),
                     type_id=str(get("type_id") or "").strip(),
                     status=str(get("status") or "deploy").strip(),
                     # 面板宽度读进来只用于回写 Excel / 预览显示；

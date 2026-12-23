@@ -3273,7 +3273,7 @@ def _apply_ai_item(proj, item: dict, ctx: "_ApplyCtx"):
             kind=FORM_CREATE,
             form_type="form",
             layout=int(form_data.get("layout") or 2),
-            layout_style=("flat" if form_data.get("layoutStyle") == "flat" else "grouped"),
+            layout_style=("grouped" if form_data.get("layoutStyle") == "grouped" else "flat"),
         )
         # 用户在预览里删过字段时，表单里可能还引用着它——剔除掉，
         # 否则会生成「控件 xxx 在对象字段中不存在」的坏表单

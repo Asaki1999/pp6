@@ -333,6 +333,16 @@ def _parse_form(root, notes: list[str] | None = None
             all_spans.extend([24] * len(opts.get("columns") or []))
     layout = 1 if all_spans and all(s >= 24 for s in all_spans) else 2
 
+    # 反解时按包里的实际结构还原布局样式，别把带分组的包压平：
+    #   · 多个 card/fieldset，或唯一容器带标题 → grouped（字段分组）
+    #   · 只有一个容器且没有标题 → flat（拖拽布局 V1.0）
+    _boxes = [f for f in fields_el
+              if f.attrib.get("fieldType") in ("card", "fieldset")]
+    layout_style = "grouped" if (
+        len(_boxes) > 1
+        or any((b.attrib.get("label") or "").strip() for b in _boxes)
+    ) else "flat"
+
     # 控件所在的分区（card / fieldset 的标题）
     def _group_of(fid: str) -> str:
         pid = parents.get(fid)
@@ -406,6 +416,7 @@ def _parse_form(root, notes: list[str] | None = None
         bo_code=(bo_el.attrib.get("boCode", "") if bo_el is not None else ""),
         form_type=fdef.attrib.get("formType", "form"),
         layout=layout,
+        layout_style=layout_style,
         type_id=fdef.attrib.get("typeId", ""),
         status=fdef.attrib.get("status", "deploy"),
         width=int(ext.get("width", 90) or 90),

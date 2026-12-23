@@ -269,7 +269,7 @@ def _():
     assert "JForm" in x
 
 
-@case("FRM15", "form", "分区字段生成卡片容器", "P1",
+@case("FRM15", "form", "分区字段生成卡片容器（需显式选「字段分组」）", "P1",
       ["同名的归到一个卡片", "详情页分组"])
 def _():
     x = form_only([
@@ -277,11 +277,34 @@ def _():
          "显示标签": "名称", "控件类型": "text", "分区": "基本信息"},
         {"表单key": "create_contract", "字段编码": "jinE",
          "显示标签": "金额", "控件类型": "number", "分区": "金额信息"},
-    ])
+    ], form={"表单key": "create_contract", "表单名称": "新建合同",
+             "对象编码": "contract", "表单类型": "新建表单",
+             "布局样式": "字段分组"})
     labels = [attrs(t).get("label") for t in all_tags(x, "formField")
               if attrs(t).get("fieldType") == "fieldset"]
     assert "基本信息" in labels, labels
     assert "金额信息" in labels, labels
+
+
+@case("FRM15B", "form", "默认不带分组：不写布局样式时整张表单只有一个无标题容器", "P0",
+      ["默认 flat（2026-12-22 用户要求）", "分区列被忽略", "控件顺序不变"])
+def _():
+    x = form_only([
+        {"表单key": "create_contract", "字段编码": "mingCheng",
+         "显示标签": "名称", "控件类型": "text", "分区": "基本信息"},
+        {"表单key": "create_contract", "字段编码": "jinE",
+         "显示标签": "金额", "控件类型": "number", "分区": "金额信息"},
+    ])
+    boxes = [t for t in all_tags(x, "formField")
+             if attrs(t).get("fieldType") in ("fieldset", "card")]
+    assert len(boxes) == 1, boxes
+    assert not attrs(boxes[0]).get("label"), "默认不该带分区标题"
+    grids = [t for t in all_tags(x, "formField")
+             if attrs(t).get("fieldType") == "grid_layout"]
+    assert len(grids) == 1, grids
+    kids = [attrs(t) for t in all_tags(x, "formField")
+            if attrs(t).get("parentId") == attrs(grids[0]).get("id")]
+    assert [k["name"] for k in kids] == ["mingCheng", "jinE"], kids
 
 
 @case("FRM16", "form", "一行两列时布局列数为 2", "P1",

@@ -1528,7 +1528,7 @@ def build(project: Project, snippets: dict, out_dir: Path | None = None,
             form_type="form",
             # 详情表单跟随该对象第一张表单的布局样式（新建是拖拽，详情也拖拽）
             layout_style=(next((x.layout_style for x in project.forms
-                                if x.bo_code == bo.code), "grouped")),
+                                if x.bo_code == bo.code), "flat")),
         )
         for x in sorted(bo.fields, key=lambda x: x.sn):
             if x.is_system or x.code in PROCESS_FIELD_CODES:

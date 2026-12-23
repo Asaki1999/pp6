@@ -1340,9 +1340,10 @@ class Form:
     form_type: str = "form"
     layout: int = 2          # 1=一行一列, 2=一行两列
     # 表单布局样式：
-    #   grouped = 字段分组（当前默认，每个分区一个 fieldset + 内部 grid_layout）
-    #   flat    = 拖拽布局 V1.0（整张表单一个根 grid_layout，不套 fieldset 分组）
-    layout_style: str = "grouped"
+    #   flat    = 拖拽布局 V1.0（**默认**，整张表单一个根 grid_layout，不套分组）
+    #   grouped = 字段分组（每个分区一个 fieldset/card + 内部 grid_layout）
+    # 2026-12-22 用户要求：生成的包默认不带分组，要分组才显式选「字段分组」。
+    layout_style: str = "flat"
     type_id: str = ""
     status: str = "deploy"
     kind: str = FORM_CREATE
