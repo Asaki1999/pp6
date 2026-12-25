@@ -5,8 +5,8 @@ import copy
 import json
 from datetime import datetime, timedelta, timezone
 
-from .ids import new_id
-from .model import Bo, DataSet, ListDef, camel_to_snake, slug
+from .ids import new_id, short_id
+from .model import (Bo, DataSet, LIST_READER_NOTICES, ListDef, camel_to_snake, slug)
 from .xmlw import DECL_STANDALONE, el, json_attr, wrap
 
 # 值来源的过滤/返回列推导只信 links 一处（rule_id 必须与表单 link_condition 同源）
@@ -36,6 +36,11 @@ _SAME_CONTROL_TYPES = {"linkdata", "selectObject", "dropSelector",
 # 骨架里的按钮文案来自繁体界面的样例（關閉），生成包统一成简体——
 # 不然同一张列表上「下一步」和「關閉」两种字形并存。
 _LABEL_SIMPLE = {"關閉": "关闭"}
+
+# 「流程实例」在列表里的物理列名（BO 侧 processInstanceId 字段的落库列）。
+# 隐藏列的 name 与 flowDetail 级联的 processInstanceIdField 都固定用这一个值，
+# 与用户 2026-12-24 给的样本逐字一致。
+_PROCESS_INSTANCE_COLUMN = "process_instance_id_"
 
 
 def _col_type(field) -> str:
@@ -221,6 +226,164 @@ def _form_cascade(detail_form_key: str, source_field: str) -> dict:
     }
 
 
+def _flow_cascade() -> dict:
+    """「点这一列 → 打开系统自带的流程详情弹窗」的级联配置（type=flowDetail）。
+
+    键集**逐键照抄**用户 2026-12-24 给的样本
+    ``data_template/001-domestic_product_application_list.xml``（唯一权威形态）：
+
+      · ``formKey`` / ``templateId`` / ``url`` / ``bind_template_key`` 全为 null
+        —— 流程详情用的是**系统弹窗**，本档**不引用**详情表单。
+        注意口径边界：详情表单仍由 builder 的全局规则（2026-11-15：每个有表单的
+        对象都补一张 `{bo}_details`）照常生成、包里照样有这一条 XML，只是流程
+        详情档的级联**不去引用它**——不是「不生成那张表单」；
+      · ``openType`` 是 ``dialog``（表单详情档是 fullscreen，别混）；
+      · ``processInstanceIdField`` 固定指向列表末尾那列隐藏的「流程实例」；
+      · ``id`` 用 7 位小写短 id（样本里就是 ``"0f9gx8d"`` 这种），不是雪花 id；
+      · ``casadeFields`` 是空数组（流程详情弹窗自己按行取流程实例，不靠主键传参）。
+
+    与 ``_form_cascade`` 是两条互斥的路：form 档的产物一个字节都不动。
+    """
+    return {
+        "bind_template_key": None,
+        "formKey": None,
+        "requiredMsg": "",
+        "dataType": "edit",
+        "boKey": "id",
+        "zoom": True,
+        "bpmnType": None,
+        "inheritanceFormSetting": True,
+        "templateId": None,
+        "type": "flowDetail",
+        "params": [],
+        "url": None,
+        "required": False,
+        "openType": "dialog",
+        "bind_bpmn_key": None,
+        "id": short_id(),
+        "casadeFields": [],
+        "close": "topRight",
+        "processInstanceIdField": _PROCESS_INSTANCE_COLUMN,
+        "bpmnValue": None,
+    }
+
+
+def _hidden_process_column(bo: Bo) -> dict:
+    """列表末尾那列隐藏的「流程实例」（前端拿它取流程实例 id，界面上不显示）。
+
+    键集逐键照抄样本（``fieldType`` / ``field_type`` 都是 ``hidden``）：
+    **不加 displayName**、**same 保持 "N"**——这列不是下拉列，不走接口合并。
+    ``objName`` / ``objLabel`` 用本对象的物理表名 / 对象名。
+    """
+    return {
+        "field_options": {},
+        "fieldOptions": {},
+        "columnsBackGround": {
+            "allBackgroundColor": "",
+            "allFontColor": "",
+            "fliter_conditon_config": [],
+            "formFieldSource": "template",
+        },
+        "noRightStyle": "",
+        "dataType": "varchar",
+        "sortable": False,
+        "label": "流程实例",
+        "objName": bo.tbl_name,
+        "align": "left",
+        "same": "N",
+        "origLabel": "流程实例",
+        "rights": [{"type": "all"}],
+        "customSlot": "",
+        "name": _PROCESS_INSTANCE_COLUMN,
+        "combinationType": "field",
+        "colorCard": {
+            "colorFrom": "current",
+            "datasetKey": "",
+            "defaultBackgroundColor": "#dddddd",
+            "colorField": "",
+        },
+        "fieldColor": "default",
+        "field_type": "hidden",
+        "fieldType": "hidden",
+        "objLabel": bo.name,
+        "display_visible": True,
+    }
+
+
+def _process_instance_field(bo: Bo):
+    """对象上的「流程实例」字段（BO 侧流程冗余字段，物理列 process_instance_id_）。
+
+    两种认法：字段编码 ``processInstanceId``（builder.PLAIN_PROCESS_FIELDS /
+    ensure_process_fields 补的那一个），或物理列名对得上——反解来的包两者都可能。
+    """
+    for f in bo.fields:
+        if f.code == "processInstanceId" or f.resolved_field_name() == _PROCESS_INSTANCE_COLUMN:
+            return f
+    return None
+
+
+def _apply_flow_detail(bo: Bo, listdef: ListDef, columns: list[dict], col_snip: dict,
+                       control_form=None, targets=None, value_keys=None
+                       ) -> tuple[list[dict], list[str], bool]:
+    """流程详情档的列改造：给级联列注入 flowDetail + 末尾追加隐藏的「流程实例」。
+
+    与表单详情档（``render_list`` 里那段 ``detail_form_key`` 分支）**完全互斥**：
+    这里不依赖 ``detail_form_key``，也不引用任何详情表单。
+
+    返回 ``(新的 columns, notices, 是否真正注入了列级 flowDetail)``。
+    三种情况不产生级联（隐藏列也一并**不生成**，返回 ``False``）：
+      · 没填「级联详情字段」——reader 已经记过 notice，这里再兜一层；
+      · 填的字段在对象里不存在；
+      · 级联列选成了「流程实例」本身（隐藏列点不开弹窗，不能出半吊子配置）。
+    调用方只能在这个 bool 为 True 时才按「流程详情档已生效」清理视图级配置。
+    """
+    notices: list[str] = []
+    if not listdef.detail_field:
+        notices.append(
+            f"列表 {listdef.key}: 选了流程详情但没填级联详情字段，已按不开级联处理")
+        return columns, notices, False
+    f = bo.field_by_code(listdef.detail_field)
+    if f is None:
+        notices.append(
+            f"列表 {listdef.key}: 级联详情字段 {listdef.detail_field} 不存在，已忽略")
+        return columns, notices, False
+
+    col_name = f.resolved_field_name()
+    if col_name == _PROCESS_INSTANCE_COLUMN:
+        # 级联列选成了「流程实例」本身：这一列会被强制隐藏，点不开流程详情。
+        # 不猜另一个字段来顶替，也不单独塞隐藏列——整档不生效，只把话说出来。
+        notices.append(
+            f"列表 {listdef.key}: 级联详情字段选的是「流程实例」本身，"
+            f"这一列会被强制隐藏（点不开流程详情），请换一个字段做级联列；本次不生成级联")
+        return columns, notices, False
+    hit = next((c for c in columns if c.get("name") == col_name), None)
+    if hit is None:
+        # 与表单详情档同口径：级联必须有一列可点，选了但不在显示字段里就补到最前面。
+        hit = _mk_col(f, bo, col_snip, control_form, targets, value_keys=value_keys)
+        columns.insert(0, hit)
+        notices.append(
+            f"列表 {listdef.key}: 级联详情字段 {listdef.detail_field} "
+            f"不在显示字段里，已自动加到第一列")
+    hit["cascade_configuration"] = _flow_cascade()
+    # 样本里那条能点的列同样带这两个键（只写 cascade_configuration 的话，
+    # 部分前端版本不会把单元格渲染成可点击的链接）。
+    hit["enabledCascade"] = True
+    hit["triggerEvent"] = "font"
+    notices.append(f"列表 {listdef.key}: 点击「{f.name}」列将打开系统流程详情弹窗")
+
+    # 隐藏的「流程实例」列：**固定在最后一列**。用户自己把「流程实例」勾进显示
+    # 字段时，那一列被这里整体替换掉（只保留一列、且强制 hidden），不会出两列。
+    if _process_instance_field(bo) is None:
+        notices.append(
+            f"列表 {listdef.key}: 对象 {bo.code} 没有「流程实例」字段（processInstanceId），"
+            f"隐藏列未生成；级联里的 processInstanceIdField 仍指向 process_instance_id_，"
+            f"配置可能悬空——请确认目标表里存在 process_instance_id_ 列，否则点击无反应")
+        return columns, notices, True
+    hidden = _hidden_process_column(bo)
+    rest = [c for c in columns if c.get("name") != hidden["name"]]
+    return rest + [hidden], notices, True
+
+
 def _mk_col(f, bo: Bo, snip_col: dict, control_form=None, targets=None,
             used_display: set | None = None, value_keys=None) -> dict:
     """一个字段 → 一列 displayColumns（下拉类带 field_options + displayName）。"""
@@ -276,6 +439,13 @@ def _build_columns(bo: Bo, listdef: ListDef, snip_col: dict,
     return out, notices
 
 
+def _is_hidden_col(col) -> bool:
+    """这一列在列表里是不是隐藏列（``fieldType`` / ``field_type`` == hidden）。"""
+    if not isinstance(col, dict):
+        return False
+    return any(str(col.get(k) or "") == "hidden" for k in ("fieldType", "field_type"))
+
+
 def _patch_menus(menus: list, bo: Bo, display_columns: list, form_keys: set[str],
                  import_form_key: str) -> list:
     """把「更多」下拉里的项目专属配置按本对象重写。
@@ -315,8 +485,12 @@ def _patch_menus(menus: list, bo: Bo, display_columns: list, form_keys: set[str]
             ec = dict(menu.get("exportColumns") or {})
             ec["select_field"] = ec.get("select_field") or "N"
             ec["export_type"] = ec.get("export_type") or "page"
-            # 导出列 = 当前列表的显示列，样例的 12 个项目字段全部作废
-            ec["fields"] = copy.deepcopy(display_columns)
+            # 导出列 = 当前列表的显示列，样例的 12 个项目字段全部作废。
+            # 隐藏列（流程详情档末尾那列「流程实例」）不进导出列：勾上就是
+            # Excel 里多一列 36 位 id。表单详情档本来没有 hidden 列，
+            # 这条过滤对它不产生任何字节变化。
+            ec["fields"] = [c for c in copy.deepcopy(display_columns)
+                            if not _is_hidden_col(c)]
             menu["exportColumns"] = ec
 
         if isinstance(menu.get("label"), str):
@@ -388,7 +562,7 @@ def render_list(listdef: ListDef, bo: Bo, form_key: str, snip: dict, tenant: str
                 form_keys: set[str] | None = None,
                 import_form_key: str = "",
                 control_form=None, targets=None,
-                value_keys=None) -> tuple[str, list[str]]:
+                value_keys=None, warn_sink: list[str] | None = None) -> tuple[str, list[str]]:
     notices: list[str] = []
     # 库里有同 key 的列表模板 → 沿用原 id（导入按更新处理）
     tpl_id = listdef.exist_key or new_id()
@@ -446,6 +620,36 @@ def render_list(listdef: ListDef, bo: Bo, form_key: str, snip: dict, tenant: str
                                           targets, value_keys)
     notices.extend(col_notices)
     toolbar_form_key = form_key
+
+    # 读表阶段攒在这张列表上的提示（级联类型认不出 / 流程详情没填级联字段）：
+    # 它们原本只进 proj.auto_notes（/api/parse 可见），出包报告里看不到——用户会
+    # 静默拿到一个没有级联的包。这里补进 notices，builder 收进 res.notices → 报告
+    # 「提示」段；同时经 warn_sink 收进 res.warnings → X-Scope-Notices / 预检。
+    # options 是内部标记（不进 XML），老工作簿没有这一项 → 产物不变。
+    for line in (getattr(listdef, "options", None) or {}).get(LIST_READER_NOTICES) or []:
+        if line not in notices:
+            notices.append(line)
+        if warn_sink is not None and line not in warn_sink:
+            warn_sink.append(line)
+
+    # ---- 流程详情档（2026-12-24）：点列打开系统自带的流程详情弹窗 -------------
+    # 与表单详情档完全互斥：不依赖 detail_form_key、不引用详情表单、视图级
+    # cascade_configuration 也不改写成 type=form（下面循环里两处都跳过）。
+    flow_detail = str(getattr(listdef, "detail_type", "") or "").strip() == "flow"
+    flow_applied = False
+    if flow_detail:
+        columns, flow_notices, flow_applied = _apply_flow_detail(
+            bo, listdef, columns, col_snip, control_form, targets, value_keys)
+        notices.extend(flow_notices)
+        # 只把「降级 / 没生成 / 自动补列」这类用户必须知道的异常提示交 warn_sink；
+        # 「点击某列将打开…」是正常生效回执，留在完整报告即可，不刷出包提示区。
+        if warn_sink is not None:
+            for n in flow_notices:
+                if "列将打开系统流程详情弹窗" not in n and n not in warn_sink:
+                    warn_sink.append(n)
+    # 只有列级 flowDetail 真的注入成功，才算「流程详情档已生效」；否则按未生效清理
+    # 非 form 的视图级死链（骨架 board 指向 /project/projectLayout/），不半清半留。
+    flow_cascade_on = flow_detail and flow_applied
 
     for view in listdef.views:
         src = snip["tpl"].get(view)
@@ -515,8 +719,30 @@ def render_list(listdef: ListDef, bo: Bo, form_key: str, snip: dict, tenant: str
             # 照抄会让新对象的看板卡片跳到别人的项目页（2026-11-16 用户反馈
             # 「在列表选了级联字段，导入后还是点不进详情」）。有详情表单就
             # 改成打开它；没有就去掉，别留一个指向别人页面的死链接。
+            #
+            # 流程详情档（flow_detail）**不允许**把视图级 cascade 改写成 type=form
+            # （用户 2026-12-24 口径），但也不能原样留着：骨架只有 board 视图带
+            # 视图级 cascade（type=router → /project/projectLayout/，那是**项目
+            # 对象**的页面）且 attrs.enabledCascade=true。流程详情档下这一段必须
+            # 整个去掉、开关也关掉，否则看板卡片点下去跳到别人的项目页（QA 实测）。
+            # grid/gantt/chart 的视图级 cascade 骨架里是 null，不受影响。
             cc = a.get("cascade_configuration")
-            if isinstance(cc, dict) and cc.get("type") != "form":
+            if flow_cascade_on:
+                if isinstance(cc, dict) and cc.get("type") != "form":
+                    a.pop("cascade_configuration", None)
+                    if "enabledCascade" in a:
+                        a["enabledCascade"] = False
+                    notices.append(
+                        f"列表 {listdef.key}: {_VIEW_LABEL.get(view, view)}："
+                        f"流程详情档不挂详情表单，视图级跳转已去掉")
+            elif flow_detail:
+                # 请求了流程详情但未能注入：不留指向项目页的 router 死链，也不改写
+                # 成详情表单跳转（本次就是不开级联）。
+                if isinstance(cc, dict) and cc.get("type") != "form":
+                    a.pop("cascade_configuration", None)
+                    if "enabledCascade" in a:
+                        a["enabledCascade"] = False
+            elif isinstance(cc, dict) and cc.get("type") != "form":
                 if detail_form_key:
                     a["cascade_configuration"] = _form_cascade(
                         detail_form_key, _title_field_name(bo, listdef))
@@ -535,12 +761,15 @@ def render_list(listdef: ListDef, bo: Bo, form_key: str, snip: dict, tenant: str
             # displayColumns[].cascade_configuration = {type:form, openType:fullscreen,
             #   formKey:详情表单, dataType:edit, boKey:id, pkValueType:bo, zoom:true,
             #   casadeFields:[{key:id, value:列name_, valueType:bo}], ...}
-            if detail_form_key and listdef.detail_field:
+            # 流程详情档不走这里（列级 cascade 已在循环外由 _apply_flow_detail 注入）。
+            if detail_form_key and listdef.detail_field and not flow_detail:
                 # 列的 name 是物理列名；detail_field 是字段编码，要换算
                 f = bo.field_by_code(listdef.detail_field)
                 if f is None:
-                    notices.append(
-                        f"列表 {listdef.key}: 级联详情字段 {listdef.detail_field} 不存在，已忽略")
+                    line = f"列表 {listdef.key}: 级联详情字段 {listdef.detail_field} 不存在，已忽略"
+                    notices.append(line)
+                    if warn_sink is not None and line not in warn_sink:
+                        warn_sink.append(line)
                 else:
                     col_name = f.resolved_field_name()
                     hit = next((c for c in columns if c.get("name") == col_name), None)

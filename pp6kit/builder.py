@@ -116,6 +116,9 @@ class Deliverable:
 class BuildResult:
     artifacts: list[Artifact] = field(default_factory=list)
     notices: list[str] = field(default_factory=list)
+    # 降级 / 未生效 / 引用失效类警告（区别于 notices 里「已补系统字段」等常规回执）：
+    # webui 把它合进 X-Scope-Notices 与界面提示区，干净老包这里恒为空。
+    warnings: list[str] = field(default_factory=list)
     deliverables: list[Deliverable] = field(default_factory=list)
     codes: list[str] = field(default_factory=list)
     # 包名用的业务标签（如「采购申请」「采购申请等 3 个对象」），
@@ -1619,6 +1622,7 @@ def build(project: Project, snippets: dict, out_dir: Path | None = None,
                 got = link_plan.target(bf.object_type)
                 if got is not None:
                     targets[bf.object_type] = got
+        list_warns: list[str] = []
         xml, notices = gen_tpl.render_list(
             lst, bo, list_form_of_bo.get(bo.code, ""), snippets, tenant,
             detail_form_key=detail_of_bo.get(bo.code, ""),
@@ -1627,8 +1631,10 @@ def build(project: Project, snippets: dict, out_dir: Path | None = None,
             import_form_key=imp.key if imp else "",
             control_form=ctl_form, targets=targets,
             value_keys={ds.key for ds in project.datasets
-                        if getattr(ds, "enabled", True)})
+                        if getattr(ds, "enabled", True)},
+            warn_sink=list_warns)
         res.notices.extend(notices)
+        res.warnings.extend(list_warns)
         zp, entry = _write_zip(out / "data_template", "data_template", f"{prefix}-{lst.key}.xml", xml)
         res.artifacts.append(Artifact("列表", lst.key, zp, entry,
                                       len(xml.encode("utf-8")), "list", xml))

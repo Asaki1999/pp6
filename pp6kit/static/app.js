@@ -1232,7 +1232,8 @@ function renderScopeNotices(report) {
   // 标题按内容来源给：只有模块级提示时别写「对象筛选提示」（用户没动对象）
   const hasObj = state.objPickTouched && (n < total || (rep && rep.source === "zip"));
   const hasMod = !!(rep && (rep.moduleNotices || []).length);
-  const title = hasObj && hasMod ? "筛选提示" : hasMod ? "模块筛选提示" : "对象筛选提示";
+  const hasGeneric = !!(rep && (rep.notices || []).length && !(rep.dangling || []).length);
+  const title = hasGeneric ? "出包提示" : hasObj && hasMod ? "筛选提示" : hasMod ? "模块筛选提示" : "对象筛选提示";
   box.innerHTML = `<div class="scope-notices">
     <div class="scope-notices-title">${title}</div>
     <ul>${lines.map((l) => `<li class="scope-line ${l.level}">${esc(l.text)}</li>`).join("")}</ul>
@@ -2947,6 +2948,10 @@ async function buildZip(codes, trigger) {
     // 解完立刻渲染，#scopeNotices 同容器，与 preflight 主通道共用 renderScopeNotices()。
     const scopeNotices = decodeHeaderJson(res.headers.get("X-Scope-Notices"));
     if (scopeNotices) {
+      // 出包返回的实测提示优先：取消未触发的预检定时器并作废在途 preflight，
+      // 免得慢一拍的 preflight 回来把 X-Scope-Notices 里的生成期提示盖掉。
+      if (state.scopeTimer) { clearTimeout(state.scopeTimer); state.scopeTimer = null; }
+      state.scopeSeq += 1;
       state.scopeReport = { source: "zip", ...scopeNotices };
       renderScopeNotices();
     }
@@ -3294,7 +3299,13 @@ const OP_LABEL = { equal: "等于", not_equal: "不等于", is_empty: "为空", 
 function renderAiList(list) {
   const VIEW = { grid: "表格", board: "看板", gantt: "甘特", chart: "图表" };
   const views = list.views.map((v) => `<span class="chip accent">${VIEW[v] || v}</span>`).join(" ");
-  const fields = ((state.aiData && state.aiData.bo && state.aiData.bo.fields) || []);
+  // 级联类型（2026-12-24）："" = 表单详情（默认，老行为不变），"flow" = 流程详情。
+  // 流程详情档下隐藏的「流程实例」列由出包自动追加在最后一列，不进这里的勾选列表。
+  const isFlow = list.detailType === "flow";
+  const allFields = ((state.aiData && state.aiData.bo && state.aiData.bo.fields) || []);
+  const fields = isFlow
+    ? allFields.filter((f) => f.code !== "processInstanceId")
+    : allFields;
   const byCode = new Map(fields.map((f) => [f.code, f]));
   // 对象里删掉的字段不再显示（也不写回列表），避免出包带一个不存在的列
   const kept = (list.columns || []).filter((c) => byCode.has(c.code));
@@ -3314,6 +3325,15 @@ function renderAiList(list) {
     .concat(kept.map(
       (c) => `<option value="${esc(c.code)}"${list.detailField === c.code ? " selected" : ""}>${esc((byCode.get(c.code) || {}).name || c.label)}</option>`
     )).join("");
+  // 级联类型：表单详情（默认）/ 流程详情。写回 state.aiData.list.detailType。
+  const typeOpts = [
+    `<option value=""${isFlow ? "" : " selected"}>表单详情</option>`,
+    `<option value="flow"${isFlow ? " selected" : ""}>流程详情</option>`,
+  ].join("");
+  // 文案跟着档位走：流程详情档用系统弹窗，**不生成也不引用**只读详情表单。
+  const cascadeNote = isFlow
+    ? "· 流程详情：点击所选列打开系统自带的流程详情弹窗；列表末尾自动追加一列隐藏的「流程实例」（界面不显示）"
+    : "· 开启后生成两个表单：新建表单（可编辑）+ 详情表单（全只读）；列表里点击所选列即全屏打开详情";
   return `
     <div class="ai-list-body">
       <div class="ai-kv"><span>视图</span><b>${views}</b></div>
@@ -3327,9 +3347,10 @@ function renderAiList(list) {
       </div>
       <div class="ai-col-grid" id="aiListCols">${items || '<span class="muted">对象还没有字段</span>'}</div>
       <div class="ai-kv"><span>级联详情</span>
-        <b><select id="aiDetailField" class="ai-input" style="max-width:220px">${opts}</select></b>
+        <b><select id="aiDetailField" class="ai-input" style="max-width:220px">${opts}</select>
+           <select id="aiDetailType" class="ai-input" style="max-width:140px">${typeOpts}</select></b>
       </div>
-      <div class="ai-note-line">· 开启后生成两个表单：新建表单（可编辑）+ 详情表单（全只读）；列表里点击所选列即全屏打开详情</div>
+      <div class="ai-note-line">${cascadeNote}</div>
       ${extra.map((t) => `<div class="ai-note-line">· ${t}</div>`).join("")}
     </div>`;
 }
@@ -3499,13 +3520,38 @@ function bindAiFormStyle(d) {
   };
 }
 
-// 级联详情下拉的选择写回 state（渲染完成后调用一次）
+// 级联详情下拉 + 级联类型下拉的选择写回 state（渲染完成后调用一次）
 function bindDetailFieldPicker() {
   const df = $("#aiDetailField");
   if (df) {
     df.onchange = () => {
       if (state.aiData && state.aiData.list) state.aiData.list.detailField = df.value;
-      toast(df.value ? `点击「${df.selectedOptions[0].textContent}」列将打开详情表单` : "已关闭详情联动");
+      const isFlow = !!(state.aiData && state.aiData.list
+        && state.aiData.list.detailType === "flow");
+      toast(df.value
+        ? (isFlow
+          ? `点击「${df.selectedOptions[0].textContent}」列将打开系统流程详情弹窗`
+          : `点击「${df.selectedOptions[0].textContent}」列将打开详情表单`)
+        : "已关闭详情联动");
+    };
+  }
+  // 级联类型："" = 表单详情（默认），"flow" = 流程详情。
+  // 切换后要重渲染本面板——文案与「显示列」勾选列表都跟着档位走
+  // （流程详情档不出「流程实例」这一项，隐藏列由出包自动追加在最后一列）。
+  const dt = $("#aiDetailType");
+  if (dt) {
+    dt.onchange = () => {
+      if (!state.aiData || !state.aiData.list) return;
+      state.aiData.list.detailType = dt.value === "flow" ? "flow" : "";
+      const panel = document.querySelector('[data-ai-panel="list"]');
+      if (panel) {
+        panel.innerHTML = renderAiList(state.aiData.list);
+        bindListColumnPicker(state.aiData);
+        bindDetailFieldPicker();
+      }
+      toast(dt.value === "flow"
+        ? "已改为流程详情：点列打开系统流程详情弹窗，列表末尾自动追加隐藏的「流程实例」列"
+        : "已改为表单详情：点列全屏打开只读详情表单");
     };
   }
 }
@@ -5301,11 +5347,15 @@ function renderBuildReport(report, name) {
   const pkgName = name || report.packageName || "pp6-import.zip";
   const time = report.time || (new Date().toLocaleString("zh-CN") + "（本地生成时间）");
   const tips = PP6ZIP_TIPS.map((t) => `<li>${esc(t)}</li>`).join("");
+  const notes = Array.isArray(report.notes) ? report.notes : [];
+  const notesBlock = notes.length
+    ? `<div class="set-note"><strong>出包提示</strong><ul>${notes.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>${report.notesTruncated ? `<span class="muted">仅显示部分提示，共 ${Number(report.notesTotal || notes.length)} 条</span>` : ""}</div>`
+    : "";
   box.hidden = false;
-  // 报告是验收用的旁证：默认收起成一行，别把模块勾选和页签挤到折叠线下。
-  // 结论（包名 / 状态 / 导入路径）已经在「已保存」条和交付横幅里说过了。
+  // 报告是验收用的旁证：默认收起成一行，别把模块勾选和页签挤到折叠线下；
+  // 但本次有降级/异常提示时展开并列出，不让用户点开后才发现。
   box.innerHTML = `
-    <details class="deliver-report">
+    <details class="deliver-report"${notes.length ? " open" : ""}>
       <summary><b>交付报告</b><span class="chip accent">${esc(report.status || "待导入")}</span>
         <span class="hint">包结构 · 生成时间 · 导入路径</span></summary>
       <div class="card">
@@ -5322,6 +5372,7 @@ function renderBuildReport(report, name) {
           <tr><th>生成时间</th><td>${esc(time)}</td></tr>
           <tr><th>导入路径</th><td>${esc(report.importPath || PP6ZIP_IMPORT_PATH)}</td></tr>
         </tbody></table></div>
+        ${notesBlock}
         <div class="set-note"><strong>验收提示</strong><ul>${tips}</ul></div>
       </div>
     </details>`;

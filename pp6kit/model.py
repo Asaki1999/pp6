@@ -1375,6 +1375,15 @@ class Form:
 
 # ---------------------------------------------------------------- 列表
 
+# ``ListDef.options`` 里「读表阶段攒下的提示」的键名。
+# reader 把只属于某张列表的提示（级联类型认不出、流程详情没填级联字段）挂在这里，
+# gen_tpl.render_list 渲染这张列表时把它们补进 notices → builder 收进 res.notices
+# → 出包报告「提示」段。为什么不直接把 proj.auto_notes 灌进出包提示：那条通道是
+# 所有自动补齐共用的，灌进去会改动**每一个**老包的报告与 comment。
+# options 是内部标记（不进 XML），老工作簿没有这一项 → 产物逐字节不变。
+LIST_READER_NOTICES = "_reader_notices"
+
+
 @dataclass
 class ListDef:
     key: str
@@ -1399,6 +1408,13 @@ class ListDef:
     # 留空 = 不开详情联动。出处：用户给的会议列表导出包（config-sync-20261113002727），
     # 「会议名称」列的 cascade_configuration 指向 meeting_details 详情表单。
     detail_field: str = ""
+    # 级联类型（2026-12-24 用户定稿的第二档）：
+    #   ""    = 表单详情（默认，老 Excel 出包逐字节不变）——点列全屏打开只读详情表单；
+    #   "form"= 与留空等价（Excel 里写「表单详情」时归一成 ""，见 reader）；
+    #   "flow"= 流程详情——点列打开**系统自带**的流程详情弹窗（cascade type=flowDetail，
+    #           formKey=null），并在列表末尾自动追加一列隐藏的「流程实例」。
+    # 归一化只在 reader / webui 两处入口做，gen_tpl 只认 "flow"。
+    detail_type: str = ""
     # 反解/出包内部标记（不进 XML）：inspect 时列表里剔掉的旧 name_ 列记下来，
     # builder.ensure_system_fields 把 name 拆出业务字段后据此把列换回新物理列。
     options: dict = field(default_factory=dict)

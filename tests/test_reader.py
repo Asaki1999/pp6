@@ -376,3 +376,150 @@ def _():
     assert weird["objects"][0]["projectLink"] is False
     msgs = warnings_of(weird)
     assert any("按「否」处理" in m for m in msgs), msgs
+
+
+# ---------------------------------------------------------------- 级联类型（2026-12-24）
+
+def _list_sheets(detail_type: str | None = "流程详情", detail_field: str = "mingCheng") -> dict:
+    row = {"列表key": "purchase_list", "列表名称": "采购申请列表",
+           "对象编码": "purchase", "视图类型": "grid"}
+    if detail_field:
+        row["级联详情字段"] = detail_field
+    if detail_type is not None:
+        row["级联类型"] = detail_type
+    return {
+        spec.S_BO: [bo(**{"对象名称": "采购申请", "对象编码": "purchase",
+                          "物理表名": "pp_purchase"})],
+        spec.S_FIELD: [field("purchase", "名称", "字符串", 字段编码="mingCheng")],
+        spec.S_LIST: [row],
+    }
+
+
+@case("RDR25", "reader", "「级联类型」读写往返：流程详情 / 表单详情 / 留空", "P0",
+      ["流程详情 / flow / flowDetail / 流程 → flow",
+       "表单详情 / form / 表单 / 留空 → 空（= 表单详情，老包行为不变）",
+       "认不出的值按表单详情处理并出声，不猜成流程详情",
+       "写回 Excel 再读回来值不丢"])
+def _():
+    import tempfile
+    from pathlib import Path
+
+    from pp6kit import reader, template
+
+    def one(raw_type):
+        proj, errors, _ = project_of(xlsx(_list_sheets(detail_type=raw_type)))
+        assert not errors, errors
+        return proj, proj.lists[0]
+
+    for raw in ("流程详情", "flow", "flowDetail", "流程"):
+        _, lst = one(raw)
+        assert lst.detail_type == "flow", raw
+        assert lst.detail_field == "mingCheng", raw
+    for raw in ("表单详情", "form", "表单", ""):
+        _, lst = one(raw)
+        assert lst.detail_type == "", raw
+
+    # 认不出的值：按表单详情处理，并把话说出来
+    proj, lst = one("随便写")
+    assert lst.detail_type == ""
+    assert any("级联类型" in n for n in (proj.auto_notes or [])), proj.auto_notes
+
+    # 写回 Excel：行尾补「级联类型」，与 spec 末列逐位对齐；再读回来仍是 flow
+    proj, lst = one("流程详情")
+    rows = template.sheet_data(proj)[spec.S_LIST]
+    assert spec.COLUMNS[spec.S_LIST][-1].key == "detail_type", "新列必须在 spec 末尾"
+    assert rows[0][-1] == "流程详情", rows[0]
+    wb = template.build_workbook(proj)
+    with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as fh:
+        path = Path(fh.name)
+    try:
+        wb.save(path)
+        back, errors, _ = reader.read_workbook(path)
+    finally:
+        path.unlink(missing_ok=True)
+    assert not errors, errors
+    assert back.lists[0].detail_type == "flow"
+    assert back.lists[0].detail_field == "mingCheng"
+
+    # 表单详情档写回的是「表单详情」，读回来归一成空
+    proj2, _ = one("表单详情")
+    assert template.sheet_data(proj2)[spec.S_LIST][0][-1] == "表单详情"
+
+
+@case("RDR26", "reader", "选了流程详情却没填级联详情字段：整档按不开级联处理并出声", "P0",
+      ["流程详情必须有一列可点；没填就**不猜**（不按名称/语义反查一个字段）",
+       "detail_type 与 detail_field 一起清空，出包不产生任何级联"])
+def _():
+    proj, errors, _ = project_of(xlsx(_list_sheets(detail_field="")))
+    assert not errors, errors
+    lst = proj.lists[0]
+    assert lst.detail_type == "", "没填级联字段还留着 flow 档"
+    assert lst.detail_field == "", "不该猜一个字段来当级联列"
+    notes = proj.auto_notes or []
+    assert any("流程详情" in n and "不开级联" in n for n in notes), notes
+
+
+@case("RDR27", "reader", "级联详情字段边界：不存在编码整档清空并挂 _reader_notices、纯空格、大小写别名、缺表头列", "P0",
+      ["detail_field 是不存在的编码：flow 整档关掉 + detail_field 清空 + _reader_notices 记提示",
+       "非 flow 档 detail_field 不存在：清 detail_field（不留假编码）并出声",
+       "detail_field 全空格视同没填；FLOW / FlowDetail 大小写别名照认",
+       "工作簿真缺「级联类型」表头列时不报错、按默认表单详情读"])
+def _():
+    import tempfile
+    from pathlib import Path
+
+    from openpyxl import load_workbook
+
+    from pp6kit import reader
+    from pp6kit.model import LIST_READER_NOTICES
+
+    # ① 不存在的编码（flow）：两个字段一起清，提示同时进 auto_notes 与 _reader_notices
+    proj, errors, _ = project_of(xlsx(_list_sheets(detail_field="buCunZaiField")))
+    assert not errors, errors
+    lst = proj.lists[0]
+    assert lst.detail_type == "" and lst.detail_field == "", (lst.detail_type, lst.detail_field)
+    want = "buCunZaiField"
+    assert any(want in n and "不存在" in n and "不开级联" in n for n in proj.auto_notes), proj.auto_notes
+    r_notes = (lst.options or {}).get(LIST_READER_NOTICES) or []
+    assert any(want in n for n in r_notes), lst.options
+
+    # ② 不存在的编码（表单详情档）：detail_field 也清掉，不留给 gen_tpl 报已忽略
+    proj2, errors2, _ = project_of(xlsx(_list_sheets(detail_type="表单详情", detail_field="noSuchCode")))
+    assert not errors2, errors2
+    assert proj2.lists[0].detail_field == "", proj2.lists[0].detail_field
+    assert proj2.lists[0].detail_type == ""
+    assert any("noSuchCode" in n and "已按没填处理" in n
+               for n in (proj2.lists[0].options.get(LIST_READER_NOTICES) or [])), proj2.lists[0].options
+
+    # ③ 全空格 detail_field：与没填同口径（不猜字段、不留空格串）
+    proj3, errors3, _ = project_of(xlsx(_list_sheets(detail_field="   ")))
+    assert not errors3, errors3
+    assert proj3.lists[0].detail_type == "" and proj3.lists[0].detail_field == ""
+
+    # ④ 大小写混合别名（_FLOW_DETAIL_WORDS 有小写口径）
+    for alias in ("FLOW", "FlowDetail", "Flow"):
+        p, errs, _ = project_of(xlsx(_list_sheets(detail_type=alias)))
+        assert not errs and p.lists[0].detail_type == "flow", (alias, p.lists[0].detail_type)
+
+    # ⑤ 真缺「级联类型」表头列（不是空单元格，是表头整列没有）
+    raw = xlsx(_list_sheets(detail_type="流程详情"))
+    with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as fh:
+        path = Path(fh.name)
+    try:
+        path.write_bytes(raw)
+        wb = load_workbook(path)
+        ws = wb[spec.S_LIST]
+        headers = [c.value for c in ws[1]]
+        idx = headers.index("级联类型") + 1
+        ws.delete_cols(idx)
+        wb.save(path)
+        back, errors4, _ = reader.read_workbook(path)
+    finally:
+        path.unlink(missing_ok=True)
+    assert not errors4, errors4
+    assert back.lists[0].detail_type == ""
+    assert back.lists[0].detail_field == "mingCheng"
+    # 系统字段 name 出包时才补，读表阶段校验不能把它当不存在字段误杀
+    proj5, errs5, _ = project_of(xlsx(_list_sheets(detail_field="name")))
+    assert not errs5 and proj5.lists[0].detail_field == "name"
+    assert proj5.lists[0].detail_type == "flow"

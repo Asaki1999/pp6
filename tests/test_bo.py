@@ -4451,3 +4451,168 @@ def _():
     t2 = {a["code"]: a for a in (attrs(t) for t in all_tags(x2, "attribute"))}
     assert t2["name"]["name"] == "奖项名称" and t2["name"]["length"] == "10", t2["name"]
     assert "awardName" in t2, list(t2)
+
+
+@case("BO107", "bo", "反解：列级 flowDetail 还原成「流程详情」，隐藏列不进显示字段", "P0",
+      ["cascade_configuration.type=flowDetail → detail_type=flow + detail_field",
+       "fieldType=hidden 的列不进 columns（否则「下载 Excel → 拖回出包」会变成可见列）",
+       "级联列在包里是物理列名，反解要换回字段编码",
+       "form 档级联保持现状（不还原）"])
+def _():
+    import json
+    import pathlib
+    import tempfile
+    import zipfile
+
+    from pp6kit import inspect as _ins
+
+    bo_xml = (
+        '<bodefs><bodefentity id="1" tblName="pp_domestic" code="domestic" '
+        'name="国内产品申请" boType="object" pk="id" mode="normal">'
+        '<attribute code="mingCheng" fieldName="ming_cheng_" name="名称" type="base" '
+        'datatype="varchar" dataTypeNew="varchar" sn="1" length="200"/>'
+        '<attribute code="zhuangTai" fieldName="zhuang_tai_" name="状态" type="base" '
+        'datatype="varchar" dataTypeNew="varchar" sn="2" length="200"/>'
+        '<attribute code="processInstanceId" fieldName="process_instance_id_" '
+        'name="流程实例" type="base" datatype="varchar" dataTypeNew="varchar" '
+        'sn="3" length="36"/>'
+        '</bodefentity></bodefs>'
+    )
+
+    def col(name, label, **kw):
+        base = {"name": name, "label": label, "origLabel": label,
+                "objName": "pp_domestic", "objLabel": "国内产品申请",
+                "dataType": "varchar", "align": "left", "same": "N",
+                "rights": [{"type": "all"}], "sortable": False}
+        base.update(kw)
+        return base
+
+    def tpl_xml(cols):
+        attrs = json.dumps({"template_renderview_type": "grid"}, ensure_ascii=False) \
+            .replace('"', "&quot;")
+        cols_json = json.dumps(cols, ensure_ascii=False).replace('"', "&quot;")
+        def_attrs = json.dumps({"boCode": "domestic"}, ensure_ascii=False) \
+            .replace('"', "&quot;")
+        return (
+            '<dataTemplate><dataTemplateDefs>'
+            f'<dataTemplateDef id="1" key="domestic_list" name="国内产品申请列表" '
+            f'type="default" datasetKey="domestic" attrs="{def_attrs}"/>'
+            '<dataTemplateField id="2" templateId="1" name="pp_domestic" '
+            'label="国内产品申请列表" objName="pp_domestic"/>'
+            f'<dataTemplateTpl id="3" templateId="1" attrs="{attrs}" '
+            f'displayColumns="{cols_json}"/>'
+            '</dataTemplateDefs></dataTemplate>'
+        )
+
+    cascade = {
+        "bind_template_key": None, "formKey": None, "requiredMsg": "",
+        "dataType": "edit", "boKey": "id", "zoom": True, "bpmnType": None,
+        "inheritanceFormSetting": True, "templateId": None, "type": "flowDetail",
+        "params": [], "url": None, "required": False, "openType": "dialog",
+        "bind_bpmn_key": None, "id": "0f9gx8d", "casadeFields": [], "close": "topRight",
+        "processInstanceIdField": "process_instance_id_", "bpmnValue": None,
+    }
+    flow_cols = [
+        col("ming_cheng_", "名称", cascade_configuration=cascade,
+            enabledCascade=True, triggerEvent="font"),
+        col("zhuang_tai_", "状态"),
+        col("process_instance_id_", "流程实例", fieldType="hidden", field_type="hidden"),
+    ]
+    form_cols = [
+        col("ming_cheng_", "名称",
+            cascade_configuration={"type": "form", "openType": "fullscreen",
+                                   "formKey": "domestic_details"},
+            enabledCascade=True, triggerEvent="font"),
+        col("zhuang_tai_", "状态"),
+    ]
+
+    def inspect(cols):
+        zp = pathlib.Path(tempfile.mkdtemp()) / "pkg.zip"
+        with zipfile.ZipFile(zp, "w") as z:
+            z.writestr("bo/001-domestic.xml", bo_xml)
+            z.writestr("data_template/001-domestic_list.xml", tpl_xml(cols))
+        return _ins.inspect_path(zp)
+
+    proj, notes = inspect(flow_cols)
+    lst = proj.lists[0]
+    assert lst.detail_type == "flow", (lst.detail_type, notes)
+    assert lst.detail_field == "mingCheng", lst.detail_field
+    assert lst.columns == ["mingCheng", "zhuangTai"], lst.columns
+    assert "processInstanceId" not in lst.columns, "隐藏列被当成了显示字段"
+
+    # form 档级联不还原（保持现状，别扩大范围）
+    proj2, _ = inspect(form_cols)
+    lst2 = proj2.lists[0]
+    assert lst2.detail_type == "" and lst2.detail_field == ""
+    assert lst2.columns == ["mingCheng", "zhuangTai"], lst2.columns
+
+
+@case("BO108", "bo", "反解：列表引用的对象不在包里时，级联详情不能静默停在物理列名上", "P0",
+      ["只有列表没有 BO 的包（用户给的样本就是这种）以前整段 continue，notes 是空的",
+       "detail_field 停在物理列名上、detail_type 留着 flow → 出包会拿它当字段编码用",
+       "现在必须出声并整档关掉；包里没有级联的列表不产生噪音"])
+def _():
+    import json
+    import pathlib
+    import tempfile
+    import zipfile
+
+    from pp6kit import inspect as _ins
+
+    def col(name, label, **kw):
+        base = {"name": name, "label": label, "origLabel": label,
+                "objName": "pp_domestic", "objLabel": "国内产品申请",
+                "dataType": "varchar", "align": "left", "same": "N",
+                "rights": [{"type": "all"}], "sortable": False}
+        base.update(kw)
+        return base
+
+    def tpl_xml(cols):
+        attrs = json.dumps({"template_renderview_type": "grid"}, ensure_ascii=False) \
+            .replace('"', "&quot;")
+        cols_json = json.dumps(cols, ensure_ascii=False).replace('"', "&quot;")
+        def_attrs = json.dumps({"boCode": "domestic"}, ensure_ascii=False) \
+            .replace('"', "&quot;")
+        return (
+            '<dataTemplate><dataTemplateDefs>'
+            f'<dataTemplateDef id="1" key="domestic_list" name="国内产品申请列表" '
+            f'type="default" datasetKey="domestic" attrs="{def_attrs}"/>'
+            '<dataTemplateField id="2" templateId="1" name="pp_domestic" '
+            'label="国内产品申请列表" objName="pp_domestic"/>'
+            f'<dataTemplateTpl id="3" templateId="1" attrs="{attrs}" '
+            f'displayColumns="{cols_json}"/>'
+            '</dataTemplateDefs></dataTemplate>'
+        )
+
+    def inspect(cols):
+        zp = pathlib.Path(tempfile.mkdtemp()) / "pkg.zip"
+        with zipfile.ZipFile(zp, "w") as z:
+            # 只有列表，**没有 bo/**
+            z.writestr("data_template/001-domestic_list.xml", tpl_xml(cols))
+        return _ins.inspect_path(zp)
+
+    cascade = {
+        "bind_template_key": None, "formKey": None, "requiredMsg": "",
+        "dataType": "edit", "boKey": "id", "zoom": True, "bpmnType": None,
+        "inheritanceFormSetting": True, "templateId": None, "type": "flowDetail",
+        "params": [], "url": None, "required": False, "openType": "dialog",
+        "bind_bpmn_key": None, "id": "0f9gx8d", "casadeFields": [], "close": "topRight",
+        "processInstanceIdField": "process_instance_id_", "bpmnValue": None,
+    }
+
+    # ① 带 flowDetail 级联、但包里没有对象：出声 + 整档关掉
+    proj, notes = inspect([
+        col("first_set_count_", "首套数量", cascade_configuration=cascade,
+            enabledCascade=True, triggerEvent="font"),
+        col("process_instance_id_", "流程实例", fieldType="hidden", field_type="hidden"),
+    ])
+    lst = proj.lists[0]
+    assert lst.detail_type == "" and lst.detail_field == "", (lst.detail_type, lst.detail_field)
+    assert any("不在包内" in n and "已按不开级联处理" in n for n in notes), notes
+    # 列名在没有 BO 时换不回字段编码（既有行为，不在本次范围内）：原样留着，
+    # 但隐藏列仍然不进 columns
+    assert lst.columns == ["first_set_count_"], lst.columns
+
+    # ② 没有任何级联的列表：不该因为「对象不在包内」凭空多一条提示
+    proj2, notes2 = inspect([col("first_set_count_", "首套数量")])
+    assert not [n for n in notes2 if "不在包内" in n], notes2

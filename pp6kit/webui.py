@@ -56,7 +56,7 @@ from .inspect import inspect_path
 from . import modules as mod_def
 from . import spec
 from .model import object_name_of, value_source_key, value_source_key_notes
-from .reader import read_workbook
+from .reader import read_workbook, norm_detail_type
 from .template import build_workbook, demo_project
 from .nlq import engine as nlq_engine
 from .nlq import semantic as nlq_semantic
@@ -945,6 +945,14 @@ def build_preflight(data: bytes, relations_header: str | None = None,
                 module_notices.append(
                     "没勾选「业务对象」模块：本次包里不含 bo/ 建表 XML；"
                     "导入前请确认系统里已有对应业务对象与字段，否则表单/列表可能挂不上")
+    # 读表阶段级联降级提示也走预检主通道：键名复用 notices（GATE12 钉死键集不能加键），
+    # 只取本次切片后仍保留的列表上的 _reader_notices，干净 Excel 这里仍是空列表。
+    from .model import LIST_READER_NOTICES
+    reader_notices = [
+        line
+        for lst in rep["proj"].lists
+        for line in ((getattr(lst, "options", None) or {}).get(LIST_READER_NOTICES) or [])
+    ]
     return {
         "ok": True,
         "selected": rep["selected"],
@@ -952,7 +960,7 @@ def build_preflight(data: bytes, relations_header: str | None = None,
         "dropped": rep["dropped"],
         "filterLine": rep["filterLine"],
         "dangling": rep["dangling"],
-        "notices": rep["notices"],
+        "notices": list(dict.fromkeys(list(rep["notices"]) + reader_notices)),
         "moduleNotices": module_notices,
         "canBuild": rep["canBuild"],
         # 出包体检的**模型层**结果（单一来源 pp6kit/gate.py）。
@@ -1241,8 +1249,12 @@ def build_zip(data: bytes, codes: list[str] | None = None,
         if g_warns:
             res.notices.extend(g_warns)
         if result is not None:
-            if g_warns:
-                result["notices"] = list(result.get("notices") or []) + g_warns
+            # 出包级联/降级提示（res.warnings）必须与报告同步进 X-Scope-Notices，
+            # 不能只写进 report 文本——前端读的是 result["notices"]。
+            result["notices"] = list(dict.fromkeys(
+                list(result.get("notices") or [])
+                + list(getattr(res, "warnings", []) or [])
+                + g_warns))
             result["gate"] = gate.GateReport(
                 issues=g_issues, checked=list(gate.ZIP_CIDS)).as_dict()
         # 下载文件名要能看出是干什么的：{业务名}-导入包-{日期}.zip
@@ -1322,11 +1334,19 @@ def confirmed_excel(data: bytes, relations_header: str | None = None,
         tmp.unlink(missing_ok=True)
 
 
-def inspect_zip(data: bytes) -> tuple[bytes, str]:
+def inspect_zip(data: bytes, result: dict | None = None) -> tuple[bytes, str]:
+    """反解 zip → 规格 Excel。``result`` 出参回传 ``inspect_path`` 的 ``notes``。
+
+    以前二元返回把 ``notes`` 直接丢掉：像「列表引用的对象不在包内 / 级联列对不上 →
+    已按不开级联处理」这类降级说明，用户静默拿到关掉级联的 Excel。``result`` 可选、
+    保持二元返回签名兼容，HTTP 层取 ``result["notes"]`` 写进 ``X-Package-Summary``。
+    """
     tmp = _tmp_file(".upload-inspect.zip")
     tmp.write_bytes(data)
     try:
         proj, notes = inspect_path(tmp)
+        if result is not None:
+            result["notes"] = list(notes or [])
         wb = build_workbook(proj)
         buf = io.BytesIO()
         wb.save(buf)
@@ -3449,6 +3469,26 @@ def _apply_ai_item(proj, item: dict, ctx: "_ApplyCtx"):
         title_f = _fix_code(list_data.get("titleField") or "")
         if title_f and title_f not in valid:
             title_f = ""
+        # 级联详情字段：用户在预览的下拉里选的（前端 state 带回来）。
+        # 不在有效字段里的编码同样按没填处理，不能留个假编码去出包。
+        raw_detail_f = _fix_code((list_data.get("detailField") or "").strip())
+        detail_f = raw_detail_f if raw_detail_f in valid else ""
+        bad_detail_f = bool(raw_detail_f) and not detail_f
+        lkey = list_data.get('key') or f'{bo.code}_list'
+        if bad_detail_f and notices is not None:
+            notices.append(
+                f"列表 {lkey}: 级联详情字段「{raw_detail_f}」在对象里不存在，"
+                + ("已按不开级联处理" if norm_detail_type(list_data.get("detailType")) == "flow"
+                   else "已按没填处理"))
+        # 级联类型（2026-12-24）：前端 select 写回 detailType，认「流程详情」这一档。
+        # 流程详情必须有一列可点：没选字段就整档关掉（不猜），只把话说出来。
+        detail_type = norm_detail_type(list_data.get("detailType"))
+        if detail_type == "flow" and not detail_f:
+            if notices is not None and not bad_detail_f:
+                notices.append(
+                    f"列表 {lkey}: "
+                    f"选了流程详情但没填级联详情字段，已按不开级联处理")
+            detail_type = ""
         proj.lists.append(ListDef(
             key=list_data.get("key") or f"{bo.code}_list",
             name=list_data.get("name") or f"{bo.name}列表",
@@ -3461,8 +3501,8 @@ def _apply_ai_item(proj, item: dict, ctx: "_ApplyCtx"):
             board_group=_fix_code(list_data.get("boardGroup") or ""),
             gantt_start=_fix_code((list_data.get("gantt") or {}).get("start") or ""),
             gantt_end=_fix_code((list_data.get("gantt") or {}).get("end") or ""),
-            # 级联详情字段：用户在预览的下拉里选的（前端 state 带回来）
-            detail_field=_fix_code((list_data.get("detailField") or "").strip()),
+            detail_field=detail_f,
+            detail_type=detail_type,
         ))
     else:
         proj.lists.append(ListDef(
@@ -5113,10 +5153,12 @@ class Handler(BaseHTTPRequestHandler):
                         "status": "待导入",
                         "time": datetime.now().isoformat(timespec="seconds"),
                         "importPath": _ZIP_IMPORT_PATH,
+                        # 与 X-Scope-Notices 同源：交付报告卡片也能直接看到降级提示
+                        "notes": list(scope_out.get("notices") or []),
                     })
                     report["valid"] = bool(
                         report["valid"] and report["comment"].startswith(_ZIP_NOTE_PREFIX))
-                    # 附加字段可能把头撑过 8KB：逐级降 entries -> 仅统计
+                    # 附加字段可能把头撑过 8KB：逐级降 entries -> 仅统计 -> 短提示
                     if len(_header_json(report)) > _ZIP_HEADER_LIMIT and report.get("entries"):
                         report["entries"] = report["entries"][:10]
                         report["truncated"] = True
@@ -5124,6 +5166,11 @@ class Handler(BaseHTTPRequestHandler):
                     if len(_header_json(report)) > _ZIP_HEADER_LIMIT:
                         report["entries"] = []
                         report["summaryOnly"] = True
+                        notes_all = list(report.get("notes") or [])
+                        report["notes"] = [str(n)[:160] for n in notes_all[:3]]
+                        if len(notes_all) > 3:
+                            report["notesTruncated"] = True
+                            report["notesTotal"] = len(notes_all)
                     extra = {"X-Build-Report": _header_json(report)}
                 except Exception:
                     extra = None                  # 头是纯附加，任何异常都不阻断下载
@@ -5144,9 +5191,16 @@ class Handler(BaseHTTPRequestHandler):
                             payload["truncated"] = True
                             payload["noticeTotal"] = len(scope_out.get("notices") or [])
                         if len(_header_json(payload)) > _ZIP_HEADER_LIMIT:
-                            payload = {"noticeTotal": len(scope_out.get("notices") or []),
-                                       "scopeNote": payload["scopeNote"],
-                                       "summaryOnly": True}
+                            # 极端超长也至少留 2 条短提示，不能回 summaryOnly 让界面空白
+                            total_n = len(scope_out.get("notices") or [])
+                            payload = {
+                                "notices": [str(n)[:160]
+                                            for n in (scope_out.get("notices") or [])[:2]],
+                                "noticeTotal": total_n,
+                                "scopeNote": str(payload["scopeNote"] or "")[:200],
+                                "truncated": total_n > 2,
+                                "summaryOnly": True,
+                            }
                         extra["X-Scope-Notices"] = _header_json(payload)
                 except Exception:
                     pass                      # 头是纯附加，任何异常都不阻断下载
@@ -5215,12 +5269,26 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == "/api/inspect":
                 # 局部 try/except：成功 200 + 原 blob + 原 X-Filename + X-Package-Summary；
                 # 失败 400 + 原 JSON body 逐字不变 + X-Package-Summary(ok:false)，
-                # 后 return，避免落到全局 except 丢头。inspect_zip() 一行未动。
+                # 后 return，避免落到全局 except 丢头。
+                # 成功时把 inspect_path 的 notes 合进 summary["notes"]（带 8KB 阶梯截断）。
                 raw = b""
                 try:
                     raw = self._body()
                     summary = _zip_report(raw)
-                    body, name = inspect_zip(raw)
+                    ins_out: dict = {}
+                    body, name = inspect_zip(raw, result=ins_out)
+                    notes = [str(n) for n in (ins_out.get("notes") or [])]
+                    if notes:
+                        summary["notes"] = notes
+                        if len(_header_json(summary)) > _ZIP_HEADER_LIMIT:
+                            summary["notes"] = notes[:10]
+                            summary["notesTruncated"] = True
+                            summary["notesTotal"] = len(notes)
+                        if len(_header_json(summary)) > _ZIP_HEADER_LIMIT:
+                            summary["notes"] = [n[:160] for n in notes[:2]]
+                            summary["notesTruncated"] = True
+                            summary["notesTotal"] = len(notes)
+                            summary["entries"] = []
                 except Exception as exc:
                     traceback.print_exc()
                     self._json(

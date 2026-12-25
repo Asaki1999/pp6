@@ -21,6 +21,7 @@ from .model import (
     Form,
     FormField,
     HideRule,
+    LIST_READER_NOTICES,
     ListDef,
     Project,
     TableColumn,
@@ -106,6 +107,24 @@ def _float(value, default=None):
         return default
 
 
+# ---- 列表「级联类型」归一（2026-12-24 用户定稿） --------------------------
+# 只有「流程详情」这一档；表单详情与留空等价（model.ListDef.detail_type == ""），
+# 保证老 Excel 出包逐字节不变。
+_FLOW_DETAIL_WORDS = {"流程详情", "flow", "flowdetail", "流程"}
+_FORM_DETAIL_WORDS = {"", "表单详情", "form", "表单"}
+
+
+def norm_detail_type(raw) -> str:
+    """「级联类型」单元格 → ``"flow"`` / ``""``。
+
+    认 ``流程详情 / flow / flowDetail / 流程``（大小写不敏感）；``表单详情 /
+    form / 表单 / 留空`` 一律归 ``""``（= 表单详情）。认不出的值也归 ``""``，
+    由调用方记一条 auto_note 说明「已按表单详情处理」——不猜成流程详情。
+    """
+    text = str(raw or "").strip()
+    return "flow" if text.lower() in _FLOW_DETAIL_WORDS else ""
+
+
 def _resolve_bo_code(proj, code: str, where: str, auto_notes: list[str]) -> str:
     """把引用里的对象编码归一。只有唯一对象时，错误的引用自动归位。"""
     if proj.bo(code) is not None:
@@ -187,6 +206,23 @@ def _fix_columns(bo, columns: list[str], where: str, auto_notes: list[str]) -> l
         else:
             fixed.append(c)      # 留给校验层报错
     return fixed
+
+
+def _is_known_list_field(bo, code: str) -> bool:
+    """列表级联字段是否存在：既认对象现有字段，也放行出包时才补的系统字段。
+
+    系统字段（``name`` / ``processInstanceId`` 等）由 ``builder.ensure_system_fields``
+    在出包时才补进 ``bo.fields``，读表阶段还看不到——不放行会误杀 ``name``。
+    """
+    if not code:
+        return False
+    if bo is not None and bo.field_by_code(code) is not None:
+        return True
+    from . import builder as _b
+    auto_sys = ({s["code"] for s in _b.SYSTEM_FIELDS}
+                | {s["code"] for s in _b.PLAIN_PROCESS_FIELDS}
+                | set(_b.PROCESS_FIELD_CODES))
+    return code in auto_sys
 
 
 def _restore_name_control(form, bo, sys_code: str, label: str,
@@ -764,6 +800,47 @@ def read_workbook(path: Path) -> tuple[Project, list[str], dict]:
             title_f = str(get("title_field") or "").strip()
             fixed_sort = _fix_columns(lst_bo, [sort_f], f"列表 {key}(排序)", auto_notes)[0] if sort_f else ""
             fixed_title = _fix_columns(lst_bo, [title_f], f"列表 {key}(标题)", auto_notes)[0] if title_f else ""
+            # 级联类型（2026-12-24 第二档）：只认「流程详情」这一档，其余一律
+            # 归一成 ""（= 表单详情，老包行为逐字节不变）。
+            # lst_notes：只属于这张列表的提示。除了进 auto_notes（/api/parse 可见），
+            # 还要挂到 ListDef.options 上，由 gen_tpl 渲染时补进出包报告——否则用户
+            # 会静默拿到一个没有级联的包（见 model.LIST_READER_NOTICES）。
+            lst_notes: list[str] = []
+            raw_type = str(get("detail_type") or "").strip()
+            detail_type = norm_detail_type(raw_type)
+            if raw_type and not detail_type and raw_type.lower() not in _FORM_DETAIL_WORDS:
+                note = f"列表 {key}: 级联类型「{raw_type}」认不出，已按表单详情处理"
+                if note not in auto_notes:
+                    auto_notes.append(note)
+                lst_notes.append(note)
+            raw_detail = str(get("detail_field") or "").strip()
+            if detail_type == "flow" and not raw_detail:
+                # 流程详情必须有一列可点；没填就**不猜**（不按名称/语义反查一个字段），
+                # 整档按「不开级联」处理，只把话说出来。
+                note = f"列表 {key}: 选了流程详情但没填级联详情字段，已按不开级联处理"
+                if note not in auto_notes:
+                    auto_notes.append(note)
+                lst_notes.append(note)
+                detail_type = ""
+                fixed_detail = ""
+            else:
+                # 级联详情字段同样纠错：填了不存在的字段编码按没填处理。
+                # _fix_columns 找不到会原样保留，这里必须再查一次存在性——否则
+                # detail_field 留着假编码、flow 档也留着，出包列无级联而看板视图
+                # 配置却被当流程详情档改掉，造成配置不一致。
+                fixed_detail = _fix_columns(lst_bo, [raw_detail],
+                                            f"列表 {key}(级联详情)", auto_notes)[0]
+                if raw_detail and (not fixed_detail
+                                   or not _is_known_list_field(lst_bo, fixed_detail)):
+                    note = (
+                        f"列表 {key}: 选了流程详情但级联详情字段「{raw_detail}」在对象里不存在，已按不开级联处理"
+                        if detail_type == "flow" else
+                        f"列表 {key}: 级联详情字段「{raw_detail}」在对象里不存在，已按没填处理")
+                    if note not in auto_notes:
+                        auto_notes.append(note)
+                    lst_notes.append(note)
+                    fixed_detail = ""
+                    detail_type = ""
             proj.lists.append(
                 ListDef(
                     key=key,
@@ -776,9 +853,10 @@ def read_workbook(path: Path) -> tuple[Project, list[str], dict]:
                     tree=truthy(get("tree")),
                     parent_field=str(get("parent_field") or "").strip(),
                     title_field=fixed_title,
-                    # 级联详情字段同样纠错：填了不存在的字段编码按没填处理
-                    detail_field=_fix_columns(lst_bo, [str(get("detail_field") or "").strip()],
-                                              f"列表 {key}(级联详情)", auto_notes)[0],
+                    detail_field=fixed_detail,
+                    detail_type=detail_type,
+                    # 内部标记（不进 XML）：老工作簿不会有这一项 → 产物逐字节不变
+                    options=({LIST_READER_NOTICES: lst_notes} if lst_notes else {}),
                 )
             )
 

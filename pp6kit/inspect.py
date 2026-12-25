@@ -495,6 +495,22 @@ def _parse_hide_rules(form: Form, ext: dict) -> None:
             ))
 
 
+def _cascade_cfg(col: dict) -> dict:
+    """列上的 cascade_configuration（可能是 dict，也可能是一段 JSON 字符串）。"""
+    cfg = col.get("cascade_configuration")
+    if isinstance(cfg, str):
+        try:
+            cfg = json.loads(cfg)
+        except json.JSONDecodeError:
+            return {}
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def _is_hidden_column(col: dict) -> bool:
+    """这一列在列表里是不是隐藏列（``fieldType`` / ``field_type`` == hidden）。"""
+    return any(str(col.get(k) or "") == "hidden" for k in ("fieldType", "field_type"))
+
+
 def _parse_template(root) -> tuple[ListDef | None, DataSet | None]:
     defs = _child(root, "dataTemplateDefs")
     if defs is None:
@@ -515,6 +531,10 @@ def _parse_template(root) -> tuple[ListDef | None, DataSet | None]:
     if dtype == "default":
         views: list[str] = []
         columns: list[str] = []
+        # 流程详情（2026-12-24）：列级 cascade type=flowDetail → detail_type="flow"，
+        # detail_field 先记**物理列名**，由 inspect_path 末尾那段统一换算成字段编码。
+        detail_col = ""
+        detail_type = ""
         for tpl in _children(defs, "dataTemplateTpl"):
             try:
                 a = json.loads(tpl.attrib.get("attrs", "{}"))
@@ -528,13 +548,28 @@ def _parse_template(root) -> tuple[ListDef | None, DataSet | None]:
                     cols = json.loads(tpl.attrib["displayColumns"])
                 except json.JSONDecodeError:
                     cols = []
-                columns = [c.get("name", "") for c in cols]
+                kept: list[str] = []
+                for c in cols:
+                    if not isinstance(c, dict):
+                        continue
+                    col_name = c.get("name", "")
+                    if not detail_col and _cascade_cfg(c).get("type") == "flowDetail":
+                        detail_col = col_name
+                        detail_type = "flow"
+                    # 隐藏列（流程实例那列）不进 columns：反解回 Excel 再出包时，
+                    # 它会被当成普通显示列放出来，界面上就多一列不该有的字段。
+                    if _is_hidden_column(c):
+                        continue
+                    kept.append(col_name)
+                columns = kept
         lst = ListDef(
             key=key, name=name, bo_code=attrs.get("boCode", ""),
             views=views or ["grid"], columns=columns,
             tree=bool((attrs.get("tree_config") or {}).get("pid_key")),
             parent_field="",
             title_field="",
+            detail_field=detail_col,
+            detail_type=detail_type,
         )
         return lst, None
 
@@ -586,6 +621,15 @@ def inspect_path(path: Path) -> tuple[Project, list[str]]:
     for lst in proj.lists:
         bo = proj.bo(lst.bo_code)
         if bo is None:
+            # 只有列表没有 BO（用户给的样本就是这种）：列名换不回字段编码。
+            # 级联详情不能停在物理列名上——出声并整档关掉，与下面「对不上」的
+            # 口径一致，不静默 continue。
+            if lst.detail_type or lst.detail_field:
+                notes.append(
+                    f"列表 {lst.key}: 引用的对象 {lst.bo_code or '<空>'} 不在包内，"
+                    f"级联详情字段无法换回字段编码，已按不开级联处理")
+                lst.detail_field = ""
+                lst.detail_type = ""
             continue
         by_col = {f.resolved_field_name(): f.code for f in bo.fields}
         mapped: list[str] = []
@@ -603,6 +647,18 @@ def inspect_path(path: Path) -> tuple[Project, list[str]]:
         # title_field 也是物理列名（列表标题列）：能对上就转回字段编码，对不上置空
         if lst.title_field:
             lst.title_field = by_col.get(lst.title_field, "")
+        # 流程详情（flowDetail）级联列同理：物理列名 → 字段编码。
+        # 对不上就整档关掉（detail_type 也清掉）——不猜一个字段来当级联列。
+        if lst.detail_field:
+            code = by_col.get(lst.detail_field, "")
+            if code:
+                lst.detail_field = code
+            else:
+                notes.append(
+                    f"列表 {lst.key}: 流程详情级联列 {lst.detail_field} 在对象 {bo.code} 里"
+                    f"找不到对应字段，已按不开级联处理")
+                lst.detail_field = ""
+                lst.detail_type = ""
     # 列表列里剔掉的旧 name_（系统内置字段没有编码）记回 options 扩展：
     # 出包时 builder.ensure_system_fields 会把 name 拆成业务字段，列表列据此
     # 换回新业务字段的物理列，不让这一列静默消失

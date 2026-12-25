@@ -264,6 +264,9 @@ def to_dict(lst: ListDef, bo: Bo) -> dict:
         "boardGroup": lst.board_group,
         # 级联详情字段：前端下拉选完存这里，出包时原样带回
         "detailField": lst.detail_field or "",
+        # 级联类型（2026-12-24）："" = 表单详情（默认），"flow" = 流程详情。
+        # 前端 select 写回 detailType，出包时原样带回（见 webui._apply_ai_item）。
+        "detailType": (getattr(lst, "detail_type", "") or ""),
         "gantt": ({"start": lst.gantt_start, "end": lst.gantt_end}
                   if lst.gantt_start else None),
     }

@@ -765,3 +765,359 @@ def _():
     # 数据集那一类必须在切片前就扫到（切片会把它静默过滤掉）
     assert any(e["kind"] == "dataset" and e["owner"] == "乙值来源" for e in got), got
     assert dangling_object_refs(proj, set()) == []
+
+
+# ---------------------------------------------------------------- 级联类型（2026-12-24）
+# 第二档「流程详情」：点列打开**系统自带**的流程详情弹窗（cascade type=flowDetail），
+# 并在列表末尾追加一列隐藏的「流程实例」。默认仍是表单详情，老 Excel 出包逐字节不变。
+
+def _flow_sheets(detail_type: str = "流程详情", columns: str = "",
+                 views: str = "grid", detail_field: str = "name") -> dict:
+    row = {"列表key": "purchase_list", "列表名称": "采购申请列表",
+           "对象编码": "purchase", "视图类型": views,
+           "级联详情字段": detail_field}
+    if columns:
+        row["显示字段"] = columns
+    if detail_type:
+        row["级联类型"] = detail_type
+    return {
+        S.S_BO: [{"对象名称": "采购申请", "对象编码": "purchase",
+                  "物理表名": "pp_purchase"}],
+        S.S_FIELD: [
+            field("purchase", "名称", "字符串"),
+            field("purchase", "状态", "选项", 选项值="待审批,已通过"),
+        ],
+        S.S_FORM: [{"表单key": "create_purchase", "表单名称": "新建采购申请",
+                    "对象编码": "purchase", "表单类型": "新建表单"}],
+        S.S_FORMFIELD: [
+            {"表单key": "create_purchase", "字段编码": "mingCheng",
+             "显示标签": "名称", "控件类型": "text"},
+        ],
+        S.S_LIST: [row],
+    }
+
+
+def _list_columns(body: bytes) -> list[dict]:
+    """出包结果里那张列表模板的 displayColumns。"""
+    import json
+    import xml.etree.ElementTree as ET
+
+    for name, text in texts(body).items():
+        if name.startswith("data_template/") and 'key="purchase_list"' in text:
+            node = next(ET.fromstring(text).iter("dataTemplateTpl"))
+            return json.loads(node.get("displayColumns") or "[]")
+    raise AssertionError("包里没有 purchase_list 的列表模板")
+
+
+def _list_text(body: bytes) -> str:
+    for name, text in texts(body).items():
+        if name.startswith("data_template/") and 'key="purchase_list"' in text:
+            return text
+    raise AssertionError("包里没有 purchase_list 的列表模板")
+
+
+@case("BLD29", "builder", "流程详情档：列级联 type=flowDetail + 末尾追加隐藏的「流程实例」列", "P0",
+      ["键集逐键对齐用户样本 data_template/001-domestic_product_application_list.xml",
+       "不引用详情表单（formKey=null），用系统流程详情弹窗",
+       "隐藏列固定在最后一列，fieldType/field_type=hidden",
+       "级联列必须带 enabledCascade / triggerEvent，否则前端不渲染成可点的链接"])
+def _():
+    import json
+    import re
+
+    body, _ = build(_flow_sheets())
+    cols = _list_columns(body)
+
+    # ① 隐藏列：逐键照抄样本（objName/objLabel 换成本对象的）
+    expected_hidden = {
+        "field_options": {}, "fieldOptions": {},
+        "columnsBackGround": {"allBackgroundColor": "", "allFontColor": "",
+                              "fliter_conditon_config": [], "formFieldSource": "template"},
+        "noRightStyle": "", "dataType": "varchar", "sortable": False,
+        "label": "流程实例", "objName": "pp_purchase", "align": "left",
+        "same": "N", "origLabel": "流程实例", "rights": [{"type": "all"}], "customSlot": "",
+        "name": "process_instance_id_", "combinationType": "field",
+        "colorCard": {"colorFrom": "current", "datasetKey": "",
+                      "defaultBackgroundColor": "#dddddd", "colorField": ""},
+        "fieldColor": "default", "field_type": "hidden", "fieldType": "hidden",
+        "objLabel": "采购申请", "display_visible": True,
+    }
+    assert cols[-1] == expected_hidden, json.dumps(cols[-1], ensure_ascii=False)
+    assert [c.get("name") for c in cols].count("process_instance_id_") == 1, \
+        "隐藏列只能有一列"
+
+    # ② 级联列：键集与值逐键对齐样本（id 是每次新生成的 7 位短 id）
+    hit = [c for c in cols if c.get("cascade_configuration")]
+    assert len(hit) == 1, [c.get("name") for c in hit]
+    col = hit[0]
+    assert col["name"] == "name_", col["name"]
+    assert col.get("enabledCascade") is True and col.get("triggerEvent") == "font"
+    cfg = col["cascade_configuration"]
+    expected_cfg = {
+        "bind_template_key": None, "formKey": None, "requiredMsg": "",
+        "dataType": "edit", "boKey": "id", "zoom": True, "bpmnType": None,
+        "inheritanceFormSetting": True, "templateId": None, "type": "flowDetail",
+        "params": [], "url": None, "required": False, "openType": "dialog",
+        "bind_bpmn_key": None, "casadeFields": [], "close": "topRight",
+        "processInstanceIdField": "process_instance_id_", "bpmnValue": None,
+    }
+    assert set(cfg) == set(expected_cfg) | {"id"}, sorted(cfg)
+    assert {k: v for k, v in cfg.items() if k != "id"} == expected_cfg, cfg
+    assert re.fullmatch(r"[a-z0-9]{7}", cfg["id"]), cfg["id"]
+
+    # ③ 整份列表 XML 里不得引用任何详情表单（formKey 全为空 / 没有 type=form 级联）
+    import xml.etree.ElementTree as ET
+
+    text = _list_text(body)
+    assert "flowDetail" in text
+    assert "purchase_details" not in text, "流程详情档不该引用只读详情表单"
+    for node in ET.fromstring(text).iter("dataTemplateTpl"):
+        view_cfg = json.loads(node.get("attrs") or "{}").get("cascade_configuration") or {}
+        assert view_cfg.get("type") != "form", "视图级 cascade 被改写成了 type=form"
+        assert not view_cfg.get("formKey"), view_cfg
+        for c in json.loads(node.get("displayColumns") or "[]"):
+            cfg = c.get("cascade_configuration") or {}
+            assert cfg.get("type") != "form", c.get("name")
+            assert not cfg.get("formKey"), c.get("name")
+
+
+@case("BLD30", "builder", "表单详情档（留空 / 老 Excel 没这一列 / 写「表单详情」）出包逐字节相同", "P0",
+      ["默认仍是表单详情：老 Excel 出包必须逐字节不变",
+       "老工作簿没有「级联类型」这一列也照常能读",
+       "不产生 flowDetail、不产生隐藏列"])
+def _():
+    import io
+
+    from openpyxl import Workbook
+
+    from tests._harness import norm_zip
+
+    # 老工作簿：5_列表 的表头里**没有**「级联类型」这一列（改造前的 Excel）
+    sheets = _flow_sheets(detail_type="")
+    wb = Workbook()
+    wb.remove(wb.active)
+    for name, rows in sheets.items():
+        cols = S.COLUMNS[name]
+        index = {c.header: i for i, c in enumerate(cols)}
+        ws = wb.create_sheet(name)
+        keep = cols[:-1] if name == S.S_LIST else cols
+        ws.append([c.header for c in keep])
+        for item in rows:
+            line = ["" for _ in keep]
+            for header, value in item.items():
+                if header in index and index[header] < len(line):
+                    line[index[header]] = value
+            ws.append(line)
+    buf = io.BytesIO()
+    wb.save(buf)
+    old_body, _ = webui.build_zip(buf.getvalue())
+
+    blank_body, _ = build(_flow_sheets(detail_type=""))
+    form_body, _ = build(_flow_sheets(detail_type="表单详情"))
+
+    assert norm_zip(old_body) == norm_zip(blank_body), "老 Excel（缺列）产物变了"
+    assert norm_zip(blank_body) == norm_zip(form_body), "写「表单详情」与留空产物不一致"
+
+    # 表单详情档：不出现 flowDetail，也没有任何隐藏列
+    for body in (old_body, blank_body, form_body):
+        text = _list_text(body)
+        assert "flowDetail" not in text
+        cols = _list_columns(body)
+        assert not [c for c in cols
+                    if c.get("fieldType") == "hidden" or c.get("field_type") == "hidden"]
+        hit = [c for c in cols if c.get("cascade_configuration")]
+        assert hit and hit[0]["cascade_configuration"]["type"] == "form"
+        assert hit[0]["cascade_configuration"]["formKey"] == "purchase_details"
+
+
+@case("BLD31", "builder", "用户自己把「流程实例」勾进显示字段：仍只有一列、强制 hidden、在末尾", "P1",
+      ["隐藏列固定追加在最后一列",
+       "已存在的同名列不重复追加，整列替换成隐藏形态",
+       "不因为勾了它就多出一列可见的流程实例"])
+def _():
+    import json
+
+    sheets = _flow_sheets(columns="mingCheng,processInstanceId")
+    # 字段必须在对象里（validate 会拦「显示字段不存在」），用户手工定义一个同编码的
+    sheets[S.S_FIELD].append(field("purchase", "流程实例", "字符串",
+                                   字段编码="processInstanceId"))
+    body, _ = build(sheets)
+    cols = _list_columns(body)
+    names = [c.get("name") for c in cols]
+    assert names.count("process_instance_id_") == 1, names
+    assert names[-1] == "process_instance_id_", names
+    last = cols[-1]
+    assert last["fieldType"] == "hidden" and last["field_type"] == "hidden"
+    assert "displayName" not in last, json.dumps(last, ensure_ascii=False)
+    assert last["same"] == "N"
+
+
+def _list_views(body: bytes) -> dict:
+    """出包结果里那张列表模板的 {视图类型: (attrs, displayColumns)}。"""
+    import json
+    import xml.etree.ElementTree as ET
+
+    for name, text in texts(body).items():
+        if name.startswith("data_template/") and 'key="purchase_list"' in text:
+            out = {}
+            for node in ET.fromstring(text).iter("dataTemplateTpl"):
+                attrs = json.loads(node.get("attrs") or "{}")
+                out[attrs.get("template_renderview_type")] = (
+                    attrs, json.loads(node.get("displayColumns") or "[]"))
+            return out
+    raise AssertionError("包里没有 purchase_list 的列表模板")
+
+
+def _export_fields(body: bytes) -> list[str]:
+    """列表模板「更多 → 导出」菜单里预置的导出列名。"""
+    import json
+    import xml.etree.ElementTree as ET
+
+    for name, text in texts(body).items():
+        if name.startswith("data_template/") and 'key="purchase_list"' in text:
+            for node in ET.fromstring(text).iter("dataTemplateTpl"):
+                for btn in json.loads(node.get("functionButtons") or "{}") \
+                        .get("toolbar_buttons", []):
+                    for menu in btn.get("menus", []) or []:
+                        if menu.get("button_type") == "export":
+                            return [c.get("name") for c in
+                                    (menu.get("exportColumns") or {}).get("fields") or []]
+    raise AssertionError("列表模板里没有导出菜单")
+
+
+@case("BLD32", "builder", "流程详情 + 看板：视图级死链接必须去掉，开关也关掉并出声", "P0",
+      ["骨架只有 board 视图带视图级 cascade（type=router → /project/projectLayout/，"
+       "那是项目对象的页面）且 attrs.enabledCascade=true",
+       "流程详情档不挂详情表单 → 留着就是看板卡片跳到别人的项目页",
+       "删掉 cascade 的同时把 enabledCascade 置 False，别留一个开着却没有目标的开关",
+       "grid/gantt/chart 的视图级 cascade 骨架里是 null，不受影响；表单详情档一个字节不变"])
+def _():
+    body, _ = build(_flow_sheets(views="grid,board"))
+    views = _list_views(body)
+    assert set(views) == {"grid", "board"}, sorted(views)
+
+    board_attrs, _cols = views["board"]
+    assert "cascade_configuration" not in board_attrs, \
+        "流程详情档的看板还留着指向项目页的视图级 cascade"
+    assert board_attrs.get("enabledCascade") is False, \
+        "cascade 删了但 enabledCascade 还开着"
+    assert "/project/projectLayout/" not in _list_text(body), "包里还留着项目页地址"
+
+    # grid 骨架里本来就没有视图级 cascade：不能凭空多出键
+    grid_attrs, _ = views["grid"]
+    assert "cascade_configuration" not in grid_attrs
+    assert "enabledCascade" not in grid_attrs
+
+    # 必须出声（否则用户不知道看板卡片为什么不跳了）
+    res: dict = {}
+    webui.build_zip(xlsx(_flow_sheets(views="grid,board")), result=res)
+    report = res.get("report") or ""
+    assert "看板视图：流程详情档不挂详情表单，视图级跳转已去掉" in report, report
+
+    # 表单详情档：看板仍然绑详情表单（这段逻辑一个字节都不许动）
+    form_body, _ = build(_flow_sheets(detail_type="表单详情", views="grid,board"))
+    form_board, _ = _list_views(form_body)["board"]
+    cfg = form_board.get("cascade_configuration") or {}
+    assert cfg.get("type") == "form" and cfg.get("formKey") == "purchase_details", cfg
+
+
+@case("BLD33", "builder", "隐藏的「流程实例」列不进「更多 → 导出」的导出列", "P0",
+      ["exportColumns.fields 与 displayColumns 同源，隐藏列会被一起带进导出弹窗",
+       "勾上就是 Excel 里多一列 36 位流程实例 id",
+       "只滤 hidden 列，其余列原样、顺序不变；表单详情档本来没有 hidden 列 → 不受影响"])
+def _():
+    body, _ = build(_flow_sheets())
+    cols = [c.get("name") for c in _list_columns(body)]
+    assert cols[-1] == "process_instance_id_", cols
+
+    exported = _export_fields(body)
+    assert "process_instance_id_" not in exported, exported
+    # 其余列原样、顺序不变（只少了那一列隐藏列）
+    assert exported == [c for c in cols if c != "process_instance_id_"], exported
+
+    # 表单详情档：没有 hidden 列 → 导出列与显示列完全一致
+    form_body, _ = build(_flow_sheets(detail_type=""))
+    form_cols = [c.get("name") for c in _list_columns(form_body)]
+    assert _export_fields(form_body) == form_cols
+
+
+@case("BLD34", "builder", "读表阶段的级联提示（认不出的级联类型 / 流程详情没填级联字段）出包时也要看得见", "P1",
+      ["这两条原本只进 proj.auto_notes（/api/parse 可见），出包报告里没有 → 用户静默拿到没有级联的包",
+       "走 ListDef.options 内部标记（不进 XML）由 gen_tpl 补进 notices，"
+       "并经 res.warnings 进 result['notices']（X-Scope-Notices 通道），不只是报告字符串",
+       "老工作簿 / 表单详情档没有这两条 → 报告与 result['notices'] 都不多出级联提示，XML 无 flowDetail"])
+def _():
+    msg1 = "列表 purchase_list: 选了流程详情但没填级联详情字段，已按不开级联处理"
+    msg2 = "列表 purchase_list: 级联类型「随便写」认不出，已按表单详情处理"
+
+    res: dict = {}
+    body1, _ = webui.build_zip(
+        xlsx(_flow_sheets(detail_type="流程详情", detail_field="")), result=res)
+    assert msg1 in (res.get("report") or ""), res.get("report")
+    assert msg1 in (res.get("notices") or []), res.get("notices")
+    assert "flowDetail" not in _list_text(body1)
+    assert "_reader_notices" not in _list_text(body1)
+
+    res2: dict = {}
+    body2, _ = webui.build_zip(xlsx(_flow_sheets(detail_type="随便写")), result=res2)
+    assert msg2 in (res2.get("report") or ""), res2.get("report")
+    assert msg2 in (res2.get("notices") or []), res2.get("notices")
+    assert "flowDetail" not in _list_text(body2)
+
+    # 表单详情档（留空）不该凭空多出任何级联提示
+    res3: dict = {}
+    body3, _ = webui.build_zip(xlsx(_flow_sheets(detail_type="")), result=res3)
+    report3 = res3.get("report") or ""
+    assert "级联类型" not in report3 and "没填级联详情字段" not in report3, report3
+    assert res3.get("notices") == [], res3.get("notices")
+    assert "flowDetail" not in _list_text(body3)
+    assert not any(c.get("fieldType") == "hidden" for c in _list_columns(body3))
+
+
+@case("BLD35", "builder", "流程详情降级不出半吊子配置：字段不存在 / 选流程实例自身列时列、隐藏列、看板口径一致", "P0",
+      ["级联详情字段不存在：reader 整档清空 detail_type+detail_field 并进 result['notices']",
+       "选「流程实例」本身：不注入 flowDetail，也不单独塞隐藏列（applied=False）",
+       "未真正注入 flowDetail 时不发「视图级跳转已去掉」生效回执；board 不留 router 死链"])
+def _():
+    import json
+    import xml.etree.ElementTree as ET
+
+    # ① 不存在编码：detail_type/detail_field 一起关，result['notices'] 可见
+    s1 = _flow_sheets(detail_type="流程详情", detail_field="buCunZaiField",
+                      views="grid,board")
+    res1: dict = {}
+    b1, _ = webui.build_zip(xlsx(s1), result=res1)
+    n1 = [n for n in res1.get("notices", []) if "buCunZaiField" in n]
+    assert len(n1) == 1 and "不存在" in n1[0] and "不开级联" in n1[0], res1.get("notices")
+    assert "不存在" in (res1.get("report") or "")
+    cols1 = _list_columns(b1)
+    assert not any(c.get("cascade_configuration") for c in cols1), [
+        c.get("name") for c in cols1 if c.get("cascade_configuration")]
+    assert not any(c.get("fieldType") == "hidden" or c.get("field_type") == "hidden"
+                   for c in cols1), "没生成级联就不该多塞隐藏列"
+    assert "flowDetail" not in _list_text(b1)
+
+    # ② 选「流程实例」本身：不注入级联、不追加隐藏列、看板清理口径一致
+    s2 = _flow_sheets(detail_type="流程详情", detail_field="processInstanceId",
+                      views="grid,board")
+    s2[S.S_FIELD].append(
+        field("purchase", "流程实例", "字符串", 字段编码="processInstanceId"))
+    res2: dict = {}
+    b2, _ = webui.build_zip(xlsx(s2), result=res2)
+    assert "flowDetail" not in _list_text(b2)
+    assert any("流程实例」本身" in n and "本次不生成级联" in n
+               for n in res2.get("notices", [])), res2.get("notices")
+    assert not any(c.get("fieldType") == "hidden" for c in _list_columns(b2))
+    assert "流程详情档不挂详情表单，视图级跳转已去掉" not in (res2.get("report") or "")
+    # board 视图不残留非 form 的 router 跳转、开关关闭
+    saw_board = False
+    for name, text in texts(b2).items():
+        if name.startswith("data_template/") and 'key="purchase_list"' in text:
+            for node in ET.fromstring(text).iter("dataTemplateTpl"):
+                a = json.loads(node.get("attrs") or "{}")
+                if a.get("template_renderview_type") == "board":
+                    saw_board = True
+                    cc = a.get("cascade_configuration")
+                    assert not (isinstance(cc, dict) and cc.get("type") != "form"), cc
+                    assert not a.get("enabledCascade"), a
+    assert saw_board, "样例里没有渲染出 board 视图"

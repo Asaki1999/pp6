@@ -2975,7 +2975,7 @@ def _():
     assert "if (!state.file || !state.data) { renderScopeNotices(); return; }" in rsc, \
         "runScopeCheck 仍被 objPickTouched 拦住：没动对象时模块提示永远不出现"
     assert "rep.moduleNotices" in app
-    assert 'const title = hasObj && hasMod ? "筛选提示" : hasMod ? "模块筛选提示" : "对象筛选提示";' in app
+    assert 'const title = hasGeneric ? "出包提示" : hasObj && hasMod ? "筛选提示" : hasMod ? "模块筛选提示" : "对象筛选提示";' in app
     # 模块勾选 onchange 里：重拉预检三件套
     seg = app.split('$$("#modList input[data-mod]")', 1)[1][:900]
     assert "state.scopeReport = null" in seg and "state.scopeStale = true" in seg and "scheduleScopeCheck()" in seg, seg
@@ -3889,3 +3889,198 @@ def _():
     assert out["gotoIssueItem"] is True, out["gotoIssueItem"]
     assert out["fnKinds"] == "function,function,function,function,function,function", out["fnKinds"]
 
+
+
+@case("WEB98", "webui", "预览面板的「级联类型」：真跑前端渲染与 onchange 写回 state，出包原样带回", "P0",
+      ["node 探针真跑 renderAiList / bindDetailFieldPicker：两档 HTML 互斥、切档写回 detailType 并重绑事件",
+       "flow 档显示列勾选列表剔除 processInstanceId、切回表单档恢复；toast 文案随档位变化",
+       "选了流程详情却没选级联字段 / 字段编码不存在：整档关掉并出声，不猜",
+       "ai_list.to_dict 必须带 detailType（默认 ''），否则前端拿不到当前档位"])
+def _():
+    import shutil
+    import subprocess
+
+    from pp6kit import ai_list, webui
+    from pp6kit.model import ListDef, Project
+
+    root = Path(__file__).resolve().parents[1]
+    # 旧的恒真断言（'id="aiDetailType"' in js / 同一段 seg 同时含两句文案）已废弃：
+    # 改成真在 node 里跑 app.js 的 renderAiList + onchange 回调。
+    node = shutil.which("node")
+    if not node:
+        skip("没装 node：级联类型前端行为探针跳过")
+    probe = Path(__file__).resolve().parent / "fe_cascade_notice_probe.js"
+    assert probe.is_file(), f"缺少前端探针 {probe}"
+    proc = subprocess.run([node, str(probe), str(root / "pp6kit" / "static" / "app.js")],
+                          capture_output=True, text=True, timeout=180)
+    assert proc.returncode == 0, f"node 探针失败：\n{proc.stderr[-1200:]}"
+    lines = [ln for ln in proc.stdout.strip().splitlines() if ln.strip()]
+    assert lines, "node 探针没有输出"
+    out = json.loads(lines[-1])
+
+    # ① renderAiList 两档渲染互斥（不能靠「两个文案都在 app.js 里」蒙混）
+    assert out["formSelected"] == "" and out["flowSelected"] == "flow", out
+    assert out["formHasFormNote"] and not out["formHasFlowNote"], out
+    assert out["flowHasFlowNote"] and not out["flowHasFormNote"], out
+    # processInstanceId 勾选框在表单档可见、流程档隐藏；columns 里勾过它也会被剔除
+    assert out["formHasPidCol"] and out["formKeptPid"], out
+    assert not out["flowHasPidCol"] and not out["flowKeptPid"], out
+
+    # ② 真触发 #aiDetailType.onchange：写回 state、重渲染面板、重绑事件、toast
+    assert out["afterFlowState"] == "flow" and out["afterFlowSelected"] == "flow", out
+    assert out["afterFlowHasFlowNote"] and not out["afterFlowHasFormNote"], out
+    assert not out["afterFlowHasPidCol"], out
+    assert "已改为流程详情" in out["afterFlowToast"], out["afterFlowToast"]
+    assert out["flowDetailFieldAfter"] == "zhuangTai", out
+    assert "系统流程详情弹窗" in out["flowFieldToast"], out["flowFieldToast"]
+
+    assert out["afterFormState"] == "" and out["afterFormSelected"] == "", out
+    assert out["afterFormHasFormNote"] and not out["afterFormHasFlowNote"], out
+    assert out["afterFormHasPidCol"], out
+    assert "已改为表单详情" in out["afterFormToast"], out["afterFormToast"]
+    assert "打开详情表单" in out["formFieldToast"], out["formFieldToast"]
+
+    # to_dict 默认带出空字符串（老列表对象没有 detail_type 时也不返回 None）
+    assert ai_list.to_dict(ListDef(key="k", name="n", bo_code="purchase"), None)["detailType"] == ""
+
+    def apply(detail_type: str, detail_field: str):
+        notes: list[str] = []
+        proj = Project()
+        ctx = webui._ApplyCtx(None, None, notes)
+        item = {
+            "sheet": "",
+            "bo": {"code": "purchase", "name": "采购申请", "fields": [
+                {"code": "mingCheng", "name": "名称", "type": "varchar", "length": 200}]},
+            "form": None,
+            "list": {"key": "purchase_list", "name": "采购申请列表",
+                     "boCode": "purchase", "views": ["grid"],
+                     "columns": [{"code": "mingCheng", "label": "名称"}],
+                     "detailField": detail_field, "detailType": detail_type},
+        }
+        bo = webui._apply_ai_item(proj, item, ctx)
+        return proj.lists[-1], bo, notes
+
+    lst, bo, notes = apply("flow", "mingCheng")
+    assert lst.detail_type == "flow" and lst.detail_field == "mingCheng"
+    assert ai_list.to_dict(lst, bo)["detailType"] == "flow"
+    assert not notes, notes
+
+    lst2, _bo2, _notes2 = apply("", "mingCheng")
+    assert lst2.detail_type == "", "默认必须是表单详情"
+
+    lst3, _bo3, notes3 = apply("flow", "")
+    assert lst3.detail_type == "" and lst3.detail_field == "", "不该猜一个级联字段"
+    assert any("流程详情" in n and "不开级联" in n for n in notes3), notes3
+
+    # 预览回传了不存在的级联字段编码：不能留假编码，也不能连发两条重复提示
+    lst4, _bo4, notes4 = apply("flow", "buCunZaiField")
+    assert lst4.detail_type == "" and lst4.detail_field == "", (lst4.detail_type, lst4.detail_field)
+    assert len(notes4) == 1 and "不存在" in notes4[0] and "不开级联" in notes4[0], notes4
+
+    lst5, _bo5, notes5 = apply("", "buCunZaiField")
+    assert lst5.detail_field == "" and lst5.detail_type == ""
+    assert any("不存在" in n and "已按没填处理" in n for n in notes5), notes5
+
+
+@case("WEB99", "webui", "级联降级提示不断链：HTTP X-Scope-Notices / X-Build-Report / preflight / /api/inspect notes", "P0",
+      ["POST /api/build 的 X-Scope-Notices 与 X-Build-Report.notes 都带降级提示且 ≤ 8KB",
+       "build_preflight 复用 notices 键带回读表提示，不加新键、干净包不误报",
+       "inspect_zip 保留二元返回并用 result 出参回传 notes；/api/inspect 写进 X-Package-Summary.notes",
+       "响应头超长时阶梯截断仍保留短提示、不返回空白提示区"])
+def _():
+    import base64
+    import io
+    import zipfile
+
+    from pp6kit import webui
+
+    def dec_header(raw_header: str) -> dict:
+        assert raw_header, "响应头缺失"
+        assert len(raw_header.encode("ascii")) <= webui._ZIP_HEADER_LIMIT, len(raw_header)
+        return json.loads(base64.b64decode(raw_header).decode("utf-8"))
+
+    bad_xlsx = xlsx({
+        S.S_BO: [{"对象名称": "采购申请", "对象编码": "purchase", "物理表名": "pp_purchase"}],
+        S.S_FIELD: [field("purchase", "名称", "字符串", 字段编码="mingCheng")],
+        S.S_LIST: [{"列表key": "purchase_list", "列表名称": "采购申请列表",
+                    "对象编码": "purchase", "视图类型": "grid",
+                    "级联类型": "流程详情", "级联详情字段": "buCunZaiField"}],
+    })
+    want_part = "buCunZaiField"
+
+    # ① 真实 HTTP /api/build → X-Scope-Notices + X-Build-Report
+    status, headers, body = req("/api/build", bad_xlsx,
+                                {"Content-Type": "application/octet-stream"})
+    assert status == 200, body[:300]
+    scope_h = dec_header(headers.get("x-scope-notices", ""))
+    assert any(want_part in n and "不开级联" in n for n in scope_h.get("notices", [])), scope_h
+    build_rep = dec_header(headers.get("x-build-report", ""))
+    assert any(want_part in n for n in build_rep.get("notes", [])), build_rep.get("notes")
+
+    # ② preflight：读表降级提示在 notices 里，键集不破坏 GATE12；干净包 notices 无噪音
+    pre = webui.build_preflight(bad_xlsx)
+    assert set(pre) == {"ok", "selected", "total", "dropped", "filterLine", "dangling",
+                        "notices", "moduleNotices", "canBuild", "gate"}, sorted(pre)
+    assert any(want_part in n for n in pre["notices"]), pre["notices"]
+    clean_xlsx = xlsx({
+        S.S_BO: [{"对象名称": "采购申请", "对象编码": "purchase", "物理表名": "pp_purchase"}],
+        S.S_FIELD: [field("purchase", "名称", "字符串", 字段编码="mingCheng")],
+        S.S_LIST: [{"列表key": "purchase_list", "列表名称": "采购申请列表",
+                    "对象编码": "purchase", "视图类型": "grid"}],
+    })
+    assert webui.build_preflight(clean_xlsx)["notices"] == []
+    clean_res: dict = {}
+    webui.build_zip(clean_xlsx, result=clean_res)
+    assert clean_res.get("notices") == [], clean_res.get("notices")
+
+    # ③ inspect_zip + /api/inspect：用一份真出包但剥掉 bo/ 的 zip 触发「关级联」note
+    good_xlsx = xlsx({
+        S.S_BO: [{"对象名称": "采购申请", "对象编码": "purchase", "物理表名": "pp_purchase"}],
+        S.S_FIELD: [field("purchase", "名称", "字符串", 字段编码="mingCheng")],
+        S.S_LIST: [{"列表key": "purchase_list", "列表名称": "采购申请列表",
+                    "对象编码": "purchase", "视图类型": "grid",
+                    "级联类型": "流程详情", "级联详情字段": "mingCheng"}],
+    })
+    good_zip, _ = webui.build_zip(good_xlsx)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(good_zip)) as zin, \
+            zipfile.ZipFile(buf, "w") as zout:
+        for info in zin.infolist():
+            if info.filename.startswith("data_template/") and not info.is_dir():
+                zout.writestr(info.filename, zin.read(info.filename))
+    orphan_zip = buf.getvalue()
+
+    ins_out: dict = {}
+    xls_bytes, xls_name = webui.inspect_zip(orphan_zip, result=ins_out)
+    assert xls_bytes[:2] == b"PK" and xls_name.endswith(".xlsx")
+    notes = ins_out.get("notes") or []
+    assert any("级联" in n and "不开级联" in n for n in notes), notes
+    # 旧二元调用方式不破坏
+    pair = webui.inspect_zip(orphan_zip)
+    assert isinstance(pair, tuple) and len(pair) == 2
+
+    st2, h2, b2 = req("/api/inspect", orphan_zip,
+                      {"Content-Type": "application/octet-stream"})
+    assert st2 == 200, b2[:300]
+    summary = dec_header(h2.get("x-package-summary", ""))
+    assert any("不开级联" in n for n in summary.get("notes", [])), summary.get("notes")
+
+    # ④ 8KB 阶梯截断保护：造超长 notes，断言头不超限且仍带可见短提示（不 summaryOnly 空白）
+    orig_inspect = webui.inspect_zip
+    long_notes = [f"第{i}条：" + "很长的降级说明" * 30 for i in range(40)]
+    # 只伪造 notes 出参，xlsx 字节仍走真 inspect_zip
+    def fake_inspect(data, result=None):
+        real_bytes, real_name = orig_inspect(data)
+        if result is not None:
+            result["notes"] = long_notes
+        return real_bytes, real_name
+    webui.inspect_zip = fake_inspect
+    try:
+        st3, h3, _ = req("/api/inspect", orphan_zip,
+                         {"Content-Type": "application/octet-stream"})
+    finally:
+        webui.inspect_zip = orig_inspect
+    assert st3 == 200
+    capped = dec_header(h3.get("x-package-summary", ""))
+    assert capped.get("notes"), capped
+    assert capped.get("notesTruncated") is True and capped.get("notesTotal") == len(long_notes), capped

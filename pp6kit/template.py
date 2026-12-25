@@ -107,6 +107,11 @@ def sheet_data(proj: Project) -> dict[str, list[list]]:
             lst.key, lst.name, lst.bo_code, ",".join(lst.views), ",".join(lst.columns),
             lst.sort_field, lst.sort_dir, "是" if lst.tree else "否", lst.parent_field, lst.title_field,
             lst.detail_field,
+            # 「级联类型」写回中文（reader 认「流程详情 / 表单详情」两种写法）：
+            # 只写「流程详情」这一档时出包才走 flowDetail，其余一律表单详情。
+            # ⚠ 新列只能加在**行尾**，与 spec.COLUMNS[S_LIST] 的末尾新增列逐位对齐。
+            "流程详情" if str(getattr(lst, "detail_type", "") or "").strip() == "flow"
+            else "表单详情",
         ])
 
     for ds in proj.datasets:
